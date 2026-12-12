@@ -500,10 +500,10 @@ bool portalGuardHolds() {
 #ifdef TSYNC_PORTAL_PASSWORD
 // A string literal, so that its length is known here (sizeof of a pointer
 // would make the length check below meaningless).
-static_assert(std::is_array<std::remove_reference_t<decltype(TSYNC_PORTAL_PASSWORD)>>::value,
+static_assert(std::is_array<std::remove_reference<decltype(TSYNC_PORTAL_PASSWORD)>::type>::value,
               "TSYNC_PORTAL_PASSWORD must be a string literal: #define TSYNC_PORTAL_PASSWORD \"...\"");
 // WiFiManager refuses to start the AP with any other length (validApPassword).
-static_assert(!std::is_array<std::remove_reference_t<decltype(TSYNC_PORTAL_PASSWORD)>>::value ||
+static_assert(!std::is_array<std::remove_reference<decltype(TSYNC_PORTAL_PASSWORD)>::type>::value ||
                   (sizeof(TSYNC_PORTAL_PASSWORD) - 1 >= 8 && sizeof(TSYNC_PORTAL_PASSWORD) - 1 <= 63),
               "TSYNC_PORTAL_PASSWORD must be 8-63 characters");
 #endif
