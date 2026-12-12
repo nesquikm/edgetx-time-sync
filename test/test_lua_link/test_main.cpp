@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -227,7 +228,21 @@ std::string unescape(const std::string& s) {
   return o;
 }
 
+// Every record kind the vectors' header defines; each test below consumes
+// some, and test_vectors_every_kind_used checks that none is left out.
+const char* const kKinds[] = {"crc", "hex", "badhex", "int", "badint", "frame", "reject", "x", "decode", "baddecode"};
+std::set<std::string> g_kindsUsed;
+
+bool knownKind(const std::string& k) {
+  for (const char* x : kKinds) {
+    if (k == x) return true;
+  }
+  return false;
+}
+
 std::vector<std::vector<std::string>> records(const char* kind) {
+  TEST_ASSERT_TRUE_MESSAGE(knownKind(kind), kind);
+  g_kindsUsed.insert(kind);
   // This file is test/test_lua_link/test_main.cpp: the vectors are two levels up.
   std::string path = __FILE__;
   path = path.substr(0, path.rfind('/'));
@@ -248,6 +263,10 @@ std::vector<std::vector<std::string>> records(const char* kind) {
       fields.push_back(l.substr(start, t == std::string::npos ? std::string::npos : t - start));
       if (t == std::string::npos) break;
       start = t + 1;
+    }
+    if (!knownKind(fields[0])) {
+      fclose(f);
+      TEST_FAIL_MESSAGE(("unknown record kind in the vectors: " + fields[0]).c_str());
     }
     if (fields[0] == kind) {
       for (size_t i = 1; i < fields.size(); ++i) fields[i] = unescape(fields[i]);
@@ -378,13 +397,104 @@ static void test_vectors_exchanges() {
   TEST_ASSERT_TRUE(n > 50);
 }
 
-// Every reply line in the vectors is something this firmware's parser
-// accepts as a frame (except those meant to be broken).
-static void test_vectors_decode_lines_are_frames() {
+// The reply shapes of docs/lua-link.md §4, as the clients check them: a
+// reply line (with its LF) to cmd that a client accepts. Each shape is a
+// list of field forms: i = integer, f = flag, t = text, a = any field, or a
+// literal word list "W:A|B|C".
+static bool fieldFits(const std::string& form, const std::string& v) {
+  if (form == "i") {
+    int32_t x = 0;
+    return decodeInt(v.data(), v.size(), INT32_MIN, INT32_MAX, &x);
+  }
+  if (form == "f") return v == "0" || v == "1";
+  if (form == "t") {
+    uint8_t buf[kMaxField];
+    size_t n = 0;
+    return decodeText(v.data(), v.size(), buf, sizeof buf, &n);
+  }
+  if (form == "a") return true;
+  const std::string words = "|" + form.substr(2) + "|";  // "W:..."
+  return words.find("|" + v + "|") != std::string::npos;
+}
+
+static bool replyFits(const std::string& cmd, const std::string& line) {
+  static const std::map<std::string, std::vector<std::vector<std::string>>> kShapes = {
+      {"HELLO", {{"i", "a", "W:XIAO|SUPERMINI|OTHER", "i"}}},
+      {"STATUS",
+       {{"f", "i", "i", "W:IDLE|CONNECT|NTP|DONE|GAVEUP|NONETS", "W:OFF|SYNC|SCAN", "W:COMPILED|SET|OPEN|LOCKED",
+         "W:S|P|-", "i", "t", "a", "i", "f"}}},
+      {"NET", {{"i", "i", "W:S|P", "i", "f", "f", "t"}}},
+      {"SCAN", {{"W:RUN"}}},
+      {"SCANR", {{"W:RUN"}, {"i"}, {"i", "i", "i", "f", "t"}}},
+      {"ADD", {{"W:ADDED|UPDATED|SAME", "i"}}},
+      {"FORGET", {{}}},
+      {"UP", {{"i"}}},
+      {"DOWN", {{"i"}}},
+      {"SYNC", {{"W:STARTED|RUNNING"}}},
+      {"PPWSET", {{}}},
+      {"PPWCLR", {{}}},
+      {"WIPE", {{}}},
+      {"PORTAL", {{}}},
+  };
+  if (line.empty() || line.back() != '\n') return false;
+  Frame f;
+  if (parseLine(line.data(), line.size() - 1, kMaxReplyLine, kMaxReplyFields, f) != Parse::Ok) return false;
+  const std::string word(f.word, f.wordLen);
+  std::vector<std::string> fields;
+  for (size_t i = 0; i < f.fields; ++i) fields.push_back(std::string(f.field[i], f.fieldLen[i]));
+  if (word == "ER") {
+    if (fields.empty() || fields.size() > 2) return false;
+    for (char c : fields[0]) {
+      if (c < 'A' || c > 'Z') return false;
+    }
+    return true;
+  }
+  if (word != "OK") return false;
+  const auto it = kShapes.find(cmd);
+  if (it == kShapes.end()) return false;
+  for (const auto& shape : it->second) {
+    if (shape.size() != fields.size()) continue;
+    bool ok = true;
+    for (size_t i = 0; i < shape.size() && ok; ++i) ok = fieldFits(shape[i], fields[i]);
+    if (ok) return true;
+  }
+  return false;
+}
+
+// Every decode reply fits its command's shape (and says ok= right); every
+// baddecode reply doesn't. The firmware has no reply decoder, so this pins
+// down the shapes the exchanges' replies are checked against below.
+static void test_vectors_decode_shapes() {
   for (const auto& r : records("decode")) {
+    TEST_ASSERT_TRUE_MESSAGE(replyFits(r[2], r[1]), r[1].c_str());
     Frame f;
     TEST_ASSERT_TRUE(parseLine(r[1].data(), r[1].size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+    const bool ok = std::string(f.word, f.wordLen) == "OK";
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(ok ? "ok=1" : "ok=0", r[3].substr(0, 4).c_str(), r[1].c_str());
   }
+  for (const auto& r : records("baddecode")) TEST_ASSERT_FALSE_MESSAGE(replyFits(r[2], r[1]), r[1].c_str());
+}
+
+// Every reply the handler gives in the exchanges is one the clients accept
+// for that command.
+static void test_vectors_exchange_replies_fit() {
+  Rig rig;
+  for (const auto& r : records("x")) {
+    rig.host.now += 1000;
+    const std::string reply = rig.send(r[1]);
+    if (reply.empty()) continue;
+    Frame f;
+    std::string line = r[1];
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    const Parse p = parseLine(line.data(), line.size(), kMaxRequestLine, kMaxRequestFields, f);
+    const std::string cmd = p == Parse::Ok ? std::string(f.word, f.wordLen) : "";
+    TEST_ASSERT_TRUE_MESSAGE(replyFits(cmd, reply), reply.c_str());
+  }
+}
+
+// After every other vectors test: no record kind went unread.
+static void test_vectors_every_kind_used() {
+  for (const char* k : kKinds) TEST_ASSERT_TRUE_MESSAGE(g_kindsUsed.count(k) == 1, k);
 }
 
 // ------------------------------------------------------------ line reader --
@@ -1136,7 +1246,9 @@ int main(int, char**) {
   RUN_TEST(test_vectors_frame);
   RUN_TEST(test_vectors_reject);
   RUN_TEST(test_vectors_exchanges);
-  RUN_TEST(test_vectors_decode_lines_are_frames);
+  RUN_TEST(test_vectors_decode_shapes);
+  RUN_TEST(test_vectors_exchange_replies_fit);
+  RUN_TEST(test_vectors_every_kind_used);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);
   RUN_TEST(test_rate_limit);
