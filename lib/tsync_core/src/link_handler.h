@@ -82,8 +82,8 @@ class LinkHost {
   // then runs the portal (which ends in a restart).
   virtual PortalOpen openPortal() = 0;
   // The portal list changed: rebuild the priority list (now, or once the
-  // running attempt is over). An ADD that changed the list while status()
-  // says NoNetworks is followed by requestSync() (its result is ignored).
+  // running attempt is over). Waking a schedule parked with no networks
+  // (NoNetworks) is the firmware's job too.
   virtual void listChanged() = 0;
   // Right before a command that may write flash (the firmware waits for the
   // NMEA task's next sentence pair here), and the time it took.
@@ -127,7 +127,6 @@ class Handler {
   size_t doNet(const Frame& f);
   size_t doScanR(const Frame& f);
   size_t doAdd(const Frame& f);
-  void startSyncIfParked();
   size_t doMove(Cmd c, const Frame& f);
   size_t doPpwSet(const Frame& f);
   size_t netResult(uint16_t id, NetResult r);

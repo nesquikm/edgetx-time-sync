@@ -495,10 +495,7 @@ size_t Handler::doAdd(const Frame& f) {
     if (word == nullptr) {
       n = netResult(f.id, r);
     } else {
-      if (r != NetResult::Unchanged) {
-        host_.listChanged();
-        startSyncIfParked();
-      }
+      if (r != NetResult::Unchanged) host_.listChanged();
       out_.begin(f.id, "OK");
       out_.field(word);
       out_.integer(nets_.list().find(ssid));
@@ -507,16 +504,6 @@ size_t Handler::doAdd(const Frame& f) {
   }
   memset(pass, 0, sizeof pass);  // write-only: gone as soon as it's stored
   return n;
-}
-
-// With no network known the schedule parks (NONETS) until something asks
-// for a sync: the first network the radio adds is that ask, as a reboot
-// would be.
-void Handler::startSyncIfParked() {
-  Status s;
-  memset(&s, 0, sizeof s);
-  host_.status(s);
-  if (s.state == SyncState::NoNetworks) host_.requestSync();
 }
 
 size_t Handler::doMove(Cmd c, const Frame& f) {
