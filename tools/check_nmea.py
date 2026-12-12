@@ -110,6 +110,7 @@ class Checker:
         self.last_t = t
         if not checksum_ok(line):
             self.err("checksum", f"bad checksum: {line}")
+            self.last_type = None   # unknown type: don't order-check the next one against it
             return
         f = line[1:].split("*")[0].split(",")
         kind = f[0][2:]
@@ -230,8 +231,8 @@ def self_test():
     bad = Checker(now=lambda: fixed, quiet=True)
     bad.feed(cs("GPGGA,120000.00,,,,,1,00,,,M,,M,,"), 0.0)        # fix quality 1
     bad.feed(rmc("000010.00", "A", "010170"), 0.5)                 # gap + 2070 + skip minute + drift
+    bad.feed(cs("GPRMC,120000.00,X,,,,,,,150626,,,A"), 0.55)       # order + status
     bad.feed("$GPRMC,120000.00,A,,,,,,,150626,,,A*00", 0.6)       # bad checksum
-    bad.feed(cs("GPRMC,120000.00,X,,,,,,,150626,,,A"), 0.65)       # order + status
     bad.feed(cs("GPGGA,120000.00,,,,,0,00,,,M,,M,,,ABCDEFGHIJKLMNO"), 0.7)  # long field
     expect(bad, bad.report(), 1,
            errors={"fix_quality", "gap", "year_2070", "skip_minute", "drift", "checksum",
@@ -286,6 +287,11 @@ def self_test():
     # ...but a later RMC without its GGA still is.
     c, code = run([gga("120000.00"), rmc("120000.00", "V"), rmc("120000.20", "A")])
     expect(c, code, 1, errors={"order"})
+
+    # A corrupted GGA is a checksum error only: its RMC is not also an order error.
+    bad_gga = gga("120000.20")[:-2] + "00"
+    c, code = run([gga("120000.00"), rmc("120000.00", "V"), bad_gga, rmc("120000.20", "A")])
+    expect(c, code, 1, errors={"checksum"})
 
     # The gap is silence on the wire: arrival gap minus the line's own transmission
     # time (40 bytes with CR LF at 9600 baud = 42 ms). 235 ms between arrivals is
