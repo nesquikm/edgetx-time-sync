@@ -61,15 +61,15 @@ The RX wire carries a **1 kΩ series resistor**, soldered straight to the GPIO21
 | ESP32-C3 output high, V<sub>OH</sub> min | 0.8 × VDD = **2.64 V** at 3.3 V | ✅ [ESP32-C3 datasheet](https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf) Table 5-4 |
 | STM32H750 input high, V<sub>IH</sub> min | 0.7 × VDD = **2.31 V** (CMOS spec) | ✅ [STM32H750VB datasheet DS12556](https://www.st.com/resource/en/datasheet/stm32h750vb.pdf) Table 48 |
 | ⇒ ESP32 TX → radio RX | 2.64 V > 2.31 V, so a **direct connection is valid**. No level shifter is needed | ✅ from the two rows above |
-| PB5, PB6, PB10, PB11, PA9 | FT (5 V tolerant) at the MCU, but only up to Min(Min(VDD, VDDA, VDD33USB, VBAT) + 4 V, 6 V), i.e. at most ~3.6–4 V with the radio off (and DS12556 does not specify operation with the MCU unpowered: Table 9 note 1 requires all supplies to be connected). PA9 is stricter still with its pull-down on (§2). And the radio may have parts between MCU and header: **EdgeTX itself warns "Warning: Do not exceed 3.3V on TX/RX pins!"** under each non-USB serial port. Treat the header as **3.3 V only**; this design never drives more | ✅ DS12556 Tables 7, 9; [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp) `STR_TTL_WARNING` |
+| PB5, PB6, PB10, PB11, PA9 | 5 V tolerant at the MCU (PB5 is FT, PB6/PB10/PB11 are FT_f, PA9 is FT_u), but only up to Min(Min(VDD, VDDA, VDD33USB, VBAT) + 4 V, 6 V), i.e. at most 4 V with the radio off (the formula with VDD = 0; and DS12556 does not specify operation with the MCU unpowered: Table 9 note 1 requires all supplies to be connected). While a pull-up or pull-down is enabled, Table 9 note 4 caps FT pins at 4 V, and an FT_u pin at MIN(VDD, VDDA, VDD33USB) + 0.3 V ≈ 3.6 V (Table 48 note 6): that is PA9, whose pull-down EdgeTX enables (§2). And the radio may have parts between MCU and header: **EdgeTX itself warns "Warning: Do not exceed 3.3V on TX/RX pins!"** under each non-USB serial port. Treat the header as **3.3 V only**; this design never drives more | ✅ DS12556 Tables 7, 9; [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp) `STR_TTL_WARNING` |
 | ESP32-C3 GPIOs | **not** 5 V tolerant (V<sub>IH</sub> max = VDD + 0.3 V) | ✅ ESP32-C3 datasheet Table 5-4 |
 | Radio TX → ESP32 | not wired. If you wire it anyway (e.g. for your own experiments), the STM32 drives 3.3 V, which is safe for the ESP32. But it idles high, so while the header's 5 V is switched off it back-powers the ESP32 through its input protection diode: that can keep the ESP32 half-alive and **defeats the power-cycle portal trick**. Another reason to leave it unconnected | 🟡 assumes the header TX is an unbuffered MCU pin |
 
 **The 1 kΩ series resistor in the RX wire.** Fit it at the ESP32 end (soldered to the GPIO21 pad, under
 heat-shrink), so that it protects whatever wire ends up on that pad. It limits the current in each of these cases:
 - **A 5V/RX mix-up** that puts the header's 5V on GPIO21. The current through the ESP32's input protection diode is
-  then about (5 − 3.6) V / 1 kΩ ≈ **1.4 mA** with the ESP32 powered, and below ~4.4 mA ((5 − 0.6) V / 1 kΩ) with it
-  unpowered, instead of whatever the 5 V rail can deliver.
+  then at most about (5 − 3.6) V / 1 kΩ ≈ **1.4 mA** with the ESP32 powered, and below ~4.4 mA
+  ((5 − 0.6) V / 1 kΩ) with it unpowered, instead of whatever the 5 V rail can deliver.
 - **The ESP32 powered while the radio is off**, e.g. on USB with the Schottky fitted: GPIO21 idles at 3.3 V and
   would otherwise drive an unpowered PB5, and any protection parts between PB5 and the header, with no limit.
   (3.3 V is within the FT limit that the Table 9 formula gives even with VDD at 0 V, but that table assumes
@@ -92,10 +92,10 @@ current-limited and the ESP32 should survive it (🟡), but don't rely on that: 
 |---|---|---|
 | ESP32-C3 supply | 3.0–3.6 V; the supply must deliver at least 0.5 A | ✅ datasheet Table 5-2 |
 | ESP32-C3 Wi-Fi TX peak | **335 mA** (802.11b, 1 Mbps, 21 dBm). RX about 84 mA | ✅ datasheet Table 5-7 |
-| XIAO ESP32C3 power path | 5V pad (= USB VBUS) → 500 mA polyfuse F1 (net `USB_FUSED_5V`) → diode D1 (MSK4005) → TI **TLV75733P** LDO (1 A part; Seeed's schematic labels the 3V3 rail "700mA"). A load switch Q1 (LP0404N3T5G) also lets a battery on VBAT feed the LDO | ✅ [XIAO ESP32C3 schematic v1.3](https://files.seeedstudio.com/wiki/XIAO_WiFi/Resources/XIAO_ESP32C3_v1.3_SCH_260116.pdf), [TI TLV757P](https://www.ti.com/product/TLV757P) |
+| XIAO ESP32C3 power path | 5V pad (= USB VBUS) → 500 mA polyfuse F1 (net `USB_FUSED_5V`) → diode D1 (MSK4005) → TI **TLV75733P** LDO (rated 1 A output current; Seeed's schematic labels the 3V3 rail "700mA"). A load switch Q1 (LP0404N3T5G) also lets a battery on VBAT feed the LDO | ✅ [XIAO ESP32C3 schematic v1.3](https://files.seeedstudio.com/wiki/XIAO_WiFi/Resources/XIAO_ESP32C3_v1.3_SCH_260116.pdf), [TI TLV757P datasheet](https://www.ti.com/lit/ds/symlink/tlv757p.pdf) SBVS322C §5.3 |
 | XIAO: the 5V pad also feeds the Li-ion **charger** U1 (XC6802 per the drawing; ETA4054 per the rev 1.1 note in its revision history; VIN = `USB_FUSED_5V`), whose output is the `VBAT` net on the underside **BAT+/BAT− pads** | ✅ schematic v1.3 p. 3 (revision history p. 2). So: **never connect a battery** to BAT+/BAT− in the radio (its charge current would share the 500 mA fuse with Wi-Fi), and **cover those pads with Kapton**: with the board powered they are live, up to ~4.2 V (🟡 the charger's float voltage, not measured with no battery) | same schematic |
 | ESP32-C3 SuperMini power path | 5V pin (= USB VBUS) → BAT60J Schottky → **ME6211C33** LDO | ✅ [vendor page + schematic](https://www.nologo.tech/en/product/esp32/esp32c3SuperMini/esp32C3SuperMini.html) |
-| ME6211C33 output current | about 500 mA (SOT23-5) | 🟡 ME6211 datasheet (Microne), read from a distributor copy |
+| ME6211C33 output current | about 500 mA, a **typical** figure (SOT23-5, V<sub>IN</sub> = V<sub>OUT</sub> + 1 V); input 6.5 V absolute maximum | 🟡 ME6211 datasheet (Microne), read from a distributor copy |
 | SuperMini clones with an **XC6206** | **200 mA** max: too weak for Wi-Fi peaks. Avoid them | 🟡 XC6206 datasheet (Torex), read from a distributor copy. Marking codes (`662x`, often `662K`, on a 3-pin XC6206, where the last character varies; `65..` on a 5-pin ME6211) are community knowledge |
 | Radio header 5 V budget | ❓ unknown | — |
 
@@ -104,7 +104,8 @@ The firmware keeps the power demand low on purpose:
   peak is for 21 dBm; at 8.5 dBm the peak current is lower (🟡 no datasheet figure at that level).
 - **Wi-Fi is switched off** as soon as NTP has answered, normally a few seconds after power-up. After that the ESP32
   only runs a UART. The chip draws 23–28 mA at 160 MHz with Wi-Fi clock-gated (✅ datasheet Table 5-8, modem-sleep);
-  flash access can add about 10 mA (footnote 3 of the same table); allow about 25–45 mA for the whole board (🟡).
+  it can be higher during flash access (footnote 3 of the same table quotes 10 mA for SPI 2-line flash); allow
+  about 25–45 mA for the whole board (🟡).
 - If the first attempt fails (no join within 25 s, or no NTP answer within 30 s), it makes a second attempt 30 s
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
@@ -114,11 +115,12 @@ The firmware keeps the power demand low on purpose:
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
 header's supply turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log).
-- **Type: an aluminium electrolytic** (a polymer one also works), 10 V or more, **polarity marked: + to 5V**. The
-  board's own input capacitors are small ceramics, and a low-loss ceramic at the end of a ~10 cm wire behind a supply
-  that is switched on hard (*Port power*, three times in a row for the portal trick) forms an underdamped LC circuit
-  that can ring to twice the supply voltage or more (AN88 measured 57 V from a 24 V step); the TLV757P on the XIAO
-  is rated 6.0 V absolute maximum (✅ SBVS322C §5.1). An electrolytic's series resistance damps that ringing (🟡 the mechanism is from
+- **Type: an aluminium electrolytic** (a polymer one also works), 10 V or more, **polarity marked: + to 5V**. Why
+  not a ceramic: the board's own input capacitors are small ceramics, and *adding* a large low-loss ceramic at the end
+  of a ~10 cm wire behind a supply that is switched on hard (*Port power*, three times in a row for the portal
+  trick) forms an underdamped LC circuit that can ring to twice the supply voltage or more (AN88 measured 57 V
+  from a 24 V step); the TLV757P on the XIAO is rated 6.0 V absolute maximum (✅ SBVS322C §5.1). An electrolytic's
+  series resistance damps that ringing (🟡 the mechanism is from
   [ADI/LTC Application Note 88](https://www.analog.com/media/en/technical-documentation/application-notes/an88f.pdf),
   "Ceramic Input Capacitors Can Cause Overvoltage Transients"; not measured on this wiring).
 - **Never a solid tantalum**: on a rail that is switched on hard, the inrush surge can make one fail short (✅
@@ -153,10 +155,11 @@ shorted together through the cable. Either:
    3.9–4.3 V at Wi-Fi peak current if the header gives a full 5.0 V: 5 V minus two diode drops of about 0.3–0.5 V each
    at a few hundred mA, minus ~0.1 V across the XIAO's polyfuse (🟡 the header voltage and the drops at the actual
    current are not measured; even ~3.8 V would still clear the TLV757P's ≤ 475 mV dropout at 1 A, while the ME6211 has
-   about 260 mV at 200 mA). It works, but don't add anything else in series. The diode stops USB from feeding the
-   radio's 5 V rail. It does **not** stop the radio from feeding the computer's VBUS. In practice the radio side sits a
-   diode drop *below* the USB's 5 V, so the computer supplies the board, but this is 🟡 not a guarantee. Prefer option 1
-   whenever you can.
+   about 260 mV typical at 200 mA, roughly 0.45 V by extrapolation at the 335 mA peak, so a SuperMini at ~3.8 V would
+   be right at the edge, ~3.35 V out). It works, but don't add
+   anything else in series. The diode stops USB from feeding the radio's 5 V rail. It does **not** stop the radio
+   from feeding the computer's VBUS. In practice the radio side sits a diode drop *below* the USB's 5 V, so the
+   computer supplies the board, but this is 🟡 not a guarantee. Prefer option 1 whenever you can.
 
 ### 1.6 Ground
 
@@ -176,7 +179,8 @@ engineering precautions (🟡), not measured results:
   the radio. A grip pocket at the side or bottom of the back shell works. Keep the antenna (the PCB antenna end of
   a SuperMini, or the XIAO's flexible U.FL antenna) **clear of the metal gimbal frames and of the battery**.
 - To be extra safe, **power the radio on and wait about 3 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
-  to 1, which limits Wi-Fi to roughly the first minute (scan, join and NTP timeouts included).
+  to 1, which limits Wi-Fi to roughly the first minute (≤ ~70 s: the ~3 s start delay, a scan of up to ~10 s,
+  the 25 s join timeout and the 30 s NTP timeout).
 
 ### 1.8 Header 5 V switching (useful, and needed for the setup-portal trick)
 

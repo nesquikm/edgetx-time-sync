@@ -20,10 +20,10 @@ knows the time from the internet.
 EdgeTX v3.0 adds automatic drift learning ([PR #7763](https://github.com/EdgeTX/edgetx/pull/7763)). It is not in 2.12.x,
 and 3.0 is only out as a release candidate (v3.0.0-rc1) so far. Syncs from this device go through the same
 `rtcAdjust()` → `rtcSetTime()` path, so 3.0 can learn from them, but only on a radio that drifts **less than
-200 ppm**: it ignores a correction that implies more ("clock assumed moved on purpose", `RTC_CALIB_MAX_PPM`), or
-that comes less than a day after the previous one (`RTC_CALIB_MIN_ELAPSED`). The +289 ppm radio from #7759 is over
-that cap, so 3.0 would learn nothing from it; this device keeps such a radio right anyway (🟡 from reading the
-v3.0.0-rc1 `rtc.cpp`, untested).
+200 ppm**. 3.0 still sets the clock on every correction, but it doesn't learn from one that implies more ("clock
+assumed moved on purpose", `RTC_CALIB_MAX_PPM`), or that comes less than a day after the previous one
+(`RTC_CALIB_MIN_ELAPSED`). The +289 ppm radio from #7759 is over that cap, so 3.0 would learn nothing from it; this
+device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cpp`, untested).
 
 ## How it works
 
@@ -56,7 +56,7 @@ v3.0.0-rc1 `rtc.cpp`, untested).
 
 | Part | Notes |
 |---|---|
-| **Seeed XIAO ESP32C3** *or* **ESP32-C3 SuperMini** | XIAO: well documented, 1 A LDO behind a 500 mA polyfuse, external U.FL antenna (included): **attach the U.FL antenna before the first USB power-up, flashing included**. SuperMini: tiny and cheap with a PCB antenna. **Get one with the ME6211 regulator**, not a 200 mA XC6206 clone. Community lore for telling them apart: a 5-pin chip marked `65..` is the ME6211, a 3-pin one marked `662x` (often `662K`; the last character varies) the XC6206. |
+| **Seeed XIAO ESP32C3** *or* **ESP32-C3 SuperMini** | XIAO: well documented, 1 A LDO behind a 500 mA polyfuse, external U.FL antenna (included): **attach the U.FL antenna before the first USB power-up, flashing included**. SuperMini: tiny and cheap with a PCB antenna. **Get one with the ME6211 regulator** (about 500 mA, typical), not a 200 mA XC6206 clone. Community lore for telling them apart: a 5-pin chip marked `65..` is the ME6211, a 3-pin one marked `662x` (often `662K`; the last character varies) the XC6206. |
 | **JST-GH 1.25 mm 4-pin pigtail** (single-ended, "GHR" cable housing) | For the radio's UART5 header. Wire colours are arbitrary: map them with a meter. |
 | **1 kΩ resistor** (any small one: ¼ W through-hole or 0805) | **Required, one per ESP32**, whichever route you build (two if you build one of each). It goes in series with GPIO21, soldered at the ESP32 end under heat-shrink. It current-limits wiring mistakes. See [electrical §1.3](docs/electrical.md#13-logic-levels-both-directions). |
 | Schottky diode, e.g. 1N5817 / SS14 (optional) | Lets you plug USB into the ESP32 without back-feeding the radio. See [electrical §1.5](docs/electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time). |
@@ -258,10 +258,10 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    the header (it is keyed; never force it) and measure at its loose ends, landed in a screw terminal or taped apart
    so they can't touch: which **colour** is GND, 5V, RX and TX on *your* pigtail, and does 5V follow *Port power*?
    **Accept 4.75–5.25 V on the 5V wire.** Anything outside that range, especially above 5.5 V or near the battery
-   voltage (7–8 V): **STOP, don't connect the ESP32** (its regulator input is rated 5.5 V, 6 V absolute maximum on the
-   XIAO; below 4.75 V suggests the wrong pin or a loaded rail). Also measure with the radio **off**, and off but
-   **charging on USB-C**: 5V should then be near 0 V. Write it all down. Finish with *Port power* **OFF**, then the
-   battery back out.
+   voltage (7–8 V): **STOP, don't connect the ESP32** (the XIAO's regulator input is rated 5.5 V, 6 V absolute
+   maximum; the SuperMini's ME6211 6.5 V absolute maximum; below 4.75 V suggests the wrong pin or a loaded rail).
+   Also measure with the radio **off**, and off but **charging on USB-C**: 5V should then be near 0 V. Write it all
+   down. Finish with *Port power* **OFF**, then the battery back out.
 4. **Solder the pigtail to the ESP32**, battery out, pigtail unplugged from the radio:
    - use the pigtail's own thin wires (typically 28 AWG) or 26–30 AWG silicone wire, kept short but with enough slack
      to reach the mounting spot;
@@ -278,9 +278,12 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    **off** (battery in, *Port power* still OFF from step 3), plug in the JST-GH plug the right way round, and lay the
    ESP32 on an insulating surface (not on the board). Power the radio on, switch *Port power* ON and watch: the
    SuperMini's LED flickers, then blinks fast; nothing gets warm; after about 2 minutes the radio clock is corrected
-   (set it 1 minute wrong first to see it). While it blinks fast (Wi-Fi on), measure the ESP32's 5V pad against GND:
-   it should stay at about **4.5 V or more**; lower is an early warning of brownouts. Anything odd: *Port power* OFF
-   and investigate before going further.
+   (set it 1 minute wrong first to see it). While Wi-Fi is on (SuperMini: the LED blinks fast; XIAO, which has no
+   LED: within the first ~30 s after *Port power* ON), measure the ESP32's 5V against GND at the solder joint on the
+   wire side, or with a clip lead, never with a bare probe tip on the pad (on the XIAO the 5V pad sits next to GND):
+   it should stay at about **4.5 V or more** (**≥ ~4.2 V** with the Schottky fitted, one diode drop below the
+   header); lower is an early warning of brownouts. Anything odd: *Port power* OFF and investigate before going
+   further.
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−
      pads** on the underside: they are live (up to ~4.2 V from the on-board charger) whenever the board is powered,
@@ -306,9 +309,8 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 - Time zone and DST are the radio's settings, not ours.
 - With the defaults Wi-Fi may be active during the first **~3 minutes** after the ESP32 powers up (two attempts; the
   window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~10 s for a
-  blocking scan to return). Wait about 3 minutes after
-  power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1 (about 1 minute worst case). The setup portal, which only
-  runs when you ask for it, is separate.
+  blocking scan to return). Wait about 3 minutes after power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1
+  (about 1 minute worst case, ≤ ~70 s). The setup portal, which only runs when you ask for it, is separate.
 - NMEA years run 2000–2099. This build (Arduino-ESP32 2.x) uses a 32-bit `time_t`, so **any** build of it stops
   working in January 2038 (it fails safe: the year guard sends status V and the radio is left alone). Rebuild with a
   newer core before then.
@@ -323,8 +325,8 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | Clock off by whole hours | The radio's **Time zone** setting |
 | ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 22–47 µF electrolytic capacitor, check the regulator (XC6206 clones) |
 | Never connects | The SSID/password; the portal saves one network; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. Antenna inside the shell: try the XIAO's external antenna |
-| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON under 2 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
-| GPS never locks although the USB log shows NMEA going out | Power-cycle the radio. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it then keeps until it restarts. It never sets a wrong time that way, it just gets none |
+| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
+| GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the AUX port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it can then keep until the radio restarts. It never sets a wrong time that way, it just gets none |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal |
 
 ## Repository layout
