@@ -17,6 +17,7 @@ SCRIPT = os.path.join(REPO, "tools", "package_release.sh")
 NOTES = os.path.join(REPO, ".github", "release-notes.md")
 
 ENVS = ["xiao_esp32c3", "supermini_esp32c3", "xiao_esp32c3_crsf", "supermini_esp32c3_crsf"]
+APP_ENVS = ["xiao_esp32c3", "supermini_esp32c3"]  # firmware-<env>.bin published for these only
 MARKER = b"TSYNC-PRIVATE-BUILD"
 URL = "https://github.com/example/tsync"
 VERSION = "0.1.0"
@@ -120,8 +121,8 @@ class PackageRelease(unittest.TestCase):
         if url:
             args += ["--repo-url", URL]
         e = dict(os.environ)
-        e.pop("GITHUB_SERVER_URL", None)
-        e.pop("GITHUB_REPOSITORY", None)
+        for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_ACTIONS"):
+            e.pop(name, None)
         e.update(env or {})
         return subprocess.run(args + list(extra), cwd=self.tmp, env=e, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, universal_newlines=True)
@@ -131,13 +132,15 @@ class PackageRelease(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
-    def refused(self, why, *a, **kw):
+    def refused(self, why, *a, keep=(), **kw):
         r = self.run_script(*a, **kw)
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn(why, r.stderr)
         self.assertNotIn("release set ready", r.stdout)
+        self.assertNotIn("LOCAL DRY RUN", r.stdout)
         out = kw.get("out") or self.out
-        self.assertFalse(os.path.exists(os.path.join(out, "SHA256SUMS")))
+        # Nothing it wrote stays behind (only what was there before: keep).
+        self.assertEqual(sorted(os.listdir(out)) if os.path.exists(out) else [], sorted(keep))
         if out == self.out:
             shutil.rmtree(out, ignore_errors=True)
         return r
@@ -151,11 +154,12 @@ class PackageRelease(unittest.TestCase):
     def test_the_full_set(self):
         r = self.ok()
         zip_name = "TimeSync-lua-%s.zip" % VERSION
-        assets = sorted(["merged-%s.bin" % e for e in ENVS] + ["firmware-%s.bin" % e for e in ENVS]
+        assets = sorted(["merged-%s.bin" % e for e in ENVS] + ["firmware-%s.bin" % e for e in APP_ENVS]
                         + [zip_name])
         self.assertEqual(sorted(os.listdir(self.out)),
                          sorted(assets + ["SHA256SUMS", "release-notes.md"]))
-        for env in ENVS:
+        self.assertEqual(len(assets), 7)  # the CRSF app images stay out: USB takes the merged image
+        for env in APP_ENVS:
             with open(os.path.join(self.images, "firmware-%s.bin" % env), "rb") as f:
                 self.assertEqual(self.file("firmware-%s.bin" % env), f.read())
         sums = self.file("SHA256SUMS").decode()
@@ -229,6 +233,7 @@ class PackageRelease(unittest.TestCase):
         self.assertNotIn("{{", notes)
         for env in ENVS:
             self.assertIn("`merged-%s.bin`" % env, notes)
+        for env in APP_ENVS:
             self.assertIn("`firmware-%s.bin`" % env, notes)
 
     def test_repo_url_from_github_actions(self):
@@ -260,16 +265,19 @@ class PackageRelease(unittest.TestCase):
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_refuses_the_repo_and_git_folders(self):
-        self.refused("the repo itself", out=self.repo)
+        self.refused("the repo itself", out=self.repo, keep=os.listdir(self.repo))
         self.refused("inside .git", out=os.path.join(self.repo, ".git", "x"))
 
     def test_refuses_a_folder_that_isnt_empty(self):
         os.makedirs(self.out)
-        open(os.path.join(self.out, "old.bin"), "w").close()
-        self.refused("isn't empty")
+        # Someone else's files, even with an asset's name, are left alone.
+        for name in ("old.bin", "merged-xiao_esp32c3.bin", "SHA256SUMS"):
+            open(os.path.join(self.out, name), "w").close()
+        self.refused("isn't empty", keep=("old.bin", "merged-xiao_esp32c3.bin", "SHA256SUMS"))
 
     def test_refuses_a_missing_image(self):
-        for name in ("merged-supermini_esp32c3_crsf.bin", "firmware-xiao_esp32c3.bin"):
+        for name in ("merged-supermini_esp32c3_crsf.bin", "firmware-xiao_esp32c3.bin",
+                     "firmware-xiao_esp32c3_crsf.bin"):
             os.remove(os.path.join(self.images, name))
             self.refused(name + " is missing")
             write_images(self.images, self.expected)
@@ -340,6 +348,115 @@ class PackageRelease(unittest.TestCase):
         with open(os.path.join(self.images, "merged-xiao_esp32c3.bin"), "wb") as f:
             f.write(make_merged(other))
         self.refused("the app at 0x10000 isn't firmware-xiao_esp32c3.bin")
+
+    def test_refuses_a_crsf_merged_image_of_another_build(self):
+        # The CRSF app image isn't published, but its merged image is still checked against it.
+        other = make_app("supermini_esp32c3_crsf", self.expected, size=6001)
+        with open(os.path.join(self.images, "merged-supermini_esp32c3_crsf.bin"), "wb") as f:
+            f.write(make_merged(other))
+        self.refused("the app at 0x10000 isn't firmware-supermini_esp32c3_crsf.bin")
+
+    def test_refuses_a_crsf_build_of_another_commit(self):
+        self.check_descriptor_refused("xiao_esp32c3_crsf", self.expected + "-dirty")
+
+    def test_cleans_up_a_folder_it_created(self):
+        out = os.path.join(self.repo, "dist", "rel")
+        app = make_app("xiao_esp32c3", self.expected, extra=MARKER)
+        write_images(self.images, self.expected, {"xiao_esp32c3": app})
+        self.refused("contains TSYNC-PRIVATE-BUILD", out=out)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_cleans_up_a_folder_it_was_given(self):
+        self.put(".github/release-notes.md", b"{{NOPE}}\n")
+        os.makedirs(self.out)
+        self.refused("unknown placeholder {{NOPE}}")  # an empty folder given stays, empty
+        os.makedirs(self.out)
+        write_images(self.images, self.expected,
+                     {"supermini_esp32c3": make_app("supermini_esp32c3", self.expected, extra=b"/Users/x/")})
+        self.put(".github/release-notes.md", open(NOTES, "rb").read())
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(os.listdir(self.out), [])  # SHA256SUMS never written, the rest removed
+
+    # ---- local paths ----
+
+    def with_bytes(self, data, env="xiao_esp32c3"):
+        write_images(self.images, self.expected, {env: make_app(env, self.expected, extra=data)})
+
+    def test_refuses_a_local_path(self):
+        for path in (b"/Users/someone/.platformio/x.c", b"/private/var/tmp/x.c",
+                     b"/var/folders/ab/cd/T/x.c", b"/home/alice/.platformio/x.c", b"/home/runnerx/x.c",
+                     b"/home//x", b"/tmp/pio/packages/framework-arduinoespressif32/cores/esp32/x.c",
+                     b"/opt/p/packages/toolchain-riscv32-esp/x.h",
+                     b"/home/runner/x/packages/framework-arduinoespressif32/x.c"):
+            for env in ("supermini_esp32c3", "xiao_esp32c3_crsf"):
+                self.with_bytes(b"\0" + path + b"\0", env)
+                r = self.refused("contains a local path")
+                self.assertIn(path.decode(), r.stderr)
+                self.assertIn("--allow-local-paths", r.stderr)
+
+    def test_refuses_a_local_path_in_the_bootloader_part(self):
+        path = os.path.join(self.images, "merged-xiao_esp32c3.bin")
+        data = bytearray(open(path, "rb").read())
+        data[0x200:0x200 + 9] = b"/Users/x/"
+        open(path, "wb").write(bytes(data))
+        self.refused("merged-xiao_esp32c3.bin contains a local path (/Users/x/")
+
+    def test_refuses_a_local_path_in_the_lua_zip(self):
+        self.put("radio/SCRIPTS/TOOLS/TimeSync/main.lua", b"-- /home/someone/x\n")
+        self.commit()
+        write_images(self.images, self.expected)
+        self.refused("TimeSync-lua-%s.zip contains a local path" % VERSION)
+
+    def test_a_runners_paths_are_fine(self):
+        self.with_bytes(b"\0/home/runner/.platformio/packages/framework-arduinoespressif32/cores/x.c\0"
+                        b"/home/runner/.platformio/packages/toolchain-riscv32-esp/y.h\0"
+                        b"/home/runner/work/esp32-arduino-lib-builder/esp-idf/z.c\0/IDF/components/a.c\0"
+                        b"/builds/idf/crosstool-NG/b.c\0/Users\0/privatex/\0")
+        r = self.ok()
+        self.assertIn("release set ready", r.stdout)
+
+    def test_allow_local_paths_is_a_dry_run(self):
+        self.with_bytes(b"\0/Users/someone/.platformio/x.c\0")
+        r = self.ok("--allow-local-paths")
+        self.assertNotIn("release set ready", r.stdout)
+        self.assertIn("LOCAL DRY RUN", r.stdout)
+        self.assertIn("never publish", r.stdout)
+        self.assertIn("NOTE: --allow-local-paths", r.stderr)
+        self.assertIn("firmware-xiao_esp32c3.bin contains a local path (/Users/someone/", r.stderr)
+        self.assertIn("SHA256SUMS", os.listdir(self.out))
+        for name in os.listdir(self.out):  # the set is listed
+            self.assertIn(os.path.join(os.path.realpath(self.out), name), r.stdout)
+
+    def test_allow_local_paths_keeps_every_other_check(self):
+        self.with_bytes(b"\0/Users/x/\0" + MARKER)
+        self.refused("contains TSYNC-PRIVATE-BUILD", "--allow-local-paths")
+
+    def test_allow_local_paths_never_in_github_actions(self):
+        self.refused("never in GitHub Actions", "--allow-local-paths", env={"GITHUB_ACTIONS": "true"})
+
+    # ---- secrets.h, with --no-build too ----
+
+    def test_refuses_a_secrets_h_anywhere(self):
+        for rel in ("include/secrets.h", "src/Secrets.H", "secrets.h", "test/deep/SECRETS.h"):
+            self.put(rel, b"#define X 1\n")
+            self.refused("secrets.h found")
+            os.remove(os.path.join(self.repo, rel))
+        self.ok()
+
+    def test_a_secrets_h_in_git_or_pio_is_not_the_tree(self):
+        self.put(".pio/libdeps/x/secrets.h", b"")
+        self.put(".git/secrets.h", b"")
+        self.put("include/secrets.example.h", b"")
+        self.put("include/secrets.h.bak", b"")
+        self.ok()
+
+    def test_refuses_notes_that_dont_name_an_asset(self):
+        notes = open(NOTES, "rb").read()
+        for name in (b"`firmware-supermini_esp32c3.bin`", b"`merged-xiao_esp32c3_crsf.bin`", b"SHA256SUMS"):
+            self.put(".github/release-notes.md", notes.replace(name, b"x"))
+            self.refused("doesn't name the asset %s" % name.decode().strip("`"))
 
     def test_refuses_a_short_merged_image(self):
         path = os.path.join(self.images, "merged-xiao_esp32c3.bin")
