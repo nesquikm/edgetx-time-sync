@@ -1,6 +1,8 @@
 #include <string.h>
 #include <unity.h>
 
+#include <initializer_list>
+
 #include "civil_time.h"
 #include "crsf.h"
 
@@ -55,15 +57,39 @@ static void test_gps_time_frame_rejects() {
   TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(f, sizeof f, t));
   t.millis = 999;
   TEST_ASSERT_EQUAL(13u, buildCrsfGpsTime(f, sizeof f, t));
-  // EdgeTX stores year - 2000 in a uint8_t: only 2000..2255 survive.
+  // EdgeTX stores year - 2000 in a uint8_t, and its RTC year - 1900 in
+  // another: only 2000..2155 survive.
   t.year = 1999;
   TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(f, sizeof f, t));
-  t.year = 2256;
+  t.year = 2156;
   TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(f, sizeof f, t));
   t.year = 2000;
   TEST_ASSERT_EQUAL(13u, buildCrsfGpsTime(f, sizeof f, t));
-  t.year = 2255;
+  t.year = 2155;
   TEST_ASSERT_EQUAL(13u, buildCrsfGpsTime(f, sizeof f, t));
+  // Every other field, just past its limit; and no buffer.
+  TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(nullptr, sizeof f, t));
+  const UtcTime good = utcFromUnix(1767225600);
+  for (int field = 0; field < 7; ++field) {
+    UtcTime b = good;
+    switch (field) {
+      case 0: b.month = 13; break;
+      case 1: b.day = 0; break;
+      case 2: b.day = 32; break;
+      case 3: b.hour = 24; break;
+      case 4: b.minute = 60; break;
+      case 5: b.second = 60; break;
+      default: b.millis = 1000; break;
+    }
+    TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(f, sizeof f, b));
+  }
+  UtcTime edge = good;
+  edge.month = 12;
+  edge.day = 31;
+  edge.hour = 23;
+  edge.minute = 59;
+  edge.second = 59;
+  TEST_ASSERT_EQUAL(13u, buildCrsfGpsTime(f, sizeof f, edge));
 }
 
 // Length byte limits: 2..62 (the whole frame must fit 64 bytes).
@@ -305,6 +331,30 @@ static void test_responder_hunts_and_reports_lock() {
   TEST_ASSERT_FALSE(lockReported);
 }
 
+// The period is wrap-safe and inclusive: exactly periodMs after the last send
+// is allowed, also across the millis() overflow (every ~49.7 days).
+static void test_responder_period_is_exact_and_wrap_safe() {
+  for (uint32_t t0 : {1000u, 4294967295u - 100u, 4294967295u - 250u, 4294967295u}) {
+    CrsfResponder r(400000, 115200, 1000, 250);
+    r.start(t0);
+    uint8_t ping[8];
+    const size_t n = makePingFrame(ping);
+    feedFrame(r, ping, n, t0);
+    TEST_ASSERT_TRUE(r.poll(t0, true, true) == CrsfResponder::Action::Send);
+    r.onSent(t0);
+    for (uint32_t d : {1u, 50u, 100u, 249u}) {  // before and after the wrap
+      feedFrame(r, ping, n, t0 + d);
+      TEST_ASSERT_TRUE(r.poll(t0 + d, true, true) == CrsfResponder::Action::None);
+    }
+    feedFrame(r, ping, n, t0 + 250);
+    TEST_ASSERT_TRUE(r.poll(t0 + 250, true, true) == CrsfResponder::Action::Send);
+    r.onSent(t0 + 250);
+    // And it keeps going, not stalled by the wrap.
+    feedFrame(r, ping, n, t0 + 500);
+    TEST_ASSERT_TRUE(r.poll(t0 + 500, true, true) == CrsfResponder::Action::Send);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc8_check_value);
@@ -320,5 +370,6 @@ int main(int, char**) {
   RUN_TEST(test_responder_answers_right_after_a_frame);
   RUN_TEST(test_responder_holds_back);
   RUN_TEST(test_responder_hunts_and_reports_lock);
+  RUN_TEST(test_responder_period_is_exact_and_wrap_safe);
   return UNITY_END();
 }

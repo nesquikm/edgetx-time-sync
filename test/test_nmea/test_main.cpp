@@ -173,6 +173,22 @@ static void test_builders_reject_bad_input() {
   TEST_ASSERT_EQUAL(0, buildGga(nullptr, 10, T(2026, 1, 1, 1, 1, 1)));
 }
 
+// Each time field on its own, just past and just at its limit, in both builders.
+static void test_builders_reject_each_time_field() {
+  char buf[kNmeaMaxSentence];
+  const UtcTime bad[] = {T(2026, 1, 1, 24, 0, 0), T(2026, 1, 1, 0, 60, 0), T(2026, 1, 1, 0, 0, 60),
+                         T(2026, 1, 1, 0, 0, 0, 1000)};
+  for (const UtcTime& t : bad) {
+    TEST_ASSERT_EQUAL(0, buildGga(buf, sizeof buf, t));
+    TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, t, FixStatus::Active));
+  }
+  const UtcTime edge = T(2026, 12, 31, 23, 59, 59, 999);
+  TEST_ASSERT_TRUE(buildGga(buf, sizeof buf, edge) > 0);
+  TEST_ASSERT_TRUE(buildRmc(buf, sizeof buf, edge, FixStatus::Active) > 0);
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, 0, edge, FixStatus::Active));
+  TEST_ASSERT_EQUAL(0, buildGga(buf, 0, edge));
+}
+
 static void test_centiseconds_truncate() {
   char buf[kNmeaMaxSentence];
   buildGga(buf, sizeof buf, T(2026, 1, 1, 23, 58, 59, 999));
@@ -237,13 +253,19 @@ static void test_nmea_pair_is_gga_then_rmc() {
   char pair[kNmeaPairMax];
   char g[kNmeaMaxSentence], r[kNmeaMaxSentence];
   const int64_t s = 1781000000;
-  const UtcTime t = utcFromUnix(s, 456);
-  const size_t n = buildNmeaPair(pair, sizeof pair, s, 456789, true);
+  // 459999 us: a millisecond more or less would change the centiseconds.
+  const UtcTime t = utcFromUnix(s, 459);
+  const size_t n = buildNmeaPair(pair, sizeof pair, s, 459999, true);
   const size_t ng = buildGga(g, sizeof g, t);
   const size_t nr = buildRmc(r, sizeof r, t, FixStatus::Active);
   TEST_ASSERT_EQUAL(ng + nr, n);
   TEST_ASSERT_EQUAL(0, strncmp(pair, g, ng));
   TEST_ASSERT_EQUAL_STRING(r, pair + ng);
+  // 460000 us: a millisecond less would change them the other way.
+  char g460[kNmeaMaxSentence];
+  buildNmeaPair(pair, sizeof pair, s, 460000, true);
+  TEST_ASSERT_EQUAL(ng, buildGga(g460, sizeof g460, utcFromUnix(s, 460)));
+  TEST_ASSERT_EQUAL(0, strncmp(pair, g460, ng));
   // Unsynced: status V; 1970 never goes out as A even if "synced".
   buildNmeaPair(pair, sizeof pair, s, 0, false);
   TEST_ASSERT_NOT_NULL(strstr(pair, ",V,"));
@@ -253,6 +275,16 @@ static void test_nmea_pair_is_gga_then_rmc() {
   TEST_ASSERT_EQUAL(0, buildNmeaPair(pair, 60, s, 0, true));
   TEST_ASSERT_EQUAL(0, buildNmeaPair(pair, sizeof pair, s, 1000000, true));
   TEST_ASSERT_EQUAL(0, buildNmeaPair(nullptr, sizeof pair, s, 0, true));
+  // Tiny buffers: nothing, room for GGA only, one byte short of the pair
+  // (the NUL needs a byte too), then just enough.
+  char small[kNmeaPairMax];
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(small, 0, s, 459999, true));
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(small, 1, s, 459999, true));
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(small, ng + 1, s, 459999, true));
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(small, ng + nr, s, 459999, true));
+  TEST_ASSERT_EQUAL(ng + nr, buildNmeaPair(small, ng + nr + 1, s, 459999, true));
+  TEST_ASSERT_EQUAL(0, strncmp(small, g, ng));
+  TEST_ASSERT_EQUAL_STRING(r, small + ng);
 }
 
 int main(int, char**) {
@@ -270,6 +302,7 @@ int main(int, char**) {
   RUN_TEST(test_builders_reject_bad_input);
   RUN_TEST(test_builders_reject_bad_input_kill_list);
   RUN_TEST(test_nmea_pair_is_gga_then_rmc);
+  RUN_TEST(test_builders_reject_each_time_field);
   RUN_TEST(test_centiseconds_truncate);
   RUN_TEST(test_stream_through_edgetx_model);
   RUN_TEST(test_stream_recovers_after_noise);

@@ -38,6 +38,7 @@ struct FakeHal : SyncHal {
     radio = true;
   }
   void joinBest(uint32_t budgetMs) override {
+    TEST_ASSERT_TRUE_MESSAGE(radio, "joinBest() with the radio off");
     ++joins;
     joinTimes.push_back(now);
     joinBudgets.push_back(budgetMs);
@@ -230,11 +231,34 @@ static void test_resync_success_and_failure() {
   TEST_ASSERT_EQUAL(0, h.count(SyncEvent::GaveUp));
   TEST_ASSERT_TRUE(m.state() == SyncState::Done);  // old time kept, next period scheduled
   TEST_ASSERT_FALSE(h.radio);
+  // Still offline next period: a fresh window, so again two attempts.
+  run(m, h, 3600000);
+  TEST_ASSERT_EQUAL(5, h.joins);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::ResyncFailed));
   // Next period: back online, it syncs again.
   h.connectAfterMs = 1000;
   run(m, h, 3600000);
-  TEST_ASSERT_EQUAL(4, h.joins);
+  TEST_ASSERT_EQUAL(6, h.joins);
   TEST_ASSERT_EQUAL(2, h.count(SyncEvent::NtpSynced));
+}
+
+// A re-sync needs a NEW NTP answer: the count from the previous sync must not
+// pass for one.
+static void test_resync_waits_for_a_fresh_ntp_answer() {
+  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000};
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 1000;
+  h.ntpAfterMs = 1000;
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  run(m, h, 10000);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpSynced));
+  h.ntpAfterMs = -1;  // connected, but NTP stays silent
+  run(m, h, 3600000 + 200000);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpSynced));
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::NtpTimeout));
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::ResyncFailed));
 }
 
 static void test_never_synced_with_resync_still_gives_up() {
@@ -304,6 +328,7 @@ int main(int, char**) {
   RUN_TEST(test_ntp_timeout_then_retry_succeeds);
   RUN_TEST(test_millis_wrap);
   RUN_TEST(test_resync_success_and_failure);
+  RUN_TEST(test_resync_waits_for_a_fresh_ntp_answer);
   RUN_TEST(test_never_synced_with_resync_still_gives_up);
   RUN_TEST(test_no_networks_never_touches_the_radio);
   RUN_TEST(test_window_beats_a_late_connect);

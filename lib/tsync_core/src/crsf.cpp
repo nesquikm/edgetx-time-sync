@@ -15,8 +15,10 @@ uint8_t crsfCrc8(const uint8_t* data, size_t len) {
 
 size_t buildCrsfGpsTime(uint8_t* out, size_t cap, const UtcTime& t) {
   if (out == nullptr || cap < kCrsfGpsTimeFrameLen) return 0;
-  // EdgeTX keeps year - 2000 in a uint8_t (telemetry/crossfire.cpp, GPS_TIME_ID).
-  if (t.year < 2000 || t.year > 2255 || t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 ||
+  // EdgeTX keeps year - 2000 in a uint8_t (telemetry/crossfire.cpp,
+  // GPS_TIME_ID), and its RTC year - 1900 in another (rtc.h struct gtm: "Limited
+  // to the year 2155"). Unreachable in practice: decideStatus() stops at 2099.
+  if (t.year < 2000 || t.year > 2155 || t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 ||
       t.hour > 23 || t.minute > 59 || t.second > 59 || t.millis > 999) {
     return 0;
   }
