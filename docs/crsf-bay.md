@@ -38,33 +38,54 @@ during 00:00 or 23:59 UTC.
   module with an external Ghost module (✅ `areModulesConflicting()` in
   [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp)).
 - The bay's power is the raw 2S battery (6.6–8.4 V), so you need a **5 V buck converter**.
-- The S.Port line is **half-duplex and inverted** (idle low): the radio sends its channel frames on the same wire.
+- The S.Port line is **half-duplex and inverted** (idle low): the radio sends its own frames on the same wire.
   On the STM32H7, EdgeTX's "normal" CRSF polarity turns the USART's own pin inversion on, and it enables a
   pull-down ([`hal/module_port.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/hal/module_port.cpp),
   [`boards/generic_stm32/module_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/module_ports.cpp)
   `_sport_set_inverted`, [`stm32_usart_driver.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/common/arm/stm32/stm32_usart_driver.cpp)).
   The firmware therefore runs its pin inverted with a weak pull-down. It listens, and in the gap right after a
-  complete radio frame it switches its pin to output, sends 13 bytes (about 0.33 ms at 400 kbaud) and switches back
-  to input.
-- At 400 kbaud EdgeTX sends a channel frame every **4 ms** (`CROSSFIRE_FRAME_PERIODS` in
-  [`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)). A
-  26-byte frame takes about 0.65 ms, which leaves a gap of about 3.3 ms. The firmware polls once per millisecond,
-  so its reply should fit in that gap. If a reply ever collides with a radio frame, the radio drops it (bad CRC) and
-  the next attempt comes 0.5 s later.
+  complete, valid radio frame it switches its pin to output, sends 13 bytes (about 0.33 ms at 400 kbaud, 1.13 ms at
+  115200) and switches back to input.
+- What the radio sends: one frame per period, **4 ms** at 400 kbaud and **16 ms** at 115200
+  (`CROSSFIRE_FRAME_PERIODS` in
+  [`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)). After
+  a model-ID frame, a real module answers the radio's device ping. This firmware never does (it sends no
+  `DEVICE_INFO`), so `crossfireModuleStatus.queryCompleted` stays false and the radio sends a **6-byte ping**
+  (`C8 04 28 00 EA` + CRC) every period instead of its **27-byte channel frame** (`EE 19 16`, 22 channel bytes, a
+  status byte, CRC) (✅ `setupPulsesCrossfire` in
+  [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)). The
+  firmware replies after either kind.
+- The gap after a radio frame: at 400 kbaud a ping takes 0.15 ms and a channel frame 0.68 ms, which leaves
+  3.85 ms or 3.3 ms of a 4 ms period; at 115200 they take 0.52 ms or 2.3 ms, which leaves 15.5 ms or 13.7 ms of
+  16 ms. The firmware polls once per millisecond, so its reply should fit in the gap.
+- The firmware replies **every 250 ms**. EdgeTX declares a module dead when it hasn't sent a valid frame for 500 ms
+  (`MODULE_ALIVE_TIMEOUT`), and sends the model-ID frame again when it comes back; replying at half that period keeps
+  the "module" alive. If a reply ever collides with a radio frame, the radio drops it (bad CRC) and the next one
+  comes 250 ms later. The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
+  waiting for NTP (a re-sync with `TSYNC_RESYNC_HOURS`), so that Wi-Fi can't delay a reply into the next radio
+  frame.
+- The bay's power follows the external module, so selecting the "Clock sync" model and leaving it again quickly
+  powers the ESP32 up and down. **Three quick model switches in a row open the setup portal**, as three quick power
+  cycles do on the AUX route: an **open** Wi-Fi access point for 5 minutes, unless you set `TSYNC_PORTAL_PASSWORD`
+  (recommended, see the [README](../README.md#wi-fi-setup-no-credentials-in-the-repo)). Stay on the model for more
+  than a few seconds each time (🟡 that a model switch cycles the bay power this way is inferred, not
+  measured).
 
 ## What is uncertain
 
 - ❓ **Bay pin order** on the MK3. Measure: GND, VBAT (only live with an external module type set, 🟡) and the S.Port
-  pin (idles at a logic level, and shows the radio's CRSF frames on a scope).
+  pin (idles at a logic level, and shows the radio's CRSF frames on a scope). See the measuring step under
+  [Wiring](#wiring).
 - ❓ Whether the bay signal is the bare PA9 pin or passes through a resistor or buffer.
 - ❓ Whether the MK3 has a board-level inverter or buffer on the bay pin. The firmware's pin definitions show none, so
   the bay should carry the inverted, idle-low signal described above. Check with a scope or logic analyser: idle
   low, with active-high pulses during the radio's frames.
-- ✅ Baud rate: on the TX16S MK3 the EdgeTX **default for an external CRSF module is 115200** with a 16 ms frame
-  period, because `SPORT_MAX_BAUDRATE` is not defined for this target, so stored value 0 maps to index 0
-  ([`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)).
-  The firmware uses 400 000, so you **must** set the model's external module baud rate to **400K**. Or rebuild with
-  `-DTSYNC_CRSF_BAUD=115200`.
+- ✅ Baud rate: on the TX16S MK3 the EdgeTX **default for an external CRSF module is 115200** (shown as **115k**)
+  with a 16 ms frame period, because `SPORT_MAX_BAUDRATE` is not defined for this target, so stored value 0 maps to
+  index 0 ([`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)).
+  🟡 The firmware detects the baud rate itself: it starts at 400000 and, if no valid CRSF frame arrives within about
+  1 s, alternates between 400000 and 115200 until one locks. The USB log says which one did. So either setting
+  works; **400k** is recommended (a 4 ms frame period instead of 16 ms).
 - At power-up, until the firmware has configured it, GPIO21 is the ESP32's UART0 TX: it idles high and carries the
   ROM boot log onto the idle-low bay line for a fraction of a second. Through the 1 kΩ resistor this is harmless, and
   the radio discards it (no valid frame). Keep VBAT well away from the S.Port wire: with EdgeTX's pull-down enabled,
@@ -81,16 +102,25 @@ during 00:00 or 23:59 UTC.
 ```
 
 Check the buck converter's output with a meter **before** connecting the ESP32. Fixed-output modules get mixed up.
+
+**Measure the bay's S.Port pin before connecting anything to it.** Select the "Clock sync" model (external module
+CRSF, so the bay is live) and check:
+- with a meter, the pin **idles low** (near 0 V; the frames lift the average only slightly);
+- with a scope or logic analyser, its pulses go **no higher than 3.3 V**;
+- whether there are parts on it (a series resistor, a buffer, ESD diodes) between the bay pin and PA9, if you can
+  see them.
+
+If the pin idles high, or swings above 3.3 V, **stop**: this route's assumptions don't hold for your radio.
 **Never plug USB into the ESP32 while the buck feeds it:** the board's 5V pad is its USB VBUS (see
 [electrical.md §1.5](electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 
 ## Radio setup (dedicated "Clock sync" model)
 
 1. Create a new model. *Internal RF*: off (or leave it; it doesn't matter). *External RF*: **CRSF**, baud
-   **400K** (required: the default is 115200).
-2. *SYS → Radio Setup* (the radio settings page) *→ GPS*: **Adjust RTC = ON**, and set your *Time zone*.
+   **400k** (recommended; **115k**, the default, also works: the firmware detects either).
+2. *SYS → Radio Settings → GPS*: **Adjust RTC = ON**, and set your *Time zone*.
 3. Power on the ESP32 (it gets power from the bay once the external module is enabled), wait for NTP, then
-   on the model's telemetry page press **Discover new** until a GPS date/time sensor appears. Stop discovery.
+   on the model's telemetry page press **Discover new** until a GPS date/time sensor appears. Then press **Stop**.
 4. From now on: select this model for about 2 minutes whenever you want the clock fixed. Remember that `rtcAdjust`
    does nothing in the first ~60 s after the radio boots.
 
