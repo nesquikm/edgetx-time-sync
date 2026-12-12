@@ -269,6 +269,17 @@ static void test_late_press_wipes_ten_seconds_after_its_start() {
 static void test_press_from_the_first_sample() { forEachStart(pressFromTheFirstSample); }
 static void test_release_after_the_wipe_moment_is_wipe() { forEachStart(releaseJustAfterWipeMomentIsWipe); }
 
+// The first released sample lands exactly wipeMs after the press began: the
+// button was held the whole 10 s, so it is a Wipe.
+static void test_release_seen_exactly_at_the_wipe_time_is_wipe() {
+  for (uint32_t s : kStarts) {
+    BootGesture g = make(s);
+    expect(g, 0, true, R::Waiting);
+    expect(g, 100, true, R::Waiting);  // registered
+    expect(g, kWipe, false, R::Wipe);
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_no_press_exactly_at_window_end);
@@ -289,5 +300,6 @@ int main(int, char**) {
   RUN_TEST(test_late_press_wipes_ten_seconds_after_its_start);
   RUN_TEST(test_press_from_the_first_sample);
   RUN_TEST(test_release_after_the_wipe_moment_is_wipe);
+  RUN_TEST(test_release_seen_exactly_at_the_wipe_time_is_wipe);
   return UNITY_END();
 }

@@ -6,6 +6,7 @@
 
 #include <string.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -505,6 +506,89 @@ static void test_serialize_cap_too_small() {
   TEST_ASSERT_EQUAL_UINT32(0, serializeNetworks(l, nullptr, 1000));
 }
 
+// --- Gaps found by mutation testing ---------------------------------------
+
+// 'G' is not a hex digit (the 64-character form is a raw PSK in hex).
+static void test_64_char_password_with_g_is_invalid() {
+  std::string p = rep('a', 63) + "G";
+  TEST_ASSERT_FALSE(validNetworkPassword(p.c_str(), p.size()));
+  p = rep('F', 64);
+  TEST_ASSERT_TRUE(validNetworkPassword(p.c_str(), p.size()));
+}
+
+// A forgotten entry leaves no password behind in the freed slot.
+static void test_forget_wipes_the_freed_slot() {
+  NetworkList l;
+  fill5(l);
+  TEST_ASSERT_TRUE(l.forget(1));
+  TEST_ASSERT_EQUAL_UINT32(4, l.size());
+  TEST_ASSERT_EQUAL_CHAR(0, l.at(4).pass[0]);  // the old last slot
+  TEST_ASSERT_EQUAL_CHAR(0, l.at(4).ssid[0]);
+}
+
+// Parses a copy of `b` in a heap buffer of exactly its size, so that
+// AddressSanitizer catches any read past the end.
+static NetBlobStatus parseExact(const Blob& b, NetworkList& l) {
+  std::unique_ptr<uint8_t[]> buf(new uint8_t[b.size()]);
+  memcpy(buf.get(), b.data(), b.size());
+  return deserializeNetworks(buf.get(), b.size(), l);
+}
+
+// A blob whose CRC's first byte is in [lo, hi]: the parser, missing a bounds
+// check, would read that byte as a length and run past the end.
+static Blob blobWithCrcByte(uint8_t lo, uint8_t hi, uint8_t count, bool withPass) {
+  for (int c = 0; c < 4096; ++c) {
+    const std::string ssid = "net" + std::to_string(c);
+    Blob b = {'T', 'N', kNetBlobVersion, count};
+    b.push_back(static_cast<uint8_t>(ssid.size()));
+    b.insert(b.end(), ssid.begin(), ssid.end());
+    if (withPass) b.push_back(0);
+    appendCrc(b);
+    const uint8_t first = b[b.size() - 4];
+    if (first >= lo && first <= hi) return b;
+  }
+  TEST_FAIL_MESSAGE("no suitable CRC found");
+  return Blob();
+}
+
+// The count claims one entry more than the blob holds.
+static void test_count_past_the_entries_is_corrupt_without_overread() {
+  NetworkList l;
+  const Blob b = blobWithCrcByte(4, 31, 2, true);
+  TEST_ASSERT_TRUE(parseExact(b, l) == NetBlobStatus::Corrupt);
+  TEST_ASSERT_EQUAL_UINT32(0, l.size());
+}
+
+// The blob ends right after an SSID: no password length byte.
+static void test_blob_ending_after_an_ssid_is_corrupt_without_overread() {
+  NetworkList l;
+  const Blob b = blobWithCrcByte(8, 64, 1, false);
+  TEST_ASSERT_TRUE(parseExact(b, l) == NetBlobStatus::Corrupt);
+  TEST_ASSERT_EQUAL_UINT32(0, l.size());
+}
+
+// A stored password with a NUL inside is rejected, not truncated.
+static void test_stored_password_with_nul_is_corrupt() {
+  NetworkList l;
+  const Blob b = makeBlob(kNetBlobVersion, 1, {{"home", std::string("abcdefgh\0", 9)}});
+  TEST_ASSERT_TRUE(deserializeNetworks(b.data(), b.size(), l) == NetBlobStatus::Corrupt);
+  TEST_ASSERT_EQUAL_UINT32(0, l.size());
+}
+
+// Shorter than header + CRC: Corrupt, without reading past the end.
+static void test_tiny_blobs_are_corrupt() {
+  for (size_t n = 0; n < kNetBlobHeader + 4; ++n) {
+    Blob b = {'T', 'N', kNetBlobVersion, 0, 0, 0, 0, 0};
+    b.resize(n);
+    NetworkList l;
+    if (n == 0) {
+      TEST_ASSERT_TRUE(deserializeNetworks(nullptr, 0, l) == NetBlobStatus::Corrupt);
+    } else {
+      TEST_ASSERT_TRUE(parseExact(b, l) == NetBlobStatus::Corrupt);
+    }
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_ssid_lengths);
@@ -539,5 +623,11 @@ int main(int, char**) {
   RUN_TEST(test_invalid_fields_inside_are_corrupt);
   RUN_TEST(test_failure_clears_a_nonempty_list);
   RUN_TEST(test_serialize_cap_too_small);
+  RUN_TEST(test_64_char_password_with_g_is_invalid);
+  RUN_TEST(test_forget_wipes_the_freed_slot);
+  RUN_TEST(test_count_past_the_entries_is_corrupt_without_overread);
+  RUN_TEST(test_blob_ending_after_an_ssid_is_corrupt_without_overread);
+  RUN_TEST(test_stored_password_with_nul_is_corrupt);
+  RUN_TEST(test_tiny_blobs_are_corrupt);
   return UNITY_END();
 }

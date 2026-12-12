@@ -821,6 +821,67 @@ static void test_describe_every_result() {
   }
 }
 
+// --- Gaps found by mutation testing ---------------------------------------
+
+static void test_portal_password_with_unit_separator_is_refused() {
+  const char pw[] = "abcd\x1f" "efgh";
+  TEST_ASSERT_TRUE(checkPortalPassword(pw, 9, pw, 9) == NetResult::PortalPwChars);
+  const char ok[] = "abcd efgh";  // 0x20 is printable
+  TEST_ASSERT_TRUE(checkPortalPassword(ok, 9, ok, 9) == NetResult::Ok);
+}
+
+// The largest possible list, exactly kNetBlobMax bytes, loads.
+static void test_load_full_size_blob() {
+  NetworkList l;
+  for (int i = 0; i < 5; ++i) {
+    std::string s(31, static_cast<char>('a' + i));
+    TEST_ASSERT_TRUE(l.save(s.c_str(), std::string(64, 'f').c_str()) == NetworkList::SaveResult::Added);
+  }
+  store->putList(l);
+  TEST_ASSERT_EQUAL_UINT32(kNetBlobMax, store->listBlob.size());
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(m.load() == NetBlobStatus::Ok);
+  TEST_ASSERT_EQUAL_UINT32(5, m.list().size());
+}
+
+// On a full list, re-saving the FIRST network is an update, not ListFull.
+static void test_full_list_update_of_the_first_entry() {
+  storedWith(5);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.checkSave("net0", 4, "password2", 9, nullptr, 0, nullptr, 0) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.commitSave("net0", "password2", nullptr) == NetResult::Updated);
+  TEST_ASSERT_EQUAL_STRING("net0", m.list().at(0).ssid);
+  TEST_ASSERT_EQUAL_STRING("password2", m.list().at(0).pass);
+}
+
+// First setup: the list write fails, and so does the rollback of the
+// password. The password IS in flash, so the AP must use it.
+static void test_failed_rollback_keeps_the_password_in_force() {
+  store->saveListFail.failOn = -1;
+  store->clearPwFail.failOn = -1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", "new-portal-pw") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(store->hasPw);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_EQUAL_STRING("new-portal-pw", m.apPassword());
+  TEST_ASSERT_EQUAL_UINT32(0, m.list().size());
+}
+
+// An index equal to the size (one past the last) is not an entry, even with
+// an SSID that matches the empty slot.
+static void test_index_one_past_the_end() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.forget(2, "net2") == NetResult::Ok);  // slot 2 is now empty (all zero)
+  TEST_ASSERT_TRUE(m.forget(2, "") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.moveUp(2, "") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.moveDown(2, "") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_EQUAL_UINT32(2, m.list().size());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_load_absent_is_empty_first_setup);
@@ -874,5 +935,10 @@ int main() {
   RUN_TEST(test_migrate_flag_fails_then_retry_is_exactly_once);
   RUN_TEST(test_migrate_unavailable_store);
   RUN_TEST(test_describe_every_result);
+  RUN_TEST(test_portal_password_with_unit_separator_is_refused);
+  RUN_TEST(test_load_full_size_blob);
+  RUN_TEST(test_full_list_update_of_the_first_entry);
+  RUN_TEST(test_failed_rollback_keeps_the_password_in_force);
+  RUN_TEST(test_index_one_past_the_end);
   return UNITY_END();
 }

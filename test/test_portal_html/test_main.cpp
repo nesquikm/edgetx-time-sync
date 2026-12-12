@@ -289,6 +289,13 @@ static void test_joining_body_escapes() {
   TEST_ASSERT_TRUE(has(renderJoiningBody(nullptr), "<b></b>"));
 }
 
+// ':' follows '9' in ASCII: not a digit.
+static void test_index_with_colon_is_invalid() {
+  TEST_ASSERT_TRUE(invalid(act("up", ":")));
+  TEST_ASSERT_TRUE(invalid(act("up", "1:")));
+  TEST_ASSERT_TRUE(invalid(act("up", "/")));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_escape_each_special);
@@ -313,5 +320,6 @@ int main(int, char**) {
   RUN_TEST(test_networks_body_builtin_order);
   RUN_TEST(test_result_body_escapes);
   RUN_TEST(test_joining_body_escapes);
+  RUN_TEST(test_index_with_colon_is_invalid);
   return UNITY_END();
 }

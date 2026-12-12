@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 // Fixed, not a build option: the stored format depends on it, and a smaller
 // value would make an existing list unreadable.
@@ -27,7 +28,7 @@
 namespace tsync {
 
 constexpr size_t kPortalMaxNetworks = TSYNC_PORTAL_MAX_NETWORKS;
-constexpr size_t kSsidMaxLen = 31;  // WiFiMulti/our code: 31 (32 is legal in Wi-Fi)
+constexpr size_t kSsidMaxLen = 31;  // as the old WiFiMulti limit (32 is legal in Wi-Fi)
 constexpr size_t kPassMaxLen = 64;  // 64 = a raw PSK in hex
 
 constexpr uint8_t kNetBlobVersion = 1;
@@ -52,7 +53,8 @@ class NetworkList {
  public:
   enum class SaveResult : uint8_t { Added, Updated, Full, Invalid };
 
-  NetworkList() : n_(0) {}
+  // Unused slots are always all zero (also after forget()).
+  NetworkList() : n_(0) { memset(items_, 0, sizeof items_); }
 
   size_t size() const { return n_; }
   bool full() const { return n_ == kPortalMaxNetworks; }
