@@ -11,7 +11,7 @@
   <text x="165" y="162" text-anchor="middle" font-size="11">JST-GH 4-pin, 1.25 mm (inferred)</text>
   <g font-size="13">
     <circle cx="270" cy="190" r="6" fill="#000"/><text x="60" y="195">GND</text>
-    <circle cx="270" cy="250" r="6" fill="#c00"/><text x="60" y="255">5V  (switched by PB7)</text>
+    <circle cx="270" cy="250" r="6" fill="#c00"/><text x="60" y="255">5V  (switch: PB7, measure)</text>
     <circle cx="270" cy="310" r="6" fill="#06c"/><text x="60" y="315">RX  (radio receives, PB5)</text>
     <circle cx="270" cy="370" r="6" fill="#888"/><text x="60" y="375">TX  (PB6) — not connected</text>
   </g>
@@ -43,7 +43,7 @@
   <line x1="558" y1="220" x2="582" y2="220" stroke="#000" stroke-width="3"/>
   <line x1="570" y1="220" x2="570" y2="190" stroke="#000" stroke-width="2"/>
   <circle cx="570" cy="190" r="3" fill="#000"/>
-  <text x="552" y="214" text-anchor="end" font-size="11">100 µF</text>
+  <text x="552" y="214" text-anchor="end" font-size="11">≤ 47 µF</text>
   <text x="552" y="242" text-anchor="end" font-size="11">(optional)</text>
   <!-- RX wire -->
   <line x1="276" y1="310" x2="624" y2="310" stroke="#06c" stroke-width="3"/>

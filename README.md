@@ -54,7 +54,7 @@ Syncs from this device go through the same `rtcAdjust()` path, so they should fe
 | **Seeed XIAO ESP32C3** *or* **ESP32-C3 SuperMini** | XIAO: well documented, 1 A LDO behind a 500 mA polyfuse, external U.FL antenna (included). SuperMini: tiny and cheap with a PCB antenna. **Get one with the ME6211 regulator**, not a 200 mA XC6206 clone. Community lore for telling them apart: a 5-pin chip marked `65..` is the ME6211, a 3-pin one marked `662K` the XC6206. |
 | **JST-GH 1.25 mm 4-pin pigtail** (single-ended, "GHR" cable housing) | For the radio's UART5 header. Wire colours are arbitrary: map them with a meter. |
 | Schottky diode, e.g. 1N5817 / SS14 / BAT60 (optional) | Lets you plug USB into the ESP32 without back-feeding the radio. See [electrical §1.5](docs/electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time). |
-| 100 µF / 10 V capacitor (optional) | Across 5V/GND at the ESP32 if you see brownout resets. |
+| 47 µF / 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Keep it small: it sits on a GPIO-switched rail, and on USB VBUS when USB is plugged in with the diode fitted (USB allows only 10 µF at attach). |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
 | Multimeter | **Required.** You must identify the pins. |
 | *(back-bay route only)* 5 V buck converter, 1 kΩ resistor | See [docs/crsf-bay.md](docs/crsf-bay.md). |
@@ -83,7 +83,7 @@ Syncs from this device go through the same `rtcAdjust()` path, so they should fe
 
 | | Verified | Inferred / unknown: **measure** |
 |---|---|---|
-| UART5 = AUX1, TX PB6 / RX PB5, 5 V switched by PB7 | ✅ EdgeTX source | |
+| UART5 = AUX1, TX PB6 / RX PB5, power-switch GPIO PB7 | ✅ EdgeTX source | that PB7 really switches the header's 5V pin: 🟡 measure |
 | USART3 = AUX2, TX PB10 / RX PB11, 5 V switched by PC13 | ✅ EdgeTX source | |
 | UART5 silkscreen `GND, 5V, RX, TX` | | 🟡 one V1.4.4 board's silkscreen |
 | USART3 pin order | | ❓ two sources disagree |
@@ -94,9 +94,10 @@ Syncs from this device go through the same `rtcAdjust()` path, so they should fe
 ## Radio settings (EdgeTX 2.12, colour UI)
 
 1. **SYS → Hardware**, *Serial port* section: set **AUX1** to **`GPS`** and switch its **Port power** toggle **ON**
-   (it is off by default and gates the header's 5 V). Use AUX2 if you wired USART3. The warning under the port
+   (it is off on a fresh EdgeTX setup; per the EdgeTX source it switches the header's 5 V, which you confirm with the
+   meter). Use AUX2 if you wired USART3. The warning under the port
    ("Do not exceed 3.3V on TX/RX pins!") is satisfied: the ESP32 drives 3.3 V.
-2. **SYS → Radio Setup → GPS** sub-page:
+2. **SYS → Radio Setup** (the radio settings page) **→ GPS** sub-page:
    - **Time zone**: your offset from UTC. The ESP32 always sends UTC; the radio applies this offset. EdgeTX has no
      automatic daylight-saving switching, so change it yourself twice a year if your region uses DST.
    - **Adjust RTC: ON**.
@@ -124,7 +125,8 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
    yourself with `tools/merge_bin.sh <env>`.
 2. Open Espressif's web flasher **https://espressif.github.io/esptool-js/** in Chrome or Edge. Connect the board
    (BOOT-button dance if needed). Flash the merged file at address **0x0**.
-3. Or from a terminal: `esptool.py --chip esp32c3 write_flash 0x0 merged-<board>.bin`.
+3. Or from a terminal: `esptool.py --chip esp32c3 write_flash 0x0 merged-<board>.bin` (esptool v5 spells it
+   `esptool --chip esp32c3 write-flash 0x0 merged-<board>.bin`).
 
 ### Wi-Fi setup: no credentials in the repo
 
@@ -135,8 +137,9 @@ Connect to it with a phone, choose your network and enter the password. It is st
 the portal:
 - on the bench: plug in USB, then **press the BOOT button within 3 seconds** (the SuperMini's LED flickers during that
   window). Don't hold BOOT *while* plugging in: that starts the ESP32's ROM bootloader instead of this firmware.
-- inside the closed radio: **toggle the AUX port's *Port power* OFF → ON three times in a row**, each ON lasting
-  under 4 s (SYS → Hardware). This relies on the header's 5 V following that switch, so check it once with a meter.
+- inside the closed radio: **toggle the AUX port's *Port power* OFF → ON three times in a row** (SYS → Hardware).
+  Leave each OFF for **at least 2 s** (so the ESP32 really loses power), and switch back OFF within 4 s of each ON;
+  the third ON opens the portal. Only real power-ups count: a brownout or crash reset loop never opens it. This relies on the header's 5 V following that switch, so check it once with a meter.
 
 The portal never opens by itself. A 2.4 GHz access point next to your ELRS module at the field would be a bad idea.
 
@@ -153,7 +156,8 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | Option | Default | Meaning |
 |---|---|---|
 | `TSYNC_WIFI_TX_POWER` | `WIFI_POWER_8_5dBm` | Wi-Fi TX power. Lower = less RF near the ELRS module and smaller current peaks |
-| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 60 | Sync attempts per power-up, and the pause between them. The defaults keep all Wi-Fi activity within ~2.5 min of power-up |
+| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 60 | Sync attempts per power-up, and the pause between them |
+| `TSYNC_WIFI_WINDOW_S` | 150 | Hard limit: Wi-Fi is forced off this long after power-up (or after a re-sync starts) |
 | `TSYNC_RESYNC_HOURS` | 0 (never) | Periodic re-sync while powered. ⚠️ Switches Wi-Fi on at random moments, possibly mid-flight |
 | `TSYNC_NMEA_PERIOD_MS` | 100 | Sentence pair interval. The line must never be silent for ~200 ms (see above); a pair takes ~82 ms |
 | `TSYNC_TX_PIN` | 21 | UART output pin |
@@ -187,8 +191,9 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 
 1. **Bench test** the flashed ESP32 on USB **only** (above).
 2. **Open the radio.** Remove the battery and the back-shell screws, then lift the back cover **slowly**. The internal
-   RF module is mounted on the back cover, and its antenna coax leads must not be pulled: rest the cover beside the
-   radio. The UART5/USART3 headers sit on the mainboard near the SD-card slot.
+   RF module is mounted on the back cover (seen on one radio; check yours), and its antenna coax leads must not be
+   pulled: rest the cover beside the radio. On that radio the UART5/USART3 headers sit on the mainboard near the
+   SD-card slot.
 3. **Measure and map first** ([procedure](docs/electrical.md#measure-before-you-plug-in)). Plug a JST-GH pigtail into
    the header (it is keyed; never force it) and measure at its loose ends: which **colour** is GND, 5V, RX and TX on
    *your* pigtail, and does 5V follow *Port power*? Write it down. Battery back out afterwards.
@@ -202,7 +207,11 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
      over the whole diode body, not just the joints;
    - heat-shrink every joint; cut the pigtail's TX wire short and insulate its end;
    - check again with the meter: no short between 5V and GND, and each pigtail pin reaches the right pad.
-5. **Plug in** the JST-GH plug, the right way round.
+5. **First power-up with the case still open.** XIAO: fit its U.FL antenna **before** any power-up (the transmitter
+   must not run into an open connector). Set *Port power* **OFF**, plug in the JST-GH plug the right way round, and
+   lay the ESP32 on an insulating surface (not on the board). Switch *Port power* ON and watch: the SuperMini's LED
+   flickers, then blinks fast; nothing gets warm; after about 2 minutes the radio clock is corrected (set it 1 minute
+   wrong first to see it). Anything odd: *Port power* OFF and investigate before going further.
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads);
    - stick it down with **double-sided foam tape**;
@@ -211,7 +220,7 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    - add **strain relief**: tape the pigtail to the shell, or loop a small zip tie through an existing feature, so the
      header connector carries no load;
    - check that no wire crosses a gimbal's travel or gets pinched by the shell or the screw posts.
-7. **Close the radio** and check that the shell closes without force.
+7. **Close the radio** (battery out) and check that the shell closes without force.
 8. Set the **radio settings** above. Power on, wait 2 minutes, check the clock.
 
 ## Limitations
@@ -223,10 +232,13 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 - The radio keeps whole seconds only, and the sentence takes ~0.1 s to arrive, so even a fresh correction lands
   up to about 1 s behind. That is irrelevant next to the 20 s threshold.
 - Time zone and DST are the radio's settings, not ours.
-- With the defaults Wi-Fi may be active during the first ~2.5 minutes after power-up (two attempts). Wait that
-  long before flying, or set `TSYNC_MAX_ATTEMPTS` to 1.
-- NMEA years run 2000–2099. Arduino-ESP32 2.x uses a 32-bit `time_t`, so a firmware rebuilt after 2037 should move to
-  a newer core.
+- With the defaults Wi-Fi may be active during the first **~2.5 minutes** after the ESP32 powers up (two attempts,
+  hard limit `TSYNC_WIFI_WINDOW_S` = 150 s plus a few seconds for a scan to return). Wait about 3 minutes after
+  power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1 (about 1 minute worst case). The setup portal, which only
+  runs when you ask for it, is separate.
+- NMEA years run 2000–2099. This build (Arduino-ESP32 2.x) uses a 32-bit `time_t`, so **any** build of it stops
+  working in January 2038 (it fails safe: the year guard sends status V and the radio is left alone). Rebuild with a
+  newer core before then.
 - The back-bay CRSF route is **experimental** ([docs/crsf-bay.md](docs/crsf-bay.md)).
 
 ## Troubleshooting
@@ -236,9 +248,10 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | Radio shows no GPS data at all | AUX port mode = GPS; the RX/TX pins (did the ESP32 TX go to the header **RX**?); 9600 baud is automatic; the ESP32 has power (LED, USB log) |
 | GPS data present but the clock never changes | *Adjust RTC* is ON; wait > 2 min; the clock must be > 20 s off; the USB log must show an NTP time |
 | Clock off by whole hours | The radio's **Time zone** setting |
-| ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 100 µF capacitor, check the regulator (XC6206 clones) |
+| ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 47 µF capacitor, check the regulator (XC6206 clones) |
+| Status LED freezes for a few seconds | Normal while Wi-Fi scans or joins (blocking calls) |
 | Never connects | The SSID/password; the portal saves one network; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. Antenna inside the shell: try the XIAO's external antenna |
-| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3× with each ON under 4 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
+| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON under 4 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal |
 
 ## Repository layout

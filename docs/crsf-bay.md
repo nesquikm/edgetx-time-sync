@@ -32,7 +32,7 @@ during 00:00 or 23:59 UTC.
 
 - It only works **while a model with an external CRSF module is selected**. In practice that means a dedicated
   "Clock sync" model that you select for a minute when the clock needs fixing.
-- The date/time sensor has to be created once per model with **Telemetry → Discover new sensors**. EdgeTX only
+- The date/time sensor has to be created once per model with the telemetry page's **Discover new** button. EdgeTX only
   creates new sensors while discovery is running (`allowNewSensors` in `setTelemetryValue`).
 - The internal ELRS module can keep running. The only internal/external pairing EdgeTX forbids is an internal ISRM
   module with an external Ghost module (✅ `areModulesConflicting()` in
@@ -60,8 +60,15 @@ during 00:00 or 23:59 UTC.
 - ❓ Whether the MK3 has a board-level inverter or buffer on the bay pin. The firmware's pin definitions show none, so
   the bay should carry the inverted, idle-low signal described above. Check with a scope or logic analyser: idle
   low, with active-high pulses during the radio's frames.
-- 🟡 Baud rate: EdgeTX's default for an external CRSF module is 400 000 (index 1 of `CROSSFIRE_BAUDRATES` when the
-  port supports it). Set the model's external module baud rate to **400K**, or rebuild with `-DTSYNC_CRSF_BAUD=...`.
+- ✅ Baud rate: on the TX16S MK3 the EdgeTX **default for an external CRSF module is 115200** with a 16 ms frame
+  period, because `SPORT_MAX_BAUDRATE` is not defined for this target, so stored value 0 maps to index 0
+  ([`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)).
+  The firmware uses 400 000, so you **must** set the model's external module baud rate to **400K**. Or rebuild with
+  `-DTSYNC_CRSF_BAUD=115200`.
+- At power-up, until the firmware has configured it, GPIO21 is the ESP32's UART0 TX: it idles high and carries the
+  ROM boot log onto the idle-low bay line for a fraction of a second. Through the 1 kΩ resistor this is harmless, and
+  the radio discards it (no valid frame). Keep VBAT well away from the S.Port wire: with EdgeTX's pull-down enabled,
+  PA9 must not see more than about 4 V (DS12556 Table 9, note 4).
 
 ## Wiring
 
@@ -79,10 +86,11 @@ Check the buck converter's output with a meter **before** connecting the ESP32. 
 
 ## Radio setup (dedicated "Clock sync" model)
 
-1. Create a new model. *Internal RF*: off (or leave it; it doesn't matter). *External RF*: **CRSF**, baud **400K**.
-2. *SYS → Radio Setup → GPS*: **Adjust RTC = ON**, and set your *Time zone*.
+1. Create a new model. *Internal RF*: off (or leave it; it doesn't matter). *External RF*: **CRSF**, baud
+   **400K** (required: the default is 115200).
+2. *SYS → Radio Setup* (the radio settings page) *→ GPS*: **Adjust RTC = ON**, and set your *Time zone*.
 3. Power on the ESP32 (it gets power from the bay once the external module is enabled), wait for NTP, then
-   *Telemetry → Discover new sensors* until a GPS date/time sensor appears. Stop discovery.
+   on the model's telemetry page press **Discover new** until a GPS date/time sensor appears. Stop discovery.
 4. From now on: select this model for about 2 minutes whenever you want the clock fixed. Remember that `rtcAdjust`
    does nothing in the first ~60 s after the radio boots.
 

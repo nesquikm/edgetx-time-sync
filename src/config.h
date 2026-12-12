@@ -50,14 +50,19 @@
 // auto-detection it also wants GGA frames less than 500 ms apart. So a 1 Hz
 // stream is NOT enough: the line must never be silent for 200 ms. One
 // GGA+RMC pair is 79 bytes = ~82 ms at 9600 8N1, leaving ~18 ms of silence
-// per 100 ms period, far below 200 ms even with flash-write stalls.
+// per 100 ms period. A rare long flash-erase stall (a few hundred ms, during an
+// NVS write at boot) could still exceed 200 ms; EdgeTX then re-locks within
+// about 5-8 s, long before its first rtcAdjust check at 60 s.
 #ifndef TSYNC_NMEA_PERIOD_MS
 #define TSYNC_NMEA_PERIOD_MS 100
 #endif
 
 // ----------------------------------------------------------- CRSF output ----
 #ifndef TSYNC_CRSF_BAUD
-#define TSYNC_CRSF_BAUD 400000  // EdgeTX default for an external CRSF module
+// Must match the model's external module baud rate. On the TX16S MK3 the
+// EdgeTX default is 115200 (SPORT_MAX_BAUDRATE is not defined for this target),
+// so set the model to 400K, as docs/crsf-bay.md says.
+#define TSYNC_CRSF_BAUD 400000
 #endif
 #ifndef TSYNC_CRSF_PERIOD_MS
 #define TSYNC_CRSF_PERIOD_MS 500
@@ -72,17 +77,25 @@
 #ifndef TSYNC_WIFI_CONNECT_TIMEOUT_S
 #define TSYNC_WIFI_CONNECT_TIMEOUT_S 25
 #endif
+// lwIP SNTP waits 15 s (plus a random 0-5 s start delay) before moving on to
+// the next server, so 30 s gives the second server a chance.
 #ifndef TSYNC_NTP_TIMEOUT_S
-#define TSYNC_NTP_TIMEOUT_S 15
+#define TSYNC_NTP_TIMEOUT_S 30
 #endif
 // If a sync attempt fails, try again this much later, at most this often.
-// Defaults keep ALL Wi-Fi activity within ~2.5 minutes of power-up (attempt
-// 1 at 0-40 s, attempt 2 at ~100-140 s), i.e. before you normally fly.
 #ifndef TSYNC_RETRY_INTERVAL_S
 #define TSYNC_RETRY_INTERVAL_S 60
 #endif
 #ifndef TSYNC_MAX_ATTEMPTS
 #define TSYNC_MAX_ATTEMPTS 2
+#endif
+// Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
+// (power-up, or a periodic re-sync), whatever it is doing. With the defaults
+// the ESP32 is radio-silent no later than ~2.5 minutes after it powers up
+// (+ a few seconds for a blocking scan to return). The setup portal, which
+// only opens on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
+#ifndef TSYNC_WIFI_WINDOW_S
+#define TSYNC_WIFI_WINDOW_S 150
 #endif
 // Re-sync every N hours while powered (0 = never; the ESP32's own clock
 // drifts far less than a second per hour, so one sync per power-up is plenty).
@@ -90,6 +103,7 @@
 #ifndef TSYNC_RESYNC_HOURS
 #define TSYNC_RESYNC_HOURS 0
 #endif
+static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYNC_HOURS: 0..500");
 
 #ifndef TSYNC_NTP_SERVER_1
 #define TSYNC_NTP_SERVER_1 "pool.ntp.org"

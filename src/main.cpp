@@ -14,6 +14,7 @@
 #include <WiFiManager.h>
 #include <WiFiMulti.h>
 #include <esp_sntp.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include <sys/time.h>
 
@@ -47,7 +48,10 @@ WifiState g_wifiState = WifiState::Idle;
 uint32_t g_stateSinceMs = 0;
 uint8_t g_attempts = 0;
 uint32_t g_nextAttemptMs = 0;
+bool g_resyncScheduled = false;
+uint32_t g_wifiDeadlineMs = 0;  // hard end of the current sync window
 bool g_portalRunning = false;
+volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
 
 WiFiMulti g_wifiMulti;
 size_t g_networkCount = 0;
@@ -86,6 +90,25 @@ void ledUpdate(uint32_t now) {
 #endif
 }
 
+// Runs the status LED independently of the (sometimes blocking) Wi-Fi code.
+void ledTask(void*) {
+  for (;;) {
+    if (!g_ledManual) ledUpdate(millis());
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// After TSYNC_QUICK_BOOT_WINDOW_MS of uptime this boot no longer counts as a
+// "quick" power cycle: clear the counter, then exit.
+void quickBootTask(void*) {
+  vTaskDelay(pdMS_TO_TICKS(TSYNC_QUICK_BOOT_WINDOW_MS));
+  Preferences prefs;
+  prefs.begin("tsync", false);
+  if (prefs.getUChar("boots", 0) != 0) prefs.putUChar("boots", 0);
+  prefs.end();
+  vTaskDelete(nullptr);
+}
+
 // ------------------------------------------------------------- NMEA task --
 #if !defined(TSYNC_MODE_CRSF)
 void nmeaTask(void*) {
@@ -112,13 +135,17 @@ void nmeaTask(void*) {
 // that: UART1 runs inverted, and the pin has a weak pull-down while listening.
 // Normally the pin is an input routed to UART1 RX. Right after a complete
 // frame from the radio, we route UART1 TX to the same pin, send our 13-byte
-// frame, and release the pin again. Ordering avoids glitches: the signal is
-// connected before the output driver is enabled, and the driver is disabled
-// before the signal is disconnected (the inverted UART idles low, the same
-// level as the pull-down, so a hand-over at idle produces no edge).
+// frame, and release the pin again.
+// Order matters: gpio_set_direction(...OUTPUT) re-routes the pad to the plain
+// GPIO output register (IDF gpio_output_enable), so it must come FIRST, with
+// that register at 0 (= the line's idle-low level), and only then is UART1 TX
+// connected (inverted: its idle high becomes low). No edge at either step.
+// gpio_set_direction(INPUT) later disconnects the UART TX signal by itself.
 void crsfPinToTx() {
+  const gpio_num_t pin = static_cast<gpio_num_t>(TSYNC_TX_PIN);
+  gpio_set_level(pin, 0);
+  gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT);
   esp_rom_gpio_connect_out_signal(TSYNC_TX_PIN, U1TXD_OUT_IDX, true /* invert */, false);
-  gpio_set_direction(static_cast<gpio_num_t>(TSYNC_TX_PIN), GPIO_MODE_INPUT_OUTPUT);
 }
 
 void crsfPinToRx() {
@@ -182,10 +209,7 @@ void loadNetworks() {
   };
   static const Net kNets[] = TSYNC_WIFI_NETWORKS;
   for (const Net& n : kNets) {
-    if (n.ssid && n.ssid[0]) {
-      g_wifiMulti.addAP(n.ssid, n.pass);
-      ++g_networkCount;
-    }
+    if (n.ssid && n.ssid[0] && g_wifiMulti.addAP(n.ssid, n.pass)) ++g_networkCount;
   }
 #endif
   // Credentials saved by WiFiManager live in the Wi-Fi driver's NVS config.
@@ -198,9 +222,10 @@ void loadNetworks() {
     ssid[32] = 0;
     memcpy(pass, conf.sta.password, 64);
     pass[64] = 0;
-    g_wifiMulti.addAP(ssid, pass[0] ? pass : nullptr);
-    ++g_networkCount;
-    LOG("[wifi] saved network from portal: %s\n", ssid);
+    if (g_wifiMulti.addAP(ssid, pass[0] ? pass : nullptr)) {
+      ++g_networkCount;
+      LOG("[wifi] saved network from portal: %s\n", ssid);
+    }
   }
   wifiOff();
 }
@@ -218,14 +243,33 @@ void startAttempt() {
   setState(WifiState::Connecting);
 }
 
+bool pastDeadline(uint32_t now) { return static_cast<int32_t>(now - g_wifiDeadlineMs) >= 0; }
+
+// Connect timeout for WiFiMulti.run(), never past the sync window's end.
+uint32_t connectBudgetMs(uint32_t now) {
+  const uint32_t left = static_cast<uint32_t>(g_wifiDeadlineMs - now);
+  const uint32_t want = TSYNC_WIFI_CONNECT_TIMEOUT_S * 1000UL;
+  return left < want ? left : want;
+}
+
+// Opens a sync window: attempts may start, and Wi-Fi is forced off at the
+// latest TSYNC_WIFI_WINDOW_S seconds from now, whatever state it is in.
+void openSyncWindow(uint32_t now) {
+  g_attempts = 0;
+  g_nextAttemptMs = now;
+  g_wifiDeadlineMs = now + TSYNC_WIFI_WINDOW_S * 1000UL;
+  setState(WifiState::Idle);
+}
+
 void finishAttempt(bool ok) {
   wifiOff();
   if (ok) {
     LOG("[wifi] synced, Wi-Fi off\n");
     setState(WifiState::Done);
     g_attempts = 0;
-    g_nextAttemptMs = TSYNC_RESYNC_HOURS > 0 ? millis() + TSYNC_RESYNC_HOURS * 3600000UL : 0;
-  } else if (g_attempts >= TSYNC_MAX_ATTEMPTS) {
+    g_resyncScheduled = TSYNC_RESYNC_HOURS > 0;
+    g_nextAttemptMs = millis() + TSYNC_RESYNC_HOURS * 3600000UL;
+  } else if (g_attempts >= TSYNC_MAX_ATTEMPTS || pastDeadline(millis())) {
     LOG("[wifi] giving up until next power-up\n");
     setState(WifiState::GaveUp);
   } else {
@@ -238,22 +282,35 @@ void finishAttempt(bool ok) {
 void wifiStep(uint32_t now) {
   switch (g_wifiState) {
     case WifiState::Idle:
-      if (static_cast<int32_t>(now - g_nextAttemptMs) >= 0) startAttempt();
+      if (pastDeadline(now)) {
+        finishAttempt(false);  // window over before the next attempt
+      } else if (static_cast<int32_t>(now - g_nextAttemptMs) >= 0) {
+        startAttempt();
+      }
       break;
     case WifiState::Connecting:
-      if (g_wifiMulti.run(2000) == WL_CONNECTED) {
+      if (pastDeadline(now)) {
+        LOG("[wifi] sync window over\n");
+        finishAttempt(false);
+      } else if (g_wifiMulti.run(connectBudgetMs(now)) == WL_CONNECTED) {
         WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
         LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
         g_syncCountAtRequest = g_syncCount;
         configTime(0, 0, TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3);
         setState(WifiState::WaitNtp);
-      } else if (now - g_stateSinceMs > TSYNC_WIFI_CONNECT_TIMEOUT_S * 1000UL) {
-        LOG("[wifi] no known network\n");
+      } else {
+        // One WiFiMulti.run() per attempt: it scans, joins the strongest known
+        // network and waits for an IP. Calling it again while a join is still
+        // in progress would tear that join down (its scan fails, it disconnects).
+        LOG("[wifi] no known network joined\n");
         finishAttempt(false);
       }
       break;
     case WifiState::WaitNtp:
-      if (g_syncCount != g_syncCountAtRequest) {
+      if (g_syncCount == g_syncCountAtRequest && pastDeadline(now)) {
+        LOG("[ntp] sync window over\n");
+        finishAttempt(false);
+      } else if (g_syncCount != g_syncCountAtRequest) {
         const UtcTime t = nowUtc();
         LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u\n", static_cast<long>(t.year), t.month, t.day,
             t.hour, t.minute, t.second);
@@ -264,7 +321,7 @@ void wifiStep(uint32_t now) {
       }
       break;
     case WifiState::Done:
-      if (g_nextAttemptMs != 0 && static_cast<int32_t>(now - g_nextAttemptMs) >= 0) startAttempt();
+      if (g_resyncScheduled && static_cast<int32_t>(now - g_nextAttemptMs) >= 0) openSyncWindow(now);
       break;
     case WifiState::GaveUp:
     case WifiState::NoNetworks:
@@ -280,12 +337,17 @@ void wifiStep(uint32_t now) {
 // The NMEA/CRSF output already runs in its own task, so waiting here is fine.
 bool portalRequested(Preferences& prefs) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
-  const uint8_t boots = trig.onBoot(prefs.getUChar("boots", 0));
+  // Only genuine power-ups count. A brownout / crash / watchdog reset loop
+  // (e.g. a weak 5 V supply) must never open the portal by itself.
+  const esp_reset_reason_t why = esp_reset_reason();
+  const bool powerOn = why == ESP_RST_POWERON;
+  const uint8_t boots = powerOn ? trig.onBoot(prefs.getUChar("boots", 0)) : 0;
   const bool cycles = trig.shouldOpenPortal(boots);
   prefs.putUChar("boots", cycles ? 0 : boots);
 
   bool button = false;
   if (!cycles) {
+    g_ledManual = true;
     pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
     uint32_t heldSince = 0;
     const uint32_t start = millis();
@@ -305,8 +367,10 @@ bool portalRequested(Preferences& prefs) {
 #if TSYNC_LED_PIN >= 0
     ledWrite(false);
 #endif
+    g_ledManual = false;
   }
-  LOG("[boot] quick boots: %u/%u, button: %d\n", boots, trig.threshold(), button);
+  LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %d\n", static_cast<int>(why), boots,
+      trig.threshold(), button);
   return button || cycles;
 }
 
@@ -314,6 +378,10 @@ void runPortal() {
   g_portalRunning = true;
   LOG("[portal] AP \"%s\" for %u s\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
+  // Start the radio at low power before the AP comes up, and again after
+  // (mode changes inside WiFiManager may reset it).
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TX16S Time Sync");
@@ -325,7 +393,6 @@ void runPortal() {
   WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
   while (wm.getConfigPortalActive()) {
     if (wm.process()) break;  // true once credentials were saved and joined
-    ledUpdate(millis());
     delay(10);
   }
   wm.stopConfigPortal();
@@ -348,6 +415,8 @@ void setup() {
 #if defined(TSYNC_MODE_CRSF)
   // The pin is driven through the GPIO matrix with explicit inversion
   // (crsfPinToTx/crsfPinToRx), so the UART itself runs non-inverted.
+  // (begin() briefly enables a pull-up on the RX pin; crsfPinToRx() then
+  // switches it to the pull-down the idle-low line wants.)
   RadioSerial.begin(TSYNC_CRSF_BAUD, SERIAL_8N1, TSYNC_TX_PIN, -1);
   crsfPinToRx();
   xTaskCreate(crsfTask, "crsf", 3072, nullptr, 3, nullptr);
@@ -356,6 +425,8 @@ void setup() {
   xTaskCreate(nmeaTask, "nmea", 3072, nullptr, 3, nullptr);
 #endif
 
+  xTaskCreate(ledTask, "led", 2048, nullptr, 1, nullptr);
+  xTaskCreate(quickBootTask, "quickboot", 3072, nullptr, 1, nullptr);
   sntp_set_time_sync_notification_cb(onTimeSync);
   WiFi.persistent(true);  // let the portal save credentials in NVS
 
@@ -380,25 +451,11 @@ void setup() {
     LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
     setState(WifiState::NoNetworks);
   } else {
-    g_nextAttemptMs = millis();
-    setState(WifiState::Idle);
+    openSyncWindow(millis());
   }
 }
 
 void loop() {
-  const uint32_t now = millis();
-
-  // A boot that lasts longer than the quick window resets the counter.
-  static bool quickWindowClosed = false;
-  if (!quickWindowClosed && now > TSYNC_QUICK_BOOT_WINDOW_MS) {
-    quickWindowClosed = true;
-    Preferences prefs;
-    prefs.begin("tsync", false);
-    if (prefs.getUChar("boots", 0) != 0) prefs.putUChar("boots", 0);
-    prefs.end();
-  }
-
-  wifiStep(now);
-  ledUpdate(now);
+  wifiStep(millis());
   delay(20);
 }

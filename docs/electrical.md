@@ -17,7 +17,7 @@ This page explains why the wiring in the README is what it is. Every claim is la
 
 | Fact | Status | Source |
 |---|---|---|
-| AUX1 is `UART5`: TX = PB6, RX = PB5. Its 5 V is switched by PB7 (the port's *Power* setting) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
+| AUX1 is `UART5`: TX = PB6, RX = PB5. Its power switch is GPIO PB7, driven by the port's *Port power* setting (that it switches the header's 5V pin: 🟡 measure) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
 | AUX2 is `USART3`: TX = PB10, RX = PB11. Its 5 V is switched by PC13. It exists because `BLUETOOTH` is off by default | ✅ source, 🟡 that release binaries use the defaults | same file, `AUX2_SERIAL_*`; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) |
 | Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
 | JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered | JST GH series |
@@ -36,7 +36,7 @@ This page explains why the wiring in the README is what it is. Every claim is la
  │ GND  ●───┼──────────────────────────────── GND
  │ 5V   ●───┼────►|────────┬───────────────── 5V  (VBUS pad)
  │          │  Schottky    │
- │          │  (optional,  ═╪═ 100 µF (optional)
+ │          │  (optional,  ═╪═ 47 µF (optional)
  │          │  see 1.5)    │
  │          │             GND
  │ RX   ●◄──┼──────────────────────────────── GPIO21  (TX / D6)
@@ -79,11 +79,16 @@ The firmware keeps the power demand low on purpose:
   only runs a UART. The chip draws 23–28 mA at 160 MHz with the radio off (✅ datasheet Table 5-8, modem-sleep);
   allow about 25–35 mA for the whole board (🟡).
 - With no known network it makes a second attempt 60 s later, then gives up and stays Wi-Fi-off until the next
-  power-up. With the defaults, **all Wi-Fi activity ends within about 2.5 minutes of power-up**.
+  power-up. A hard limit (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, so with the defaults
+  **all Wi-Fi activity ends within about 2.5 minutes of the ESP32 powering up** (plus a few seconds for a blocking
+  scan to return). The setup portal, which only opens on request, is separate.
 
-The optional 100 µF capacitor across 5V/GND at the ESP32 board smooths Wi-Fi current steps if the header's supply
-turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log). Don't go much bigger: a
-large capacitor on a power switch that the firmware toggles (PB7/PC13) means a large inrush current.
+The optional capacitor across 5V/GND at the ESP32 board (47 µF or less, last resort) smooths Wi-Fi current steps if
+the header's supply turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log).
+Don't go bigger: it sits on a power switch that the radio toggles (PB7/PC13), so a large capacitor means a large
+inrush current, repeated three times by the portal trick. With the Schottky fitted and USB plugged in, it also sits
+on USB VBUS, where USB allows only 10 µF at attach. A brownout reset loop does **not** open the setup portal: the
+firmware only counts genuine power-on resets.
 
 ### 1.5 Back-feeding: never USB and the radio at the same time
 
@@ -100,8 +105,9 @@ shorted together through the cable. Either:
 1. **Unplug the ESP32 from the radio header before connecting USB** (simplest; do this on the bench), or
 2. Fit a **Schottky diode** (e.g. 1N5817, SS14, BAT60) in the 5V wire, **anode at the radio, cathode at the ESP32**,
    as drawn above. After this diode and the board's own (XIAO: polyfuse + MSK4005; SuperMini: BAT60J) the LDO
-   input is roughly 4.1–4.3 V at Wi-Fi peak current. That is still above 3.3 V plus the LDO's dropout (TLV757P:
-   ≤ 475 mV at 1 A; ME6211: about 260 mV at 200 mA), so it works, but don't add anything else in series. The diode stops USB
+   input is roughly 4.1–4.3 V at Wi-Fi peak current if the header gives a full 5.0 V (🟡 the header voltage and the
+   on-board drops are not specified; even ~3.8 V would still clear the TLV757P's ≤ 475 mV dropout at 1 A, while
+   the ME6211 has about 260 mV at 200 mA). It works, but don't add anything else in series. The diode stops USB
    from feeding the radio's 5 V rail. It does **not** stop the radio from feeding the computer's VBUS. In practice the
    radio side sits a diode drop *below* the USB's 5 V, so the computer supplies the board, but this is 🟡 not a
    guarantee. Prefer option 1 whenever you can.
@@ -116,14 +122,15 @@ pin of the same header, not a random screw.
 There is no primary source quantifying desense between an ESP32 and an ELRS module inches away. These are
 engineering precautions (🟡), not measured results:
 - Wi-Fi is on only around power-up: a successful sync takes seconds; with no known network the defaults make one
-  more attempt after 60 s, so all Wi-Fi activity is over within about **2.5 minutes** of power-up. (Enabling
+  more attempt after 60 s, and a hard 150 s limit forces Wi-Fi off, so all Wi-Fi activity is over within about
+  **2.5 minutes** of power-up. (Enabling
   `TSYNC_RESYNC_HOURS` breaks this promise: a re-sync can happen mid-flight.)
 - TX power is capped at 8.5 dBm by default (`TSYNC_WIFI_TX_POWER`).
 - Mount the ESP32 board's **antenna away from** the internal RF module, its coax leads and the antennas at the top of
   the radio. A grip pocket at the side or bottom of the back shell works. Keep the antenna (the PCB antenna end of
   a SuperMini, or the XIAO's flexible U.FL antenna) **clear of the metal gimbal frames and of the battery**.
-- To be extra safe, **power the radio on and wait about 2.5 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
-  to 1, which limits Wi-Fi to the first ~40 s.
+- To be extra safe, **power the radio on and wait about 3 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
+  to 1, which limits Wi-Fi to roughly the first minute (scan, join and NTP timeouts included).
 
 ### 1.8 Header 5 V switching (useful, and needed for the setup-portal trick)
 
@@ -171,18 +178,21 @@ live 1.25 mm header directly (a slipped probe can short the switched 5 V to its 
 JST-GH pigtail and measure at its loose wire ends**, which you have stripped, spread apart and kept from touching
 each other.
 
-1. **Find GND.** Radio **off**. Beep each pigtail wire against a known ground: the battery's negative lead, the GND
-   pin of the USB-C socket, or a large ground pad. (The USB-C shell is not always tied to GND.) One wire should beep
-   steadily: that's GND. A short "chirp" on another wire is a capacitor charging, not a short.
-2. **Find 5V.** Radio on. In *SYS → Hardware*, set the port (**AUX1** for UART5) to **GPS** and switch its **Port
-   power** ON. Measure each remaining wire against GND: one reads about 5 V. Set *Port power* OFF: it should drop
-   well below that (an unloaded, switched-off rail may float at 1–2 V instead of 0 V). This also confirms the power
-   switching that the setup-portal trick relies on.
-3. **Find TX vs RX.** With the port in GPS mode, the radio's **TX** pin is a push-pull UART output that idles **high,
-   about 3.3 V**. The radio's **RX** pin is an input with no pull in the MCU, so it reads floating (anything, often
-   drifting) unless the board adds a pull resistor. The silkscreen should agree. If you are still unsure, connect
-   the ESP32's GPIO21 through a **1 kΩ resistor** for the first test: that makes damage unlikely whichever pin it
-   lands on (on 5V it limits the current into the ESP32's protection diode to about 1 mA).
+1. **Find GND.** **Battery out** (continuity/beep mode must never be used on a powered board). Beep each pigtail wire
+   against a known ground: the GND pin of the radio's battery connector, the GND pin of the USB-C socket, or a large
+   ground pad. (The USB-C shell is not always tied to GND.) One wire should beep steadily: that's GND. A short
+   "chirp" on another wire is a capacitor charging, not a short.
+2. **Find 5V.** Battery in, radio on, voltage mode. In *SYS → Hardware*, set the port (**AUX1** for UART5) to **GPS**
+   and switch its **Port power** ON. Measure each remaining wire against GND: one reads about 5 V. Set *Port power*
+   OFF: it should drop well below that (an unloaded, switched-off rail may float at 1–2 V instead of 0 V). This also
+   confirms the power switching that the setup-portal trick relies on.
+3. **Find TX vs RX** with the meter alone. With the port in GPS mode, the radio's **TX** pin is a push-pull UART
+   output that idles **high, about 3.3 V**. The radio's **RX** pin is an input with no pull in the MCU, so it reads
+   floating (anything, often drifting) unless the board adds a pull resistor. The silkscreen should agree. Identify
+   all four wires this way before connecting anything. The two swaps that cause damage are the header's **5V onto
+   the ESP32's GPIO** (kills the ESP32) and the ESP32's **5V pad onto the header TX** (the board's input capacitors
+   and LDO then load a push-pull STM32 pin, which is rated for only ±20 mA; DS12556 Table 10). If you are still
+   unsure, don't guess: compare with the silkscreen under a magnifier.
 4. **Pigtail wire colours mean nothing.** Write down which colour is GND, 5V, RX and TX on *your* pigtail.
-5. **Then solder** per §1.2, and before the first power-up check that the ESP32's 5V and GND are not shorted
+5. **Then solder** per §1.2 (battery out), and before the first power-up check that the ESP32's 5V and GND are not shorted
    (no steady beep between them).
