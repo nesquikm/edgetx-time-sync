@@ -452,10 +452,10 @@ request confirms it anyway).
   right after a sentence pair is queued (as in §5): a typical erase (~45 ms) and program (~10 ms) fit in the gap; a
   rare slow erase (datasheets allow a few hundred ms) can make EdgeTX re-lock its GPS port (~10 s), with no wrong
   time. Wi-Fi stays off for the whole session (`UBEGIN` needs it off; no sync or scan can start).
-- **Time**: up to two 156-byte chunks per ~50 ms `run()`, the conservative FIFO estimate and ~0.15 s per sector
-  write: ~4.5 KB/s, **~3.5–4 minutes** for a ~935 KB image (the Lua tests' model of the radio and the ESP32: 218 s;
-  🟡 not measured; slower if the radio's GUI loop runs slower). Over a USB-UART adapter `tools/lua_link.py` has no
-  512-byte FIFO in the way.
+- **Time**: two, then one 156-byte chunk per ~50 ms `run()` (the conservative FIFO estimate), and per sector the
+  NMEA wait (0–120 ms, ~50 ms on average) plus the flash write: ~4.1 KB/s, **~4 minutes** for a ~935 KB image (the
+  Lua tests' model of the radio and the ESP32: 235 s; 🟡 not measured; slower if the radio's GUI loop runs slower).
+  Over a USB-UART adapter `tools/lua_link.py` has no 511-byte FIFO in the way.
 
 ### 7.6 Why not faster
 

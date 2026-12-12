@@ -356,7 +356,7 @@ Not tried on hardware yet.
 3. *SYS → Tools → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
    other board, a CRSF build, a merged image or a damaged header is greyed out with the reason. Pick one: it shows
    the installed and the new version (the same version asks whether to reinstall) and the expected time.
-4. Wait **about 4 minutes** (~935 KB at ~4.5 KB/s, 🟡 modelled): a bar, the speed and the time left. *Cancel* stops
+4. Wait **about 4 minutes** (~935 KB at ~4.1 KB/s, 🟡 modelled): a bar, the speed and the time left. *Cancel* stops
    it at any point before the switch; the old firmware stays.
 5. The ESP32 checks the image (the SHA-256 of what it received, the image's own checks), switches, restarts, and the
    tool shows **"Updated: old → new"**. **Keep the radio on and the tool open until then**: the new firmware is on
