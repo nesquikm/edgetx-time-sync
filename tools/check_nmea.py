@@ -17,7 +17,9 @@ the end of one line to the estimated first byte of the next, i.e. the time
 between line arrivals minus the next line's transmission time at --baud), RMC status V until NTP has synced,
 and, once status is A, a UTC time within a few seconds of this computer's
 clock, never in 2070 and never during the 00:00 / 23:59 UTC minutes. A live
-run fails if no RMC with status A arrives (the ESP32 never reached NTP).
+run fails if no RMC with status A arrives within --seconds (the ESP32 never
+reached NTP); status A before any V is only a warning (the run may have
+started late).
 
 With --file there are no timing checks and no comparison with this computer's
 clock (the capture may be old); instead successive A times must not go
@@ -312,7 +314,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("port", nargs="?", help="serial port of a USB-UART adapter listening to GPIO21")
     ap.add_argument("--baud", type=int, default=9600)
-    ap.add_argument("--seconds", type=float, default=90, help="how long to listen (default 90)")
+    # A worst-case sync (two attempts, the 150 s window opening ~3 s after
+    # power-up) ends ~165 s in: listen longer than that.
+    ap.add_argument("--seconds", type=float, default=180, help="how long to listen (default 180)")
     ap.add_argument("--file", help="check a saved capture instead (no timing or host-clock checks)")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()

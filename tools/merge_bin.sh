@@ -24,6 +24,9 @@ boot_app0="$(find "$parts_dir" -name boot_app0.bin | head -1)"
 
 # 'pio pkg exec' runs esptool.py from the tool-esptoolpy package with the Python
 # that runs PlatformIO itself, which has esptool's dependencies (pyserial...).
+# dio although the board JSONs say qio: for Arduino builds the espressif32
+# platform maps qio/qout to dio itself (builder/main.py _get_board_flash_mode),
+# so this matches what 'pio run -t upload' writes. dio works on any C3 flash.
 pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o "merged-$env.bin" \
   --flash_mode dio --flash_size 4MB \
   0x0 "$b/bootloader.bin" 0x8000 "$b/partitions.bin" 0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
