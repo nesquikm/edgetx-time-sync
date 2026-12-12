@@ -199,12 +199,12 @@ function M.read_settings(fs, path)
         end
         break
       end
-      if not skipping then p.line(buf .. sub(s, pos, e - 1)) end
+      if not skipping and #buf + e - pos <= M.MAX_LINE then p.line(buf .. sub(s, pos, e - 1)) end
       buf, skipping, pos = "", false, e + 1
     end
   end
   fs.close(f)
-  if eof and not skipping and buf ~= "" then p.line(buf) end
+  if eof and not skipping and buf ~= "" then p.line(buf) end -- buf is never over MAX_LINE
   local r = { ok = true, truncated = not eof, ports = {} }
   for _, name in ipairs({ "AUX1", "AUX2" }) do
     r.ports[name] = p.ports[name] or { mode = "NONE", power = 0 }

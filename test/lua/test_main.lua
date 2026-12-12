@@ -973,9 +973,16 @@ check(#N.tx >= 4 and N.tx[4] ~= N.tx[1], "no answer: keeps asking with a new id"
 eq(N.roots[1].cur.subtitle, "What to check", "no answer: What to check opened by itself")
 local h0 = N.sent("^HELLO")
 N.tick(200) -- 10 s
-local hs = N.sent("^HELLO")
 eq(h0, 0, "no answer: nothing reached the ESP32 meanwhile")
 check(#N.tx >= 6, "no answer: the page keeps sending HELLO (" .. #N.tx .. " lines)")
+-- Back while it still doesn't answer: Status with the button; the page doesn't open again by itself
+N.press("Back")
+N.tick(400)
+check(N.find("button", "Sync now") ~= nil, "no answer: Status stays after Back (the page opens once per session)")
+check(has(N.screen_text(), "No answer from the ESP32 on AUX2. The tool keeps asking."), "no answer: said on Status")
+check(not has(N.screen_text(), "garbled"), "no answer: not garbled")
+N.press("What to check") N.tick(2)
+eq(N.roots[1].cur.subtitle, "What to check", "What to check: the button opens it")
 N.esp.online = true
 N.tick(60)
 s = N.screen_text()
@@ -987,17 +994,23 @@ eq(N.sent("^HELLO"), after, "no answer: no more HELLO once found")
 N.press("Back") N.tick(50)
 s = N.screen_text()
 check(not has(s, "No answer") and has(s, "Clock: synced"), "no answer: recovers")
--- a second no-answer: the button, not the page by itself
+-- STATUS unanswered later (HELLO known): the button on Status, the page not by itself
 N.esp.online = false
 N.tick(400)
-eq(N.roots[1].cur.subtitle, "ESP32 firmware 1.0.0 (XIAO)", "no answer again: Status stays (opened once per session)")
-s = N.screen_text()
-check(has(s, "No answer from the ESP32 on AUX2. The tool keeps asking."), "no answer again: said on Status")
-check(not has(s, "Clock:"), "no answer again: data hidden")
-check(not has(s, "garbled"), "no answer again: not garbled")
+check(N.find("button", "Sync now") ~= nil, "no answer again: Status stays")
+check(not has(N.screen_text(), "Clock:"), "no answer again: data hidden")
 N.press("What to check") N.tick(2)
-eq(N.roots[1].cur.subtitle, "What to check", "What to check: the button opens it")
+eq(N.roots[1].cur.subtitle, "What to check", "What to check: opens again")
+-- HELLO at most every 2 s on the page, also when the answers come at once
+local busy = {}
+for i2 = 1, 40 do busy[i2] = "BUSY" end
+N.esp.force.HELLO = busy
 N.esp.online = true
+local hp = N.sent("^HELLO")
+N.tick(200)
+local rate = N.sent("^HELLO") - hp
+check(rate >= 4 and rate <= 6, "What to check: HELLO about every 2 s (" .. rate .. " in 10 s)")
+N.esp.force.HELLO = nil
 N.tick(60)
 check(has(N.screen_text(), "Found the ESP32"), "What to check: found again")
 check(N.all_runs_zero(), "no answer: run() returned 0")
@@ -1017,6 +1030,8 @@ do
   end
   s = G.screen_text()
   check(has(s, "No answer from the ESP32 on AUX2") and has(s, "Something answers, but garbled"), "garbled: said on Status")
+  G.tick(400) -- the garbage stops, still no answer: what was heard stays said until a clean answer
+  check(has(G.screen_text(), "Something answers, but garbled"), "garbled: stays until a clean answer")
   G.press("What to check") G.tick(2)
   check(has(G.screen_text(), "Something answers, but garbled: check the wiring and the baud rate (115200)."),
     "garbled: said on What to check")
@@ -1505,12 +1520,6 @@ do -- selftest.lua missing: explained, the rest works
 end
 
 do -- What to check: the marks from radio.yml, serialGetPower, serialGetLuaPort
-  local function howto(o)
-    local Hw = test_world(o)
-    Hw.esp.online = false
-    Hw.press("What to check") -- not shown while it answers: open it the way the user would
-    return Hw
-  end
   local Hw = test_world({ yml = yml(-5, -3, 1, "GPS", 0, "GPS"), power = function(p) return p == 0 end })
   Hw.esp.online = false
   Hw.tick(400)
@@ -1540,7 +1549,6 @@ do -- What to check: the marks from radio.yml, serialGetPower, serialGetLuaPort
   s = H4.screen_text()
   check(has(s, "? 1. SYS > Hardware") and has(s, "can't check from here"), "howto: no radio.yml: ?")
   eq(H4.F.open_handles, 0, "howto: radio.yml closed")
-  local _ = howto
   count("ui: howto")
 end
 

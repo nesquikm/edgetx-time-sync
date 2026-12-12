@@ -164,6 +164,14 @@ do -- serialPort block: ports missing, other blocks with mode:, VCP, comments, q
   -- the last line without a line end
   r = read("adjustRTC: 0\ntimezone: 3")
   eq(r.tz, 10800, "yml: last line without LF")
+  -- a serialPort line with a value is not the block
+  r = read("serialPort: 0\n   AUX1:\n      mode: GPS\n")
+  eq(r.ports.AUX1.mode, "NONE", "yml: serialPort with a value is no block")
+  -- the whole file indented: the first key's indentation is the top level
+  r = read("  timezone: 2\n  serialPort:\n     AUX2:\n        mode: LUA\n  adjustRTC: 1\n")
+  eq(r.tz, 7200, "yml indented: tz")
+  eq(r.ports.AUX2.mode, "LUA", "yml indented: AUX2")
+  eq(r.adjust_rtc, 1, "yml indented: after the block")
   -- a timezone key inside a block is not the top-level one
   r = read("timezone: 2\nfoo: \n   timezone: 7\n")
   eq(r.tz, 7200, "yml: nested timezone ignored")
@@ -182,6 +190,16 @@ do -- long lines skipped, the rest read; a huge file capped
   eq(r2.adjust_rtc, nil, "yml huge: what is past the cap isn't read")
   check(F.bytes_read <= ST.READ_CAP, "yml huge: at most READ_CAP bytes read (" .. F.bytes_read .. ")")
   eq(F.reads, ST.READ_CAP // ST.READ_CHUNK, "yml huge: READ_CAP / READ_CHUNK reads")
+  -- a line longer than MAX_LINE is skipped even if it would parse (nothing longer is kept)
+  r = read("timezone: 5" .. string.rep(" ", ST.MAX_LINE) .. "\nadjustRTC: 1\n")
+  eq(r.tz_default, true, "yml: an over-long line isn't parsed")
+  eq(r.adjust_rtc, 1, "yml: the line after it is")
+  -- the cap holds when it isn't a multiple of the chunk size
+  local cap = ST.READ_CAP
+  ST.READ_CAP = 1000
+  local _, F2 = read(filler)
+  eq(F2.bytes_read, 1000, "yml: READ_CAP 1000: exactly 1000 bytes read")
+  ST.READ_CAP = cap
   -- exactly a chunk boundary inside a line
   local pre = string.rep("a", ST.READ_CHUNK - 5)
   r = read("k: " .. pre .. "\ntimezone: -2\n")
@@ -822,6 +840,23 @@ do -- the settings warnings reach the page
   local w = t.text("warn")
   check(has(w, T.adjust_off) and has(w, "AUX1 is set to NONE"), "warnings on the page")
   count("run: warnings")
+end
+
+do -- the STATUS read before SYNC doesn't hold the phase: the first DIAG after SYNC shows the window
+  local Wd = world({ esp = { state = "NTP" } }) -- before SYNC: the old window waited for NTP
+  local t = Wd.start()
+  Wd.run_until(function() return t.state == "poll" and t.diag ~= nil end)
+  eq(t.phase.key, "starting", "after SYNC: the pre-SYNC STATUS is dropped")
+  count("run: answers")
+end
+
+do -- one request at a time even if the sender's idle() says yes while one is in flight
+  local sent = 0
+  local t = ST.new_test({ send = function() sent = sent + 1 return true end, idle = function() return true end,
+    time = function() return 0 end, clock = function() return 0 end, settings = { ok = false } })
+  t.step(0) t.step(10) t.step(500)
+  eq(sent, 1, "step: never a second request in flight")
+  count("run: answers")
 end
 
 do -- text() is cached per change
