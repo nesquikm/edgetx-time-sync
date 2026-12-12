@@ -1,0 +1,707 @@
+-- TNS|TimeSync|TNE
+-- TimeSync: manage the ESP32 time-sync board over the Lua link on AUX2 (docs/lua-link.md §6).
+-- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua. EdgeTX 2.12.6+, colour screen (800x480).
+-- Set AUX2 = LUA in SYS -> Hardware first.
+--
+-- EdgeTX 2.12.6 facts this file relies on (file:line in the v2.12.6 tree):
+--  * The tool table is read for init, run and useLvgl only (gui/colorlcd/standalone_lua.cpp:91-106).
+--  * run() must return 0: only then are function-valued widget params re-evaluated
+--    (standalone_lua.cpp:277-309). A non-zero number closes the tool; we return 1 only when the
+--    user leaves the Status page with RTN / the back button.
+--  * lvgl.clear()/build are never called from widget callbacks or param functions; callbacks set
+--    S.dirty / S.screen and run() rebuilds (lua_lvgl_widget.cpp:854-877).
+--  * An open modal (lvgl.confirm/menu, the keyboard's dialog) pauses run(); the client only
+--    measures time in poll(), so a reply that arrived meanwhile is read before any timeout.
+--  * serialRead() without argument returns up to and including the first '\n' or '\r', possibly a
+--    partial line, "" when nothing waits (lua/api_general.cpp:2429-2476); serialRead(n) returns up
+--    to n bytes. serialWrite(s) returns nothing (api_general.cpp:2411-2428).
+--  * serialGetPower/serialSetPower are never called: nil in the simulator (api_general.cpp:3241),
+--    and the ESP32 is powered from AUX1 anyway.
+--  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
+--    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
+--    editing ends with a changed text (libui/textedit.cpp:92-107). lvgl.set(te,{value=..}) does not
+--    refresh a textEdit (lua_lvgl_widget.h:811-833), so values are functions.
+--  * Lua 5.3 with LUA_32BITS: integer maths only ('//', '%'); no string metatable (string.sub(s),
+--    never s:sub()); no os/utf8/coroutine/debug.
+--
+-- EdgeTX 3.0 notes (from v3.0.0-rc1; nothing here needs them, the script runs unchanged there):
+--  * lvgl.textEdit gains placeholder= and an enter= callback, and the keyboard's Enter key works;
+--    the "close the keyboard with its check-mark key" hint could then mention Enter.
+--  * serialGetLuaPort() is added (port number and name of the LUA port): it could tell the user
+--    that no port is in LUA mode instead of the generic "No answer". Not in 2.12.6: don't call it.
+--  * Serial internals (512-byte AUX RX ring, 256-byte serialRead) are unchanged.
+
+local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
+local W = 760 -- content width inside a page (LCD 800 wide)
+local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while shown
+local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
+local SCAN_GIVEUP = 1500 -- ticks: a scan takes at most ~10 s
+
+local link, client, fatal
+
+-- UI and protocol state. Passwords are NOT kept in here: see pw / ppw1 / ppw2 below.
+local S = {
+  screen = "status", shown = nil, dirty = true, quit = false,
+  msg = "", hello = nil, status = nil, status_t = 0, noanswer = false, last_poll = nil,
+  portal_open = false,
+  nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0,
+  scan = nil, add = nil, gen = 0,
+}
+-- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
+-- when the screen is left. Never shown in a label (only their length is).
+local pw, ppw1, ppw2
+
+-- Human text for every ER code (spec §3) and the client's own TIMEOUT/BADREPLY.
+local ERRORS = {
+  CRC = "The request was damaged on the way (CRC): check the wiring.",
+  FORMAT = "The ESP32 found the request malformed: check the wiring.",
+  VERSION = "The ESP32 speaks another protocol version: update the tool or the firmware.",
+  UNKNOWN = "The ESP32 firmware doesn't know this command: update it.",
+  ARGS = "The ESP32 refused the request's fields (a bug in this tool?).",
+  RATE = "Too many requests: try again in a second.",
+  WAIT = "The ESP32 is still writing to flash: try again.",
+  BUSY = "Wi-Fi is busy (a sync attempt or a scan runs): try again later.",
+  PORTAL = "The Wi-Fi setup portal is open: nothing works here until it closes (the ESP32 restarts then).",
+  RANGE = "Past the end of the list.",
+  NOSCAN = "No scan made yet: scan first.",
+  SCAN = "The scan failed: scan again.",
+  NONETS = "No network known: add one first.",
+  SSID = "The network name (SSID) must be 1-31 bytes.",
+  PASS = "The password must be empty (open network), 8-63 characters, or 64 hex digits.",
+  FULL = "The portal list holds 5 networks: forget one first.",
+  NOSUCH = "That entry changed meanwhile: the list was read again.",
+  EDGE = "It can't move further.",
+  PPWLEN = "The portal password must be 8-63 characters.",
+  PPWCHARS = "The portal password may only use printable ASCII characters.",
+  FIXED = "The portal password is compiled into the firmware (TSYNC_PORTAL_PASSWORD): it can only be changed there.",
+  STORE = "Writing to the ESP32's flash failed: nothing changed.",
+  UNAVAIL = "The ESP32's saved settings are unreadable: nothing can be changed (Wipe recovers).",
+  INTERNAL = "The ESP32 hit an internal error (a firmware bug).",
+  NOPORTAL = "The setup portal can't run (unusable stored setup password, or a firmware self-check failed): Wipe, or hold BOOT, to recover.",
+  TIMEOUT = "No answer from the ESP32.",
+  BADREPLY = "The ESP32's answer made no sense to this tool (firmware and tool versions differ?).",
+}
+
+local function err_text(res)
+  local t = ERRORS[res.err] or ("The ESP32 answered error " .. tostring(res.err) .. ".")
+  if res.err == "VERSION" and res.detail then
+    t = t .. " (it speaks version " .. res.detail .. ", this tool 1)"
+  end
+  return t
+end
+
+-- SSIDs may hold any byte: show printable ASCII, '?' for the rest (the fonts lack most glyphs).
+local function shown_ssid(s)
+  return (string.gsub(s, "[^\32-\126]", "?"))
+end
+
+local function int(s)
+  return link.dec_int(s) or 0
+end
+
+local function go(screen, msg)
+  if screen ~= S.screen then
+    S.gen = S.gen + 1 -- results of the previous screen's list reads are dropped
+    pw, ppw1, ppw2 = nil, nil, nil
+  end
+  S.screen, S.msg, S.dirty = screen, msg or "", true
+end
+
+-- Every request goes through here: tracks whether the ESP32 answers at all, and whether its
+-- setup portal is open (then every request gets ER PORTAL until it restarts).
+local function send(cmd, fields, cb)
+  local ok, why = client.request(cmd, fields, function(res, req)
+    S.noanswer = res.err == "TIMEOUT"
+    if res.err == "PORTAL" then
+      S.portal_open, S.hello = true, nil -- HELLO again once it is back
+    elseif res.ok == "1" and cmd ~= "PORTAL" and S.portal_open then
+      S.portal_open = false
+      S.msg = "The ESP32 is back (the setup portal closed)."
+    end
+    if cb then cb(res, req) end
+  end)
+  if not ok then S.msg = "Can't send " .. cmd .. " (" .. tostring(why) .. ")." end
+  return ok
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Status
+
+local function on_status(res)
+  if res.ok == "1" then
+    S.status, S.status_t = res, getTime()
+  elseif res.err ~= "TIMEOUT" and res.err ~= "PORTAL" then
+    S.msg = err_text(res)
+  end
+end
+
+local function poll_status(now)
+  if not client.idle() then return end
+  if S.last_poll and now - S.last_poll < STATUS_EVERY then return end
+  S.last_poll = now
+  if not S.hello then
+    send("HELLO", {}, function(res) if res.ok == "1" then S.hello = res end end)
+  else
+    send("STATUS", {}, on_status)
+  end
+end
+
+local STATE_TEXT = {
+  IDLE = "a sync attempt is due", CONNECT = "joining Wi-Fi", NTP = "waiting for NTP",
+  DONE = "done", GAVEUP = "gave up (no network answered)", NONETS = "no network known",
+}
+local WIFI_TEXT = { OFF = "off", SYNC = "on for a sync attempt", SCAN = "on for a scan" }
+local PPW_TEXT = {
+  COMPILED = "compiled into the firmware",
+  SET = "set",
+  OPEN = "none: the next portal is an OPEN first setup",
+  LOCKED = "unreadable: the portal refuses to open (set a new one or Wipe)",
+}
+
+local function st(k) return S.status and S.status[k] end
+
+local function esp_now()
+  local utc = int(st("utc"))
+  if utc == 0 then return 0 end
+  return utc + (getTime() - S.status_t) // 100 -- tick on between polls
+end
+
+local STATUS_ROWS = {
+  function()
+    if not S.status then return "Asking the ESP32..." end
+    return st("synced") == "1" and "Clock: synced by NTP" or "Clock: not synced since power-up"
+  end,
+  function()
+    local t = esp_now()
+    return "ESP32 time: " .. (t > 0 and (link.fmt_utc(t) .. " UTC") or "-")
+  end,
+  function()
+    local last = int(st("last"))
+    if last == 0 then return "Last sync: never" end
+    local ago = esp_now() - last
+    local s = "Last sync: " .. link.fmt_utc(last) .. " UTC"
+    if ago >= 0 then s = s .. string.format(" (%d min ago)", ago // 60) end
+    return s
+  end,
+  function() return "Sync schedule: " .. (STATE_TEXT[st("state") or ""] or "-") end,
+  function()
+    local src = st("src")
+    if not src or src == "-" then return "Network: none" end
+    return string.format("Network: %s (%s), %d dBm", shown_ssid(st("ssid")),
+      src == "S" and "secrets.h" or "portal list", int(st("rssi")))
+  end,
+  function()
+    local ntp = st("ntp")
+    if not ntp or ntp == "-" then return "NTP server: none yet" end
+    if ntp == "?" then return "NTP server: (name not shown)" end
+    return "NTP server: " .. ntp
+  end,
+  function() return "Wi-Fi: " .. (WIFI_TEXT[st("wifi") or ""] or "-") end,
+  function() return "Portal password: " .. (PPW_TEXT[st("ppw") or ""] or "-") end,
+  function()
+    if st("pend") == "1" then return "Changes wait for the running sync attempt to end." end
+    return ""
+  end,
+  function()
+    local d = getDateTime()
+    return string.format("Radio clock: %04d-%02d-%02d %02d:%02d:%02d", d.year, d.mon, d.day,
+      d.hour, d.min, d.sec)
+  end,
+}
+
+local HINTS = {
+  "No answer from the ESP32. Check:",
+  "- SYS > Hardware: AUX2 = LUA (only one port can be LUA).",
+  "- Wiring: ESP32 TX (GPIO6, XIAO D4) to AUX2 RX, ESP32 RX (GPIO20, XIAO D7) to AUX2 TX, GND.",
+  "- The ESP32 is powered via AUX1 (the GPS port): is AUX1 powered and the board on?",
+  "- 115200 baud 8N1 (EdgeTX's default for a LUA port); not a CRSF firmware build.",
+  "The tool keeps asking.",
+}
+
+local function do_sync()
+  send("SYNC", {}, function(res)
+    if res.ok == "1" then
+      S.msg = res.result == "STARTED" and "Sync started: watch the status." or
+        "A sync attempt is already running."
+      S.last_poll = nil
+    else
+      S.msg = err_text(res)
+    end
+  end)
+end
+
+local function do_wipe()
+  lvgl.confirm({
+    title = "Wipe",
+    message = "Erase the portal's network list and the portal password? Networks from " ..
+      "secrets.h stay. The next portal session is an OPEN first setup: whoever saves a " ..
+      "network first chooses the password.",
+    confirm = function()
+      send("WIPE", { "ERASE" }, function(res)
+        S.msg = res.ok == "1" and "Wiped: portal list and portal password erased." or err_text(res)
+        S.last_poll = nil
+      end)
+    end,
+  })
+end
+
+-- PORTAL OPEN: the ESP32 opens its Wi-Fi access point; afterwards every request gets ER PORTAL
+-- until it restarts. The firmware's default TSYNC_PORTAL_TIMEOUT_S is 300 s (src/config.h).
+local PORTAL_TEXT = "The ESP32 opens its Wi-Fi access point (TX16S-TimeSync) for up to 5 minutes " ..
+  "after the last page load (10 at most, default build); the link answers 'portal open' until the " ..
+  "ESP32 restarts. Wired = physical access: this replaces the power-toggle trick. Open it now?"
+
+local function do_portal()
+  lvgl.confirm({
+    title = "Open setup portal",
+    message = PORTAL_TEXT,
+    confirm = function()
+      send("PORTAL", { "OPEN" }, function(res)
+        if res.ok == "1" then
+          S.portal_open, S.hello = true, nil
+          S.msg = "Setup portal open: join the Wi-Fi TX16S-TimeSync with a phone. This tool " ..
+            "reconnects by itself after the ESP32 restarts."
+        else
+          S.msg = err_text(res)
+        end
+        S.last_poll = nil
+      end)
+    end,
+  })
+end
+
+local function msg_label(pg)
+  pg:label({ text = function() return S.msg end, w = W, color = COLOR_THEME_WARNING })
+end
+
+local function build_status()
+  local pg = lvgl.page({
+    title = "TimeSync",
+    subtitle = function()
+      if S.hello then return "ESP32 firmware " .. S.hello.fw .. " (" .. S.hello.board .. ")" end
+      return "Lua link on AUX2"
+    end,
+    back = function() S.quit = true end,
+    flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return S.portal_open end,
+    text = "Setup portal open on the ESP32 (Wi-Fi TX16S-TimeSync): the link answers 'portal open' " ..
+      "until the portal closes and the ESP32 restarts. Reconnecting by itself." })
+  local hints = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
+    visible = function() return S.noanswer and not S.portal_open end })
+  for i, h in ipairs(HINTS) do
+    hints:label({ text = h, w = W, color = i == 1 and COLOR_THEME_WARNING or nil })
+  end
+  local data = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
+    visible = function() return not S.noanswer and not S.portal_open end })
+  for _, f in ipairs(STATUS_ROWS) do data:label({ text = f, w = W }) end
+  msg_label(pg)
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Sync now", w = 170, press = function() do_sync() return 0 end })
+  row:button({ text = "Networks", w = 170, press = function() go("nets") return 0 end })
+  row:button({ text = "Portal password", w = 200, press = function() go("ppw") return 0 end })
+  local row2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row2:button({ text = "Open setup portal", w = 250, press = function() do_portal() return 0 end })
+  row2:button({ text = "Wipe", w = 170, press = function() do_wipe() return 0 end })
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Networks: read NET 0..n-1, one entry per request.
+
+local load_nets
+
+local function net_entry(i, gen)
+  send("NET", { tostring(i) }, function(res)
+    if gen ~= S.gen then return end
+    if res.ok ~= "1" then
+      S.nets_loading = false
+      S.dirty = true
+      if res.err == "RANGE" and i == 0 then S.nets_n = 0 return end -- empty list
+      S.msg = err_text(res)
+      return
+    end
+    local n = int(res.n)
+    if i > 0 and n ~= S.nets_n then -- the list changed while being read: start again (bounded)
+      if S.nets_restarts < 3 then S.nets_restarts = S.nets_restarts + 1 load_nets(true) return end
+    end
+    S.nets_n = n
+    S.nets[i + 1] = res
+    if i + 1 < n then
+      net_entry(i + 1, gen)
+    else
+      S.nets_loading = false
+      S.dirty = true
+    end
+  end)
+end
+
+load_nets = function(restart)
+  if not restart then S.nets_restarts = 0 end
+  S.gen = S.gen + 1
+  S.nets, S.nets_n, S.nets_loading, S.dirty = {}, 0, true, true
+  net_entry(0, S.gen)
+end
+
+local function change(cmd, e, okmsg)
+  send(cmd, { e.slot, link.enc_text(e.ssid) }, function(res)
+    if res.ok == "1" then S.msg = okmsg else S.msg = err_text(res) end
+    if S.screen == "nets" then load_nets() end
+  end)
+end
+
+local function do_forget(e)
+  lvgl.confirm({
+    title = "Forget network",
+    message = "Forget \"" .. shown_ssid(e.ssid) .. "\"? Its saved password is erased from the ESP32.",
+    confirm = function() change("FORGET", e, "Forgotten: " .. shown_ssid(e.ssid) .. ".") end,
+  })
+end
+
+local function portal_count()
+  local c = 0
+  for _, e in ipairs(S.nets or {}) do if e.src == "P" then c = c + 1 end end
+  return c
+end
+
+local function build_nets()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Networks (tried top first)",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, text = function()
+    if S.nets_loading then return string.format("Reading the list... (%d of %d)", #S.nets, S.nets_n) end
+    if S.nets_n == 0 then return "No network saved." end
+    local max = S.hello and int(S.hello.maxnets) or 5
+    local s = string.format("%d networks; portal list %d of %d.", S.nets_n, portal_count(), max)
+    if portal_count() >= max then s = s .. " Full: forget one to add another." end
+    return s
+  end })
+  if not S.nets_loading then
+    for _, e in ipairs(S.nets or {}) do
+      local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_SMALL })
+      local name = string.format("%d. %s", int(e.i) + 1, shown_ssid(e.ssid))
+      local tags = {}
+      if e.src == "S" then tags[#tags + 1] = "secrets.h (read-only)" end
+      if e.open == "1" then tags[#tags + 1] = "open" end
+      if e.used == "0" then tags[#tags + 1] = "duplicate above: never tried" end
+      local grey = e.src == "S" or e.used == "0"
+      row:label({ text = name, w = 300, color = grey and COLOR_THEME_DISABLED or nil })
+      row:label({ text = table.concat(tags, ", "), w = (e.src == "P") and 190 or 440,
+        color = grey and COLOR_THEME_DISABLED or nil })
+      if e.src == "P" then
+        row:button({ text = "Up", w = 70, press = function() change("UP", e, "Moved up.") return 0 end })
+        row:button({ text = "Down", w = 80, press = function() change("DOWN", e, "Moved down.") return 0 end })
+        row:button({ text = "Forget", w = 90, press = function() do_forget(e) return 0 end })
+      end
+    end
+  end
+  msg_label(pg)
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Add from scan", w = 200, press = function() go("scan") return 0 end })
+  row:button({ text = "Add by name", w = 200, press = function()
+    S.add = { ssid = "", fixed = false, open = false }
+    go("add")
+    return 0
+  end })
+  row:button({ text = "Reload", w = 140, press = function() load_nets() return 0 end })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED,
+    text = "Networks from secrets.h are compiled into the firmware: change them there." })
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Add from scan: SCAN, poll SCANR 0 while it runs, read the entries, pick one.
+
+local function scan_entry(i, gen)
+  send("SCANR", { tostring(i) }, function(res)
+    local sc = S.scan
+    if gen ~= S.gen or not sc then return end
+    if res.ok ~= "1" then sc.state, S.msg, S.dirty = "error", err_text(res), true return end
+    if res.run == "1" then sc.next_t = getTime() + SCAN_POLL return end
+    local n = int(res.n)
+    sc.n = n
+    if res.ssid and int(res.i) == i then sc.list[i + 1] = res end
+    if res.ssid and i + 1 < n then
+      sc.state = "reading"
+      scan_entry(i + 1, gen)
+    else
+      sc.state, S.dirty = "done", true
+    end
+  end)
+end
+
+local function start_scan()
+  S.gen = S.gen + 1
+  local gen = S.gen
+  S.scan = { state = "starting", list = {}, n = 0, t0 = getTime() }
+  S.dirty = true
+  send("SCAN", {}, function(res)
+    local sc = S.scan
+    if gen ~= S.gen or not sc then return end
+    if res.ok == "1" then
+      sc.state, sc.next_t = "running", getTime() + SCAN_POLL
+    else
+      sc.state, S.msg, S.dirty = "error", err_text(res), true
+    end
+  end)
+end
+
+local function poll_scan(now)
+  local sc = S.scan
+  if not sc or sc.state ~= "running" or not client.idle() then return end
+  if now - sc.t0 > SCAN_GIVEUP then
+    sc.state, S.msg, S.dirty = "error", "The scan didn't finish: scan again.", true
+    return
+  end
+  if now >= sc.next_t then
+    sc.next_t = now + SCAN_POLL
+    scan_entry(0, S.gen)
+  end
+end
+
+local function scan_label(e)
+  return string.format("%s  %d dBm%s", shown_ssid(e.ssid), int(e.rssi), e.open == "1" and "  open" or "")
+end
+
+local function pick(e)
+  S.add = { ssid = e.ssid, fixed = true, open = e.open == "1" }
+  go("add")
+end
+
+local function build_scan()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Add from scan",
+    back = function() go("nets") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, text = function()
+    local sc = S.scan
+    if not sc then return "" end
+    if sc.state == "starting" or sc.state == "running" then
+      return "Scanning... (Wi-Fi is on for a few seconds)"
+    elseif sc.state == "reading" then
+      return string.format("Reading the results... (%d of %d)", #sc.list, sc.n)
+    elseif sc.state == "done" then
+      if #sc.list == 0 then return "No network heard (hidden networks are not listed)." end
+      return string.format("%d networks heard, strongest first:", #sc.list)
+    end
+    return "The scan didn't work."
+  end })
+  local sc = S.scan
+  if sc and sc.state == "done" and #sc.list > 0 then
+    local values = {}
+    for i, e in ipairs(sc.list) do values[i] = scan_label(e) end
+    pg:button({ text = "Choose a network", w = 300, press = function()
+      lvgl.menu({ title = "Networks in range", values = values,
+        get = function() return 1 end,
+        set = function(i) local e = S.scan and S.scan.list[i] if e then pick(e) end end })
+      return 0
+    end })
+    for _, v in ipairs(values) do pg:label({ text = v, w = W }) end
+  end
+  msg_label(pg)
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Scan again", w = 200, press = function() S.msg = "" start_scan() return 0 end })
+  row:button({ text = "Back", w = 140, press = function() go("nets") return 0 end })
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Add (from the scan or by name): SSID, password, ADD.
+
+local function valid_ssid(s)
+  return #s >= 1 and #s <= 31 and not string.find(s, "\0", 1, true)
+end
+
+local function valid_pass(p)
+  if p == "" then return true end
+  if #p == 64 then return string.match(p, "^%x+$") ~= nil end
+  return #p >= 8 and #p <= 63 and not string.find(p, "\0", 1, true)
+end
+
+local VISIBLE_WARNING = "Careful: what you type is VISIBLE on screen while the keyboard is open " ..
+  "(EdgeTX has no password field). Close the keyboard with its check-mark key (Enter does " ..
+  "nothing in EdgeTX 2.12). The field then shows --- again; the password is kept until you save."
+
+local function do_add()
+  local a = S.add
+  if not valid_ssid(a.ssid) then S.msg = ERRORS.SSID return end
+  local p = a.open and "" or (pw or "")
+  if not a.open and p == "" then
+    S.msg = "Type the password, or tick \"Open network\"." return
+  end
+  if not valid_pass(p) then S.msg = ERRORS.PASS return end
+  local ok = send("ADD", { link.enc_text(a.ssid), link.enc_text(p) }, function(res)
+    if res.ok == "1" then
+      local m = { ADDED = "Added at the bottom of the portal list.",
+        UPDATED = "Password of a saved network changed; its place is kept.",
+        SAME = "Already saved with this password: nothing changed." }
+      go("nets", m[res.result])
+    else
+      S.msg = err_text(res)
+    end
+  end)
+  p, pw = nil, nil -- the hex copy lives in the client only until the reply
+  if ok then S.msg = "Saving..." end
+end
+
+local function build_add()
+  local a = S.add
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Add a network",
+    back = function() go("nets") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  if a.fixed then
+    pg:label({ text = "Network: " .. shown_ssid(a.ssid), w = W, font = MIDSIZE })
+  else
+    local r = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+    r:label({ text = "Network name (SSID):", w = 240 })
+    r:textEdit({ value = function() return S.add and S.add.ssid or "" end, length = 31, w = 400,
+      set = function(s) if S.add then S.add.ssid = s end end })
+    pg:label({ w = W, color = COLOR_THEME_DISABLED, text = "Type it exactly (case matters). A " ..
+      "hidden network can be added, but it is never joined: the ESP32 joins only networks its scan hears." })
+  end
+  local r1 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  r1:toggle({ get = function() return (S.add and S.add.open) and 1 or 0 end,
+    set = function(v) if S.add then S.add.open = v == 1 end if v == 1 then pw = nil end end })
+  r1:label({ text = "Open network (no password)", w = 400 })
+  local r2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM,
+    visible = function() return not (S.add and S.add.open) end })
+  r2:label({ text = "Password:", w = 240 })
+  r2:textEdit({ value = function() return "" end, length = 64, w = 400,
+    set = function(s) pw = s end })
+  pg:label({ w = W, text = function()
+    if S.add and S.add.open then return "No password: anyone in range can join this network." end
+    if not pw or pw == "" then return "No password typed yet." end
+    return string.format("Password typed: %d characters.", #pw)
+  end })
+  pg:label({ text = VISIBLE_WARNING, w = W, color = COLOR_THEME_WARNING,
+    visible = function() return not (S.add and S.add.open) end })
+  msg_label(pg)
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Save", w = 160, press = function() do_add() return 0 end })
+  row:button({ text = "Cancel", w = 160, press = function() go("nets") return 0 end })
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Portal password
+
+local function valid_ppw(p)
+  return #p >= 8 and #p <= 63 and string.match(p, "^[\32-\126]+$") ~= nil
+end
+
+local function do_ppw_set()
+  local a, b = ppw1 or "", ppw2 or ""
+  if a == "" then S.msg = "Type the new password twice." return end
+  if a ~= b then S.msg = "The two passwords differ: type them again." return end
+  if not valid_ppw(a) then
+    S.msg = "The portal password must be 8-63 printable ASCII characters." return
+  end
+  send("PPWSET", { link.enc_text(a) }, function(res)
+    S.msg = res.ok == "1" and "Portal password set." or err_text(res)
+    S.last_poll = nil
+  end)
+  a, b, ppw1, ppw2 = nil, nil, nil, nil
+end
+
+local CLEAR_WARNING = "After a clear, the next Wi-Fi setup portal is an OPEN first setup: anyone " ..
+  "in range who saves a network first also chooses the new portal password. Set a new password " ..
+  "instead when you can. Clear it anyway?"
+
+local function do_ppw_clear()
+  lvgl.confirm({ title = "Clear the portal password", message = CLEAR_WARNING,
+    confirm = function()
+      send("PPWCLR", {}, function(res)
+        S.msg = res.ok == "1" and "Portal password cleared: the next portal is an OPEN first setup." or
+          err_text(res)
+        S.last_poll = nil
+      end)
+    end })
+end
+
+local function build_ppw()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Portal password",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, text = function()
+    local p = st("ppw")
+    if p == "COMPILED" then
+      return "The portal password is compiled into the firmware (TSYNC_PORTAL_PASSWORD): it " ..
+        "can't be set or cleared here. Change it in the firmware build."
+    end
+    return "Portal password: " .. (PPW_TEXT[p or ""] or "asking the ESP32...")
+  end })
+  local edit = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
+    visible = function() return st("ppw") ~= "COMPILED" end })
+  local r1 = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  r1:label({ text = "New password:", w = 240 })
+  r1:textEdit({ value = function() return "" end, length = 63, w = 400, set = function(s) ppw1 = s end })
+  local r2 = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  r2:label({ text = "Repeat it:", w = 240 })
+  r2:textEdit({ value = function() return "" end, length = 63, w = 400, set = function(s) ppw2 = s end })
+  edit:label({ w = W, text = function()
+    local a, b = ppw1 and #ppw1 or 0, ppw2 and #ppw2 or 0
+    if a == 0 and b == 0 then return "8-63 printable ASCII characters, typed twice." end
+    return string.format("Typed: %d and %d characters%s.", a, b,
+      (a > 0 and ppw1 == ppw2) and ", they match" or "")
+  end })
+  edit:label({ text = VISIBLE_WARNING, w = W, color = COLOR_THEME_WARNING })
+  local row = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Set password", w = 200, press = function() do_ppw_set() return 0 end })
+  row:button({ text = "Clear password", w = 200, press = function() do_ppw_clear() return 0 end })
+  msg_label(pg)
+end
+
+-- ---------------------------------------------------------------------------------------------
+
+local BUILD = { status = build_status, nets = build_nets, scan = build_scan, add = build_add, ppw = build_ppw }
+
+local function build()
+  lvgl.clear()
+  local entering = S.screen ~= S.shown
+  S.shown, S.dirty = S.screen, false
+  if entering then
+    if S.screen == "nets" then load_nets() S.dirty = false end
+    if S.screen == "scan" then start_scan() S.dirty = false end
+    if S.screen == "add" and not S.add then S.add = { ssid = "", fixed = false, open = false } end
+  end
+  BUILD[S.screen]()
+end
+
+local function init()
+  local chunk, err = loadScript(LINK_PATH)
+  if not chunk then fatal = tostring(err) return end
+  link = chunk()
+  -- Drain what piled up in the AUX2 RX ring while no script read it (512 bytes, no overflow
+  -- detection): serialRead(n) with n > 0 returns up to n bytes (api_general.cpp:2467-2470).
+  for _ = 1, 8 do
+    local s = serialRead(256)
+    if s == nil or s == "" then break end
+  end
+  client = link.new_client({
+    read = function() return serialRead() end,
+    write = function(s) serialWrite(s) end,
+    time = getTime,
+  })
+  S.last_poll = getTime()
+  send("HELLO", {}, function(res) if res.ok == "1" then S.hello = res end end)
+end
+
+local function run(event, touch)
+  if fatal then
+    if not S.shown then
+      S.shown = "fatal"
+      local pg = lvgl.page({ title = "TimeSync", back = function() S.quit = true end,
+        flexFlow = lvgl.FLOW_COLUMN })
+      pg:label({ text = "Can't load " .. LINK_PATH .. ": " .. fatal, w = W, color = COLOR_THEME_WARNING })
+    end
+    return S.quit and 1 or 0
+  end
+  client.poll()
+  local now = getTime()
+  if S.screen == "status" or S.screen == "ppw" then poll_status(now) end
+  if S.screen == "scan" then poll_scan(now) end
+  if S.quit then return 1 end
+  if S.dirty or S.screen ~= S.shown then build() end
+  return 0
+end
+
+return { init = init, run = run, useLvgl = true }
