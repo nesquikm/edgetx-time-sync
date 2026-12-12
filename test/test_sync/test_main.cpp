@@ -1,6 +1,7 @@
 // The Wi-Fi / NTP schedule (wifi_sync.h) against a fake clock and a fake
 // network: attempts, retry interval, the hard window limit, millis() wrap,
-// one join per attempt (no rescans), and the periodic re-sync.
+// one scan per attempt (no rescans), the candidates tried in order, and the
+// periodic re-sync.
 #include <unity.h>
 
 #include <initializer_list>
@@ -13,8 +14,11 @@ using namespace tsync;
 void setUp() {}
 void tearDown() {}
 
+// The firmware's former defaults, without a per-network join limit (a single
+// candidate gets the whole connect budget).
+static const SyncConfig kDefaults = {2, 30000, 25000, 30000, 150000, 0, 0};
 // The firmware defaults (config.h).
-static const SyncConfig kDefaults = {2, 30000, 25000, 30000, 150000, 0};
+static const SyncConfig kFirmware = {2, 30000, 30000, 30000, 150000, 0, 10000};
 
 // A fake platform. Time only moves when the test (or a "blocking" call) moves it.
 struct FakeHal : SyncHal {
@@ -22,14 +26,24 @@ struct FakeHal : SyncHal {
   bool radio = false;
   bool isConnected = false;
   uint32_t syncCount = 0;
-  int joins = 0, ntpStarts = 0, radioOffs = 0;
-  std::vector<uint32_t> joinTimes, joinBudgets;
+  int joins = 0, ntpStarts = 0, radioOffs = 0;  // joins: scans, one per attempt
+  int candidateJoins = 0;
+  std::vector<uint32_t> joinTimes, joinBudgets;  // per scan: when, and the connect budget after it
+  std::vector<int> joined;                        // candidate indices, in join() order
+  std::vector<uint32_t> joinedAt;
   std::vector<SyncEvent> events;
   uint32_t radioOnSince = 0, radioOnTotal = 0, lastRadioOff = 0;
 
   // Scenario knobs
-  uint32_t joinBlocksMs = 0;      // how long joinBest() blocks
-  int32_t connectAfterMs = -1;    // connected this long after a join starts (-1 = never)
+  uint32_t joinBlocksMs = 0;      // how long scan() blocks
+  int32_t connectAfterMs = -1;    // candidate 0 connected this long after the scan started (-1 = never)
+  uint8_t candidateCount = 1;     // what scan() returns
+  // Per candidate (overrides connectAfterMs when not empty): connected / failed
+  // this long after its join() (-1 = never).
+  std::vector<int32_t> candConnectMs, candFailMs;
+  SyncMachine* machine = nullptr;  // to read the connect budget
+  int current = -1;
+  uint32_t currentSince = 0;
   int32_t ntpAfterMs = -1;        // NTP answers this long after startNtp (-1 = never)
   int radioOnFailures = 0;        // the next N radioOn() calls fail (the radio is on anyway)
   uint32_t joinStart = 0, ntpStart = 0;
@@ -44,16 +58,38 @@ struct FakeHal : SyncHal {
     }
     return true;
   }
-  void joinBest(uint32_t budgetMs) override {
-    TEST_ASSERT_TRUE_MESSAGE(radio, "joinBest() with the radio off");
+  uint8_t scan() override {
+    TEST_ASSERT_TRUE_MESSAGE(radio, "scan() with the radio off");
+    TEST_ASSERT_EQUAL_MESSAGE(-1, current, "scan() during a join");
     ++joins;
     joinTimes.push_back(now);
-    joinBudgets.push_back(budgetMs);
     joinStart = now;
-    now += joinBlocksMs < budgetMs ? joinBlocksMs : budgetMs;
+    now += joinBlocksMs;
+    return candidateCount;
+  }
+  void join(uint8_t i) override {
+    TEST_ASSERT_TRUE_MESSAGE(radio, "join() with the radio off");
+    TEST_ASSERT_TRUE_MESSAGE(i < candidateCount, "join() past the candidates");
+    TEST_ASSERT_EQUAL_MESSAGE(current + 1, i, "candidates out of order");
+    if (i == 0 && machine) joinBudgets.push_back(machine->connectEndMs() - now);
+    ++candidateJoins;
+    joined.push_back(i);
+    joinedAt.push_back(now);
+    current = i;
+    currentSince = now;
   }
   bool connected() override {
-    return radio && connectAfterMs >= 0 && now - joinStart >= static_cast<uint32_t>(connectAfterMs);
+    if (!radio || current < 0) return false;
+    if (candConnectMs.empty()) {
+      return current == 0 && connectAfterMs >= 0 && now - joinStart >= static_cast<uint32_t>(connectAfterMs);
+    }
+    const int32_t c = candConnectMs[current];
+    return c >= 0 && now - currentSince >= static_cast<uint32_t>(c);
+  }
+  bool joinFailed() override {
+    if (!radio || current < 0 || candFailMs.empty()) return false;
+    const int32_t f = candFailMs[current];
+    return f >= 0 && now - currentSince >= static_cast<uint32_t>(f);
   }
   void startNtp() override {
     ++ntpStarts;
@@ -68,6 +104,7 @@ struct FakeHal : SyncHal {
   }
   void radioOff() override {
     ++radioOffs;
+    current = -1;
     if (radio) radioOnTotal += now - radioOnSince;
     radio = false;
     lastRadioOff = now;
@@ -113,22 +150,23 @@ static void test_happy_path() {
 
 static void test_no_network_two_attempts_then_gives_up() {
   FakeHal h;
-  h.joinBlocksMs = 4000;  // scan, "SSID not found", run() returns early
+  h.joinBlocksMs = 4000;  // the scan; the network is seen but never joins
   SyncMachine m(h, kDefaults);
+  h.machine = &m;
   m.begin(true);
   run(m, h, 400000);
   TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
   TEST_ASSERT_FALSE(h.radio);
-  // M2: exactly ONE scan-and-join per attempt, however early run() returned.
+  // Exactly ONE scan per attempt.
   TEST_ASSERT_EQUAL(2, h.joins);
   TEST_ASSERT_EQUAL(2, h.count(SyncEvent::NotJoined));
   TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RetryScheduled));
   TEST_ASSERT_EQUAL(1, h.count(SyncEvent::GaveUp));
-  // Each attempt waits out its 25 s connect budget, then 30 s pause.
+  // Each attempt: the scan, then its 25 s connect budget, then a 30 s pause.
   TEST_ASSERT_EQUAL_UINT32(25000, h.joinBudgets[0]);
   const uint32_t gap = h.joinTimes[1] - h.joinTimes[0];
-  TEST_ASSERT_TRUE(gap >= 25000 + 30000 && gap <= 25000 + 30000 + 60);
-  TEST_ASSERT_TRUE(h.radioOnTotal <= 2 * 25000 + 2 * 20);
+  TEST_ASSERT_TRUE(gap >= 4000 + 25000 + 30000 && gap <= 4000 + 25000 + 30000 + 60);
+  TEST_ASSERT_TRUE(h.radioOnTotal <= 2 * (4000 + 25000) + 2 * 20);
 }
 
 static void test_join_finishing_in_background_is_not_rescanned() {
@@ -147,10 +185,11 @@ static void test_join_finishing_in_background_is_not_rescanned() {
 static void test_window_is_a_hard_limit() {
   // A window shorter than two attempts: the second attempt's connect budget
   // is clipped to the window, and the radio is off at the deadline.
-  const SyncConfig cfg = {3, 30000, 25000, 30000, 70000, 0};
+  const SyncConfig cfg = {3, 30000, 25000, 30000, 70000, 0, 0};
   FakeHal h;
   h.joinBlocksMs = 1000;
   SyncMachine m(h, cfg);
+  h.machine = &m;
   const uint32_t t0 = h.now;
   m.begin(true);
   const uint32_t deadline = m.windowEndMs();
@@ -158,7 +197,7 @@ static void test_window_is_a_hard_limit() {
   run(m, h, 69900 - (h.now - t0));
   TEST_ASSERT_TRUE(h.radio);  // the second attempt is still running
   TEST_ASSERT_EQUAL(2, h.joins);
-  TEST_ASSERT_EQUAL_UINT32(deadline - h.joinTimes[1], h.joinBudgets[1]);
+  TEST_ASSERT_EQUAL_UINT32(deadline - (h.joinTimes[1] + 1000), h.joinBudgets[1]);  // after the 1 s scan
   run(m, h, 200);
   TEST_ASSERT_FALSE(h.radio);
   TEST_ASSERT_TRUE(h.lastRadioOff - deadline <= 20);
@@ -169,7 +208,7 @@ static void test_window_is_a_hard_limit() {
 }
 
 static void test_window_ends_while_waiting_for_ntp() {
-  const SyncConfig cfg = {2, 30000, 25000, 30000, 10000, 0};
+  const SyncConfig cfg = {2, 30000, 25000, 30000, 10000, 0, 0};
   FakeHal h;
   h.joinBlocksMs = 500;
   h.connectAfterMs = 500;  // connected, but NTP never answers
@@ -225,7 +264,7 @@ static void test_millis_wrap() {
   TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
   TEST_ASSERT_EQUAL(2, h.joins);
   TEST_ASSERT_EQUAL_UINT32(start, h.joinTimes[0]);
-  TEST_ASSERT_EQUAL_UINT32(55000, h.joinTimes[1] - h.joinTimes[0]);
+  TEST_ASSERT_EQUAL_UINT32(4000 + 25000 + 30000, h.joinTimes[1] - h.joinTimes[0]);
   // And a success across the wrap.
   FakeHal g;
   g.now = 0xFFFFFFFFu - 1000u;
@@ -239,7 +278,7 @@ static void test_millis_wrap() {
 }
 
 static void test_resync_success_and_failure() {
-  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000};
+  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000, 0};
   FakeHal h;
   h.joinBlocksMs = 1000;
   h.connectAfterMs = 1000;
@@ -270,7 +309,7 @@ static void test_resync_success_and_failure() {
 // A re-sync needs a NEW NTP answer: the count from the previous sync must not
 // pass for one.
 static void test_resync_waits_for_a_fresh_ntp_answer() {
-  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000};
+  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000, 0};
   FakeHal h;
   h.joinBlocksMs = 1000;
   h.connectAfterMs = 1000;
@@ -287,7 +326,7 @@ static void test_resync_waits_for_a_fresh_ntp_answer() {
 }
 
 static void test_never_synced_with_resync_still_gives_up() {
-  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000};
+  const SyncConfig cfg = {2, 30000, 25000, 30000, 150000, 3600000, 0};
   FakeHal h;
   h.joinBlocksMs = 1000;
   SyncMachine m(h, cfg);
@@ -311,7 +350,7 @@ static void test_no_networks_never_touches_the_radio() {
 // A join that blocks right up to the window end and "connects" exactly then:
 // the window wins, no NTP request.
 static void test_window_beats_a_late_connect() {
-  const SyncConfig cfg = {1, 30000, 25000, 30000, 10000, 0};
+  const SyncConfig cfg = {1, 30000, 25000, 30000, 10000, 0, 0};
   FakeHal h;
   h.joinBlocksMs = 10000;
   h.connectAfterMs = 10000;
@@ -327,7 +366,7 @@ static void test_window_beats_a_late_connect() {
 
 // loop() stalls past both the retry time and the window end: no new attempt.
 static void test_no_attempt_after_a_stall_past_the_window() {
-  const SyncConfig cfg = {3, 30000, 25000, 30000, 150000, 0};
+  const SyncConfig cfg = {3, 30000, 25000, 30000, 150000, 0, 0};
   FakeHal h;
   h.joinBlocksMs = 1000;
   SyncMachine m(h, cfg);
@@ -434,6 +473,185 @@ static void test_radio_failing_every_time_gives_up() {
   TEST_ASSERT_FALSE(h.radio);
 }
 
+// --- Several candidates, tried in priority order -------------------------
+
+// The first candidate (e.g. home) doesn't join within its 10 s; the second
+// (the hotspot) does. Each gets its own join, in order, after one scan.
+static void test_falls_through_to_the_next_candidate() {
+  FakeHal h;
+  h.joinBlocksMs = 3000;
+  h.candidateCount = 2;
+  h.candConnectMs = {-1, 2000};
+  h.ntpAfterMs = 1000;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 30000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.joins);  // one scan
+  TEST_ASSERT_EQUAL(2, h.candidateJoins);
+  TEST_ASSERT_EQUAL(0, h.joined[0]);
+  TEST_ASSERT_EQUAL(1, h.joined[1]);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::JoinFailed));
+  // The second join starts when the first one's 10 s are up.
+  const uint32_t dt = h.joinedAt[1] - h.joinedAt[0];
+  TEST_ASSERT_TRUE(dt >= 10000 && dt <= 10020);
+}
+
+// A definite failure (wrong password) moves on at once, without waiting
+// for the join timeout.
+static void test_definite_failure_moves_on_at_once() {
+  FakeHal h;
+  h.candidateCount = 3;
+  h.candConnectMs = {-1, -1, 1000};
+  h.candFailMs = {1500, 2500, -1};
+  h.ntpAfterMs = 500;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 20000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(3, h.candidateJoins);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::JoinFailed));
+  TEST_ASSERT_TRUE(h.joinedAt[1] - h.joinedAt[0] <= 1520);
+  TEST_ASSERT_TRUE(h.joinedAt[2] - h.joinedAt[1] <= 2520);
+}
+
+// The first candidate connects: the others are never tried.
+static void test_first_candidate_wins() {
+  FakeHal h;
+  h.candidateCount = 3;
+  h.candConnectMs = {1000, 0, 0};
+  h.ntpAfterMs = 500;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 10000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.candidateJoins);
+  TEST_ASSERT_EQUAL(0, h.count(SyncEvent::JoinFailed));
+}
+
+// None of the known networks in range: the attempt ends right after the
+// scan (no waiting), and the usual retry / give-up applies.
+static void test_none_in_range_ends_the_attempt() {
+  FakeHal h;
+  h.joinBlocksMs = 3000;
+  h.candidateCount = 0;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 400000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL(0, h.candidateJoins);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::NoneInRange));
+  TEST_ASSERT_EQUAL(0, h.count(SyncEvent::NotJoined));
+  TEST_ASSERT_TRUE(h.radioOnTotal <= 2 * 3000 + 40);
+}
+
+// Many candidates that never join: the connect budget (30 s) stops the walk
+// after three 10 s joins, whatever the count.
+static void test_connect_budget_bounds_the_walk() {
+  FakeHal h;
+  h.joinBlocksMs = 4000;
+  h.candidateCount = 10;
+  h.candConnectMs.assign(10, -1);
+  SyncMachine m(h, kFirmware);
+  h.machine = &m;
+  m.begin(true);
+  const uint32_t t0 = h.now;
+  run(m, h, 4000 + 30000 + 100);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NotJoined));
+  TEST_ASSERT_EQUAL(3, h.candidateJoins);
+  TEST_ASSERT_EQUAL_UINT32(30000, h.joinBudgets[0]);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_TRUE(h.lastRadioOff - t0 <= 4000 + 30000 + 20);
+}
+
+// The last join is cut short by the budget: never past it.
+static void test_last_join_is_clipped_to_the_budget() {
+  const SyncConfig cfg = {1, 30000, 25000, 30000, 150000, 0, 10000};
+  FakeHal h;
+  h.candidateCount = 5;
+  h.candConnectMs.assign(5, -1);
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  const uint32_t t0 = h.now;
+  run(m, h, 40000);
+  TEST_ASSERT_EQUAL(3, h.candidateJoins);  // 10 + 10 + 5 s
+  TEST_ASSERT_TRUE(h.lastRadioOff - t0 >= 25000 && h.lastRadioOff - t0 <= 25020);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+}
+
+// The window is the hard limit for the whole walk, across attempts:
+// whatever the candidates do, the radio is off at the window end.
+static void test_window_bounds_every_walk() {
+  for (uint8_t n : {1, 2, 5, 15}) {
+    for (uint32_t scanMs : {0u, 2500u, 9000u}) {
+      FakeHal h;
+      h.joinBlocksMs = scanMs;
+      h.candidateCount = n;
+      h.candConnectMs.assign(n, -1);
+      SyncMachine m(h, kFirmware);
+      const uint32_t t0 = h.now;
+      m.begin(true);
+      const uint32_t end = m.windowEndMs();
+      bool overrun = false;
+      while (h.now - t0 < 400000) {
+        m.step();
+        if (h.radio && static_cast<int32_t>(h.now - end) > 20) overrun = true;
+        h.now += 20;
+      }
+      TEST_ASSERT_FALSE(overrun);
+      TEST_ASSERT_FALSE(h.radio);
+      TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+      // Worst case per attempt: scan + 30 s of joins, then (connected) 30 s of NTP.
+      TEST_ASSERT_TRUE(h.radioOnTotal <= 2 * (scanMs + 30000) + 100);
+    }
+  }
+}
+
+// A scan that blocks past the window end: no join at all.
+static void test_scan_past_the_window_joins_nothing() {
+  const SyncConfig cfg = {1, 30000, 30000, 30000, 5000, 0, 10000};
+  FakeHal h;
+  h.joinBlocksMs = 6000;
+  h.candidateCount = 2;
+  h.candConnectMs = {0, 0};
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  m.step();
+  TEST_ASSERT_EQUAL(0, h.candidateJoins);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::WindowOver));
+  TEST_ASSERT_FALSE(h.radio);
+}
+
+// The walk across a millis() wrap.
+static void test_walk_across_the_wrap() {
+  FakeHal h;
+  h.now = 0xFFFFFFFFu - 12000u;
+  h.candidateCount = 2;
+  h.candConnectMs = {-1, 1000};
+  h.ntpAfterMs = 100;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 30000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(2, h.candidateJoins);
+  const uint32_t dt = h.joinedAt[1] - h.joinedAt[0];
+  TEST_ASSERT_TRUE(dt >= 10000 && dt <= 10020);
+}
+
+// A later attempt starts again from the first candidate.
+static void test_each_attempt_restarts_at_the_top() {
+  FakeHal h;
+  h.candidateCount = 2;
+  h.candConnectMs = {-1, -1};
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 400000);
+  TEST_ASSERT_EQUAL(4, h.candidateJoins);
+  TEST_ASSERT_EQUAL(0, h.joined[2]);
+  TEST_ASSERT_EQUAL(1, h.joined[3]);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -454,5 +672,15 @@ int main(int, char**) {
   RUN_TEST(test_ntp_timeout_across_the_wrap);
   RUN_TEST(test_radio_failure_skips_the_join);
   RUN_TEST(test_radio_failing_every_time_gives_up);
+  RUN_TEST(test_falls_through_to_the_next_candidate);
+  RUN_TEST(test_definite_failure_moves_on_at_once);
+  RUN_TEST(test_first_candidate_wins);
+  RUN_TEST(test_none_in_range_ends_the_attempt);
+  RUN_TEST(test_connect_budget_bounds_the_walk);
+  RUN_TEST(test_last_join_is_clipped_to_the_budget);
+  RUN_TEST(test_window_bounds_every_walk);
+  RUN_TEST(test_scan_past_the_window_joins_nothing);
+  RUN_TEST(test_walk_across_the_wrap);
+  RUN_TEST(test_each_attempt_restarts_at_the_top);
   return UNITY_END();
 }

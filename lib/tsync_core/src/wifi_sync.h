@@ -2,11 +2,13 @@
 //
 // A "sync window" opens at start-up (and at each periodic re-sync). Inside it
 // the machine makes up to `maxAttempts` attempts, `retryMs` apart. An attempt
-// is: radio on, ONE scan-and-join of the best known network, then waiting
-// (without rescanning) until the station is connected or the connect budget
-// is used up, then NTP. Whatever happens, the radio is switched off no later
-// than `windowMs` after the window opened, plus however long a blocking call
-// into the platform takes to return.
+// is: radio on, ONE scan, then the known networks the scan saw are tried one
+// by one in PRIORITY order (network_priority.h), never by signal strength:
+// each gets up to `joinTimeoutMs`, all of them together up to
+// `connectTimeoutMs` (counted from the end of the scan). The first one that
+// connects is used for NTP. No rescans within an attempt. Whatever happens,
+// the radio is switched off no later than `windowMs` after the window opened,
+// plus however long a blocking call into the platform takes to return.
 //
 // The platform (Wi-Fi driver, SNTP, clock) is behind SyncHal, so the schedule
 // runs in native unit tests with a fake clock. All time comparisons are
@@ -20,10 +22,12 @@ namespace tsync {
 enum class SyncState : uint8_t { Idle, Connecting, WaitNtp, Done, GaveUp, NoNetworks };
 
 enum class SyncEvent : uint8_t {
-  AttemptStarted,   // radio on, join started (attempts() is the attempt number)
+  AttemptStarted,   // radio on, scan next (attempts() is the attempt number)
   RadioFailed,      // radioOn() failed: attempt over without a scan or join
+  NoneInRange,      // the scan saw none of the known networks: attempt over
+  JoinFailed,       // this candidate failed or timed out: trying the next
   Connected,        // station connected, NTP requested
-  NotJoined,        // connect budget used up without a connection
+  NotJoined,        // every candidate failed, or the connect budget ran out
   WindowOver,       // the sync window ended (Wi-Fi forced off)
   NtpSynced,        // clock set from NTP, Wi-Fi off
   NtpTimeout,       // connected, but no NTP answer in time
@@ -35,10 +39,11 @@ enum class SyncEvent : uint8_t {
 struct SyncConfig {
   uint8_t maxAttempts;
   uint32_t retryMs;
-  uint32_t connectTimeoutMs;
+  uint32_t connectTimeoutMs;  // all joins of one attempt, from the end of the scan
   uint32_t ntpTimeoutMs;
   uint32_t windowMs;
-  uint32_t resyncMs;  // 0 = never re-sync; must be < 2^31
+  uint32_t resyncMs;       // 0 = never re-sync; must be < 2^31
+  uint32_t joinTimeoutMs;  // one network; 0 = no own limit (the connect budget)
 };
 
 class SyncHal {
@@ -49,11 +54,17 @@ class SyncHal {
   // Returns false if either failed: the attempt then ends (radioOff(), as a
   // failed attempt) without a scan or join, so nothing is ever sent uncapped.
   virtual bool radioOn() = 0;
-  // One scan, then join the strongest known network. May block for up to
-  // `budgetMs`; it may also return early while the join goes on in the
-  // background. Called once per attempt, never while a join is in progress.
-  virtual void joinBest(uint32_t budgetMs) = 0;
+  // One scan (blocking, a few seconds). Returns how many candidates to try:
+  // the known networks it saw, in priority order. Called once per attempt.
+  virtual uint8_t scan() = 0;
+  // Starts joining candidate i (< scan()'s count; 0, 1, ... in order),
+  // leaving the previous one first. Returns quickly: the join goes on in the
+  // background, the machine polls connected() / joinFailed().
+  virtual void join(uint8_t i) = 0;
   virtual bool connected() = 0;
+  // True once the current join has failed for good (e.g. a wrong password),
+  // so the next candidate needn't wait for joinTimeoutMs.
+  virtual bool joinFailed() = 0;
   virtual void startNtp() = 0;
   // Incremented by the platform each time SNTP sets the clock.
   virtual uint32_t ntpSyncCount() = 0;
@@ -73,6 +84,11 @@ class SyncMachine {
 
   SyncState state() const { return state_; }
   uint8_t attempts() const { return attempts_; }
+  // The candidate being joined (valid while Connecting) and their count.
+  uint8_t candidate() const { return cand_; }
+  uint8_t candidates() const { return candCount_; }
+  // End of the current attempt's connect budget (valid while Connecting).
+  uint32_t connectEndMs() const { return connectEndMs_; }
   bool everSynced() const { return synced_; }
   // Absolute end of the current window (valid while a window is open).
   uint32_t windowEndMs() const { return windowEndMs_; }
@@ -83,6 +99,7 @@ class SyncMachine {
   static bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }
   void openWindow(uint32_t now);
   void startAttempt(uint32_t now);
+  void startJoin(uint32_t now);
   void finish(bool ok);
   void setState(SyncState s, uint32_t now) {
     state_ = s;
@@ -97,6 +114,9 @@ class SyncMachine {
   uint32_t nextAttemptMs_ = 0;
   uint32_t windowEndMs_ = 0;
   uint32_t connectEndMs_ = 0;
+  uint32_t joinEndMs_ = 0;
+  uint8_t cand_ = 0;
+  uint8_t candCount_ = 0;
   uint32_t ntpCountAtRequest_ = 0;
   bool resyncScheduled_ = false;
   bool synced_ = false;

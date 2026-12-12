@@ -31,13 +31,20 @@
 
 // BOOT button (GPIO9, active low on both boards). PRESSING it during the
 // first seconds after power-up opens the Wi-Fi setup portal (bench use).
-// Don't hold it while powering up: GPIO9 is a strapping pin, and low at reset
-// starts the ROM bootloader instead of this firmware.
+// Keeping that press held for TSYNC_BOOT_WIPE_HOLD_MS (from when it began)
+// first erases the portal password and the portal's saved networks
+// (recovery; the LED stays on while held, then flashes fast). Don't hold it
+// while powering up: GPIO9 is a strapping pin, and low at reset starts the
+// ROM bootloader instead of this firmware. The firmware only reads BOOT
+// after it has booted.
 #ifndef TSYNC_BOOT_BUTTON_PIN
 #define TSYNC_BOOT_BUTTON_PIN 9
 #endif
 #ifndef TSYNC_BOOT_BUTTON_WINDOW_MS
 #define TSYNC_BOOT_BUTTON_WINDOW_MS 3000
+#endif
+#ifndef TSYNC_BOOT_WIPE_HOLD_MS
+#define TSYNC_BOOT_WIPE_HOLD_MS 10000
 #endif
 
 // ----------------------------------------------------------- NMEA output ----
@@ -87,8 +94,28 @@
 #ifndef TSYNC_WIFI_TX_POWER
 #define TSYNC_WIFI_TX_POWER WIFI_POWER_8_5dBm
 #endif
+// Networks are tried in priority order (README): the portal's, in their
+// portal order, then those from secrets.h, in file order. One scan per
+// attempt; each known network it saw gets up to TSYNC_WIFI_JOIN_TIMEOUT_S
+// (less if it fails for sure, e.g. a wrong password), all of them together
+// up to TSYNC_WIFI_CONNECT_TIMEOUT_S after the scan. 10 s per network: a WPA2
+// join plus DHCP normally takes 1-5 s (phone hotspots are the slow end), and
+// the driver gives up on a missing handshake after a few seconds, so 10 s
+// lets a slow network through without spending long on a dead one. 30 s
+// total = three networks in full.
+#ifndef TSYNC_WIFI_JOIN_TIMEOUT_S
+#define TSYNC_WIFI_JOIN_TIMEOUT_S 10
+#endif
 #ifndef TSYNC_WIFI_CONNECT_TIMEOUT_S
-#define TSYNC_WIFI_CONNECT_TIMEOUT_S 25
+#define TSYNC_WIFI_CONNECT_TIMEOUT_S 30
+#endif
+// Networks the scan hears weaker than this (dBm) are skipped. The TX power
+// cap (8.5 dBm) makes the uplink the weak direction: an access point sending
+// at ~20 dBm that we hear at -85 dBm hears us around -96 dBm, at the edge of
+// a typical access point's 1 Mbit/s sensitivity, so a weaker one would just
+// burn a join timeout. -127 = no limit.
+#ifndef TSYNC_WIFI_MIN_RSSI
+#define TSYNC_WIFI_MIN_RSSI -85
 #endif
 // lwIP SNTP waits 15 s (plus a random 0-5 s start delay) before moving on to
 // the next server, so 30 s gives the second server a chance.
@@ -105,8 +132,8 @@
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
 // (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
 // doing. With the defaults the ESP32 is radio-silent no later than ~3
-// minutes after it powers up (3 s + 150 s, plus up to ~10 s if a blocking
-// scan or join call is still running at the deadline). The setup portal, which only opens
+// minutes after it powers up (3 s + 150 s, plus up to ~5 s if a blocking
+// scan is still running at the deadline). The setup portal, which only opens
 // on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
 #define TSYNC_WIFI_WINDOW_S 150
@@ -133,24 +160,29 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 #ifndef TSYNC_PORTAL_SSID
 #define TSYNC_PORTAL_SSID "TX16S-TimeSync"
 #endif
-// Optional WPA2 password for the setup access point, 8-63 characters
-// (WiFiManager refuses others; main.cpp checks at compile time), normally set
-// in include/secrets.h. Recommended: undefined means an OPEN AP. It only runs
-// on demand (BOOT button, or TSYNC_PORTAL_POWER_CYCLES quick power-ups, which
-// can also happen by accident), closes after TSYNC_PORTAL_TIMEOUT_S without
-// activity, and the ESP32 then restarts. While it runs, an open AP exposes
-// WiFiManager's web pages and the DNS server to anyone in range, with no
-// authentication. Mitigations: the upload, erase, restart and info pages are
+// The setup access point always gets a WPA2 password after first setup:
+//   - TSYNC_PORTAL_PASSWORD (8-63 characters, normally in include/secrets.h;
+//     main.cpp checks at compile time) if defined: always used, and it can't
+//     be changed from the portal;
+//   - otherwise the one chosen in the portal on first setup, kept in NVS. On
+//     first setup (no password yet, or after the BOOT recovery) the access
+//     point is OPEN for that session, and saving a network there requires
+//     choosing the password too. From then on the access point is never open
+//     again. A stored password that is unreadable or invalid keeps the
+//     portal shut (recovery: BOOT held 10 s).
+// Like the networks, it is stored unencrypted in flash: anyone holding the
+// ESP32 can read it. It is not compiled in, so it never marks the image as
+// private (tools/merge_bin.sh).
+// While the portal runs, anyone in range who knows the password (anyone at
+// all during an open first setup) can reach WiFiManager's web pages and the
+// DNS server. Mitigations: the upload, erase, restart and info pages are
 // blocked (portal_guard.h); the DNS server is our bounds-checked one
-// (lib/DNSServer); the restart drops any static IP/DNS set through the form.
-// Still possible: saving a network whose NTP answer (or a fake one) then sets
-// the radio's clock. A network someone else saves during YOUR portal session
-// stays saved once the ESP32 has joined it, replacing yours, and can feed a
-// false time at every later power-up: check the saved network on the USB log
-// after each session ("[portal] saved network, used from the next boot").
-// Also possible: seeing the saved SSID (not its password) on the Wi-Fi page,
-// and any flaw in the unaudited web server or Wi-Fi stack. So set a password
-// if you build yourself, and keep portal sessions short.
+// (lib/DNSServer); WiFiManager's own save is replaced by ours, which never
+// applies the static IP/DNS fields; the ESP32 restarts after the portal.
+// Still possible for such a visitor: adding a network (it goes to the bottom
+// of the portal list and is tried after yours, but before the secrets.h
+// ones), reordering or forgetting the portal networks, and seeing their
+// SSIDs (never the passwords). Keep portal sessions short.
 // #define TSYNC_PORTAL_PASSWORD "..."
 // The portal closes this long after the last page load, and at the latest
 // twice this long after it opened (a client that keeps loading pages can't

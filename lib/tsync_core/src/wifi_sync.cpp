@@ -21,9 +21,10 @@ void SyncMachine::openWindow(uint32_t now) {
 
 void SyncMachine::startAttempt(uint32_t now) {
   ++attempts_;
-  const uint32_t left = windowEndMs_ - now;  // > 0: checked by the caller
-  const uint32_t budget = left < cfg_.connectTimeoutMs ? left : cfg_.connectTimeoutMs;
-  connectEndMs_ = now + budget;
+  cand_ = 0;
+  candCount_ = 0;
+  connectEndMs_ = now;
+  joinEndMs_ = now;
   setState(SyncState::Connecting, now);
   hal_.onEvent(SyncEvent::AttemptStarted);
   if (!hal_.radioOn()) {
@@ -31,7 +32,30 @@ void SyncMachine::startAttempt(uint32_t now) {
     finish(false);
     return;
   }
-  hal_.joinBest(budget);  // may block; the next step() re-reads the clock
+  candCount_ = hal_.scan();  // blocks: re-read the clock
+  now = hal_.nowMs();
+  if (reached(now, windowEndMs_)) {
+    hal_.onEvent(SyncEvent::WindowOver);
+    finish(false);
+    return;
+  }
+  if (candCount_ == 0) {
+    hal_.onEvent(SyncEvent::NoneInRange);
+    finish(false);
+    return;
+  }
+  const uint32_t left = windowEndMs_ - now;  // > 0: checked above
+  connectEndMs_ = now + (left < cfg_.connectTimeoutMs ? left : cfg_.connectTimeoutMs);
+  startJoin(now);
+}
+
+// Joins candidate cand_ until the earlier of its own timeout and the end of
+// the connect budget (which never extends past the window).
+void SyncMachine::startJoin(uint32_t now) {
+  const uint32_t budgetLeft = connectEndMs_ - now;
+  const bool ownLimit = cfg_.joinTimeoutMs > 0 && cfg_.joinTimeoutMs < budgetLeft;
+  joinEndMs_ = ownLimit ? now + cfg_.joinTimeoutMs : connectEndMs_;
+  hal_.join(cand_);
 }
 
 void SyncMachine::finish(bool ok) {
@@ -80,9 +104,15 @@ void SyncMachine::step() {
         setState(SyncState::WaitNtp, now);
         hal_.onEvent(SyncEvent::Connected);
         hal_.startNtp();
-      } else if (reached(now, connectEndMs_)) {
-        hal_.onEvent(SyncEvent::NotJoined);
-        finish(false);
+      } else if (hal_.joinFailed() || reached(now, joinEndMs_)) {
+        if (cand_ + 1 < candCount_ && !reached(now, connectEndMs_)) {
+          hal_.onEvent(SyncEvent::JoinFailed);
+          ++cand_;
+          startJoin(now);
+        } else {
+          hal_.onEvent(SyncEvent::NotJoined);
+          finish(false);
+        }
       }
       // Otherwise keep waiting: never rescan while a join may be in progress.
       break;

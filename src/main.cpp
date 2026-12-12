@@ -12,21 +12,24 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
-#include <WiFiMulti.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <initializer_list>
 #include <lwip/tcpip.h>
+#include <string.h>
 #include <sys/time.h>
 #include <type_traits>
 
+#include "boot_gesture.h"
 #include "config.h"
 #include "crsf.h"
 #include "civil_time.h"
+#include "network_manager.h"
+#include "network_priority.h"
 #include "nmea.h"
 #include "portal_guard.h"
-#include "button.h"
+#include "portal_html.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
 #include "wifi_sync.h"
@@ -65,8 +68,87 @@ volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
 volatile bool g_portalRunning = false;
 volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
 
-WiFiMulti g_wifiMulti;
-size_t g_networkCount = 0;
+// ------------------------------------------------------- saved networks --
+// The portal's list and password live in NVS namespace "tsync_net" (list
+// blob "nets", password "ppw"); the "imported the old driver network" flag
+// in "tsync" ("netmig"), so the BOOT recovery doesn't erase it. The Wi-Fi
+// driver itself keeps no network in flash any more: WiFi.persistent(false)
+// everywhere, and any network found there is imported once, then erased.
+class PrefsNetStore : public tsync::NetStore {
+ public:
+  bool begin() {
+    netOk_ = net_.begin("tsync_net", false);
+    flagsOk_ = flags_.begin("tsync", false);
+    return netOk_ && flagsOk_;
+  }
+  Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
+    if (!netOk_) return Read::Error;
+    if (!net_.isKey("nets")) return Read::Absent;
+    const size_t n = net_.getBytesLength("nets");
+    *len = n;
+    if (n > cap) return Read::Ok;  // too long to be valid: the manager rejects it unread
+    return net_.getBytes("nets", buf, cap) == n ? Read::Ok : Read::Error;
+  }
+  bool saveList(const uint8_t* buf, size_t len) override {
+    return netOk_ && net_.putBytes("nets", buf, len) == len;
+  }
+  Read loadPortalPassword(char* out, size_t cap) override {
+    if (!netOk_) return Read::Error;
+    if (!net_.isKey("ppw")) return Read::Absent;
+    return net_.getString("ppw", out, cap) > 0 ? Read::Ok : Read::Error;
+  }
+  bool savePortalPassword(const char* pw) override {
+    return netOk_ && net_.putString("ppw", pw) == strlen(pw);
+  }
+  bool clearPortalPassword() override { return netOk_ && (!net_.isKey("ppw") || net_.remove("ppw")); }
+  bool migrated() override { return flagsOk_ && flags_.getBool("netmig", false); }
+  bool setMigrated() override { return flagsOk_ && flags_.putBool("netmig", true) == 1; }
+  bool wipe() override { return netOk_ && net_.clear(); }
+
+ private:
+  Preferences net_, flags_;
+  bool netOk_ = false, flagsOk_ = false;
+};
+
+PrefsNetStore g_netStore;
+#ifdef TSYNC_PORTAL_PASSWORD
+tsync::NetworkManager g_nets(g_netStore, TSYNC_PORTAL_PASSWORD);
+#else
+tsync::NetworkManager g_nets(g_netStore, nullptr);
+#endif
+
+// The secrets.h networks, in file order (their priority, after the portal's).
+#if TSYNC_HAVE_SECRETS && defined(TSYNC_WIFI_NETWORKS)
+const tsync::NetworkRef kBuiltIn[] = TSYNC_WIFI_NETWORKS;
+constexpr size_t kBuiltInCount = sizeof kBuiltIn / sizeof kBuiltIn[0];
+#else
+const tsync::NetworkRef* const kBuiltIn = nullptr;
+constexpr size_t kBuiltInCount = 0;
+#endif
+// The usable ones, for the portal's page.
+tsync::NetworkRef g_builtInUsable[kBuiltInCount > 0 ? kBuiltInCount : 1];
+size_t g_builtInUsableCount = 0;
+
+// The combined priority list (pointers into g_nets' list and kBuiltIn).
+constexpr size_t kPrioMax = tsync::kPortalMaxNetworks + kBuiltInCount;
+tsync::PriorityNetwork g_prio[kPrioMax > 0 ? kPrioMax : 1];
+size_t g_prioCount = 0;
+
+// One scan's candidates, with the access point to join for each.
+struct JoinTarget {
+  uint8_t network;  // into g_prio
+  uint8_t bssid[6];
+  int32_t channel;
+  int32_t rssi;
+};
+constexpr size_t kScanMax = 48;  // scan results looked at (more are ignored)
+JoinTarget g_targets[kPrioMax > 0 ? kPrioMax : 1];
+uint8_t g_targetCount = 0;
+
+// Join failure detection (set from the Wi-Fi event task).
+volatile uint8_t g_joinBssid[6];
+volatile bool g_joinFailed = false;
+volatile bool g_coreRetryPending = true;
 
 HardwareSerial& RadioSerial = Serial1;
 
@@ -76,8 +158,10 @@ class EspSyncHal : public tsync::SyncHal {
  public:
   uint32_t nowMs() override { return millis(); }
   bool radioOn() override;
-  void joinBest(uint32_t budgetMs) override;
+  uint8_t scan() override;
+  void join(uint8_t i) override;
   bool connected() override { return WiFi.status() == WL_CONNECTED; }
+  bool joinFailed() override { return g_joinFailed; }
   void startNtp() override;
   uint32_t ntpSyncCount() override { return g_syncCount; }
   void radioOff() override;
@@ -91,7 +175,11 @@ constexpr tsync::SyncConfig kSyncConfig = {
     TSYNC_NTP_TIMEOUT_S * 1000UL,
     TSYNC_WIFI_WINDOW_S * 1000UL,
     TSYNC_RESYNC_HOURS * 3600000UL,
+    TSYNC_WIFI_JOIN_TIMEOUT_S * 1000UL,
 };
+static_assert(TSYNC_WIFI_JOIN_TIMEOUT_S >= 3 && TSYNC_WIFI_JOIN_TIMEOUT_S <= TSYNC_WIFI_CONNECT_TIMEOUT_S,
+              "TSYNC_WIFI_JOIN_TIMEOUT_S: 3..TSYNC_WIFI_CONNECT_TIMEOUT_S");
+static_assert(TSYNC_WIFI_MIN_RSSI >= -127 && TSYNC_WIFI_MIN_RSSI <= -30, "TSYNC_WIFI_MIN_RSSI: -127..-30 dBm");
 
 EspSyncHal g_hal;
 tsync::SyncMachine g_sync(g_hal, kSyncConfig);
@@ -317,54 +405,155 @@ void wifiOff() {
   WiFi.mode(WIFI_OFF);
 }
 
-void addNetwork(const char* ssid, const char* pass, const char* from) {
-  // WiFiMulti takes SSIDs of at most 31 characters (32 are legal in Wi-Fi).
-  if (g_wifiMulti.addAP(ssid, pass)) {
-    ++g_networkCount;
-    LOG("[wifi] network from %s: %s\n", from, ssid);
-  } else {
-    LOG("[wifi] network from %s skipped (SSID over 31 or password over 64 chars?): %s\n", from, ssid);
+// A station disconnect that ends a join for good, so the sync machine can
+// move on without waiting for TSYNC_WIFI_JOIN_TIMEOUT_S. With auto-reconnect
+// off, the core still retries once, after the first disconnect of the boot
+// (any reason but our own ASSOC_LEAVE: WiFiGeneric.cpp "first_connect"); that
+// one is mirrored here and not counted. Only a disconnect from the access
+// point being joined counts, so a late event from the previous one can't
+// fail the next.
+void onStaDisconnected(arduino_event_id_t, arduino_event_info_t info) {
+  const wifi_event_sta_disconnected_t& d = info.wifi_sta_disconnected;
+  if (d.reason == WIFI_REASON_ASSOC_LEAVE) return;
+  if (g_coreRetryPending) {
+    g_coreRetryPending = false;
+    return;
   }
+  for (int k = 0; k < 6; ++k) {
+    if (d.bssid[k] != g_joinBssid[k]) return;
+  }
+  g_joinFailed = true;
 }
 
-// Collects networks from secrets.h and the one saved by the setup portal.
-// Leaves the radio in station mode (not transmitting) if there is one.
-void loadNetworks() {
-  g_networkCount = 0;
-#if TSYNC_HAVE_SECRETS && defined(TSYNC_WIFI_NETWORKS)
-  struct Net {
-    const char* ssid;
-    const char* pass;
-  };
-  static const Net kNets[] = TSYNC_WIFI_NETWORKS;
-  for (const Net& n : kNets) {
-    if (n.ssid && n.ssid[0]) addNetwork(n.ssid, n.pass, "secrets.h");
-  }
-#endif
-  // Credentials saved by WiFiManager live in the Wi-Fi driver's NVS config,
-  // which can be read once the driver runs.
-  WiFi.mode(WIFI_STA);
+// Erases a network the Wi-Fi driver kept in its own flash copy (old
+// firmware, or anything that wrote it despite persistent(false)); the RAM copy
+// goes too. The driver is running in station mode, not connecting.
+void clearDriverNetwork() {
+  wifi_config_t empty;
+  memset(&empty, 0, sizeof empty);
+  const bool ok = esp_wifi_set_storage(WIFI_STORAGE_FLASH) == ESP_OK &&
+                  esp_wifi_set_config(WIFI_IF_STA, &empty) == ESP_OK;
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  LOG(ok ? "[wifi] erased the network kept in the Wi-Fi driver's flash\n"
+         : "[wifi] could not erase the network kept in the Wi-Fi driver's flash\n");
+}
+
+// The previous firmware's portal saved ONE network in the Wi-Fi driver's
+// config. On the first boot of this firmware it joins the list (at the
+// bottom), once; then the driver's copy is erased. Needs the driver running.
+void adoptDriverNetwork() {
   wifi_config_t conf;
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0] != 0) {
-    char ssid[33];
-    char pass[65];
-    memcpy(ssid, conf.sta.ssid, 32);
-    ssid[32] = 0;
-    memcpy(pass, conf.sta.password, 64);
-    pass[64] = 0;
-    addNetwork(ssid, pass[0] ? pass : nullptr, "the portal");  // addAP copies the strings
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) return;
+  char ssid[33];
+  char pass[65];
+  memcpy(ssid, conf.sta.ssid, 32);
+  ssid[32] = 0;
+  memcpy(pass, conf.sta.password, 64);
+  pass[64] = 0;
+  switch (g_nets.migrateLegacy(ssid, pass)) {
+    case tsync::Migration::Imported:
+      LOG("[wifi] imported the network the previous firmware saved: %s\n", ssid);
+      break;
+    case tsync::Migration::NotImported:
+      LOG("[wifi] the network the previous firmware saved is not valid here (SSID over 31 bytes or bad "
+          "password), not imported: %s\n", ssid);
+      break;
+    case tsync::Migration::StoreFailed:
+      LOG("[wifi] could not import the previous firmware's network: kept for the next boot\n");
+      memset(pass, 0, sizeof pass);
+      return;  // keep the driver's copy
+    case tsync::Migration::AlreadyDone:
+    case tsync::Migration::NothingToImport:
+      break;
   }
-  if (g_networkCount == 0) wifiOff();
+  memset(pass, 0, sizeof pass);
+  if (ssid[0] != 0) clearDriverNetwork();
 }
 
-bool EspSyncHal::radioOn() { return WiFi.mode(WIFI_STA) && capTxPower(STA_STARTED_BIT); }
+// Builds the priority list: the portal's networks, then secrets.h's. Leaves
+// the radio in station mode (not transmitting) if there is one.
+void loadNetworks() {
+  g_prioCount = 0;
+  if (!WiFi.mode(WIFI_STA)) LOG("[wifi] could not start the Wi-Fi driver\n");
+  adoptDriverNetwork();
+  for (size_t i = 0; i < kBuiltInCount; ++i) {
+    if (tsync::invalidBuiltIn(kBuiltIn[i])) {
+      LOG("[wifi] secrets.h network skipped (SSID over 31 bytes, or password not 8-63 characters or 64 hex): "
+          "%s\n", kBuiltIn[i].ssid);
+    }
+  }
+  g_prioCount = tsync::buildPriorityList(g_nets.list(), kBuiltIn, kBuiltInCount, g_prio, kPrioMax);
+  for (size_t i = 0; i < g_prioCount; ++i) {
+    LOG("[wifi] network %u: %s (%s)\n", static_cast<unsigned>(i + 1), g_prio[i].ssid,
+        g_prio[i].fromPortal ? "portal" : "secrets.h");
+  }
+  if (g_prioCount == 0) wifiOff();
+}
 
-// WiFiMulti.run() scans once, starts joining the strongest known network and
-// waits up to the budget. It may return early (e.g. "SSID not found") while
-// the core's auto-reconnect keeps trying; the state machine then just polls
-// WiFi.status(). Calling run() again during a join would break it: its scan
-// fails while the station is connecting, and it then disconnects.
-void EspSyncHal::joinBest(uint32_t budgetMs) { g_wifiMulti.run(budgetMs); }
+// Station on at the capped power. Auto-reconnect off: a failed join stays
+// failed (after the core's single retry), and the machine tries the next.
+bool EspSyncHal::radioOn() {
+  if (!WiFi.mode(WIFI_STA)) return false;
+  WiFi.setAutoReconnect(false);
+  return capTxPower(STA_STARTED_BIT);
+}
+
+// One blocking scan (hidden networks not listed). If an SSID shows on several
+// access points, its strongest one is joined (BSSID + channel), which also
+// spares the driver a second scan.
+uint8_t EspSyncHal::scan() {
+  g_targetCount = 0;
+  const int16_t found = WiFi.scanNetworks(false, false);
+  if (found < 0) {
+    LOG("[wifi] scan failed\n");
+    WiFi.scanDelete();
+    return 0;
+  }
+  const size_t n = static_cast<size_t>(found) < kScanMax ? static_cast<size_t>(found) : kScanMax;
+  if (static_cast<size_t>(found) > n) LOG("[wifi] %d networks in range, only %u looked at\n", found, kScanMax);
+  static char ssids[kScanMax][33];
+  tsync::ScanEntry entries[kScanMax];
+  for (size_t i = 0; i < n; ++i) {
+    strlcpy(ssids[i], WiFi.SSID(i).c_str(), sizeof ssids[i]);
+    entries[i].ssid = ssids[i];
+    entries[i].rssi = WiFi.RSSI(i);
+  }
+  tsync::Candidate cand[kPrioMax > 0 ? kPrioMax : 1];
+  const size_t c = tsync::selectCandidates(g_prio, g_prioCount, entries, n, TSYNC_WIFI_MIN_RSSI, cand, kPrioMax);
+  for (size_t i = 0; i < c; ++i) {
+    JoinTarget& t = g_targets[i];
+    t.network = cand[i].network;
+    const uint8_t* b = WiFi.BSSID(cand[i].scan);
+    if (b != nullptr) {
+      memcpy(t.bssid, b, 6);
+    } else {
+      memset(t.bssid, 0, 6);
+    }
+    t.channel = WiFi.channel(cand[i].scan);
+    t.rssi = entries[cand[i].scan].rssi;
+  }
+  g_targetCount = static_cast<uint8_t>(c);
+  WiFi.scanDelete();
+  LOG("[wifi] scan: %d networks, %u known in range (at least %d dBm)\n", found, static_cast<unsigned>(c),
+      TSYNC_WIFI_MIN_RSSI);
+  return g_targetCount;
+}
+
+// Starts joining candidate i; the sync machine polls connected()/joinFailed().
+void EspSyncHal::join(uint8_t i) {
+  if (i >= g_targetCount) return;
+  const JoinTarget& t = g_targets[i];
+  const tsync::PriorityNetwork& p = g_prio[t.network];
+  if (i > 0) WiFi.disconnect(false, false);  // leave the previous one (ASSOC_LEAVE: not a failure)
+  for (int k = 0; k < 6; ++k) g_joinBssid[k] = t.bssid[k];
+  g_joinFailed = false;
+  LOG("[wifi] trying %s (%u of %u, %ld dBm, channel %ld)\n", p.ssid, static_cast<unsigned>(i + 1),
+      static_cast<unsigned>(g_targetCount), static_cast<long>(t.rssi), static_cast<long>(t.channel));
+  // begin()'s return value is no use here: it returns WiFi.status(), which
+  // may still be the previous candidate's WL_CONNECT_FAILED. A begin() that
+  // didn't start just runs into the join timeout.
+  WiFi.begin(p.ssid, p.pass, t.channel, t.bssid);
+}
 
 void EspSyncHal::startNtp() {
   capTxPower(STA_STARTED_BIT);  // again, in case the join changed it; just logged if it fails
@@ -388,6 +577,12 @@ void EspSyncHal::onEvent(SyncEvent e) {
       break;
     case SyncEvent::Connected:
       break;  // logged by startNtp()
+    case SyncEvent::NoneInRange:
+      LOG("[wifi] none of the known networks in range\n");
+      break;
+    case SyncEvent::JoinFailed:
+      LOG("[wifi] not joined, trying the next network\n");
+      break;
     case SyncEvent::NotJoined:
       LOG("[wifi] no known network joined\n");
       break;
@@ -436,32 +631,42 @@ class PrefsBootStore : public tsync::BootStore {
  private:
   Preferences& prefs_;
 };
+enum class BootRequest : uint8_t { None, Portal, WipeThenPortal };
 
-// Returns true if the user asked for the portal: BOOT pressed (held 100 ms)
-// during the first TSYNC_BOOT_BUTTON_WINDOW_MS after power-up (not held AT
-// power-up: GPIO9 is a strapping pin and holding it at reset enters the ROM
-// bootloader), or TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row (see
-// tsync::beginBoot). A brownout LOOP caused by Wi-Fi current can't open the
-// portal: the caller ends the quick window right after this function, before
-// the first RF activity, so only boots that end before Wi-Fi starts add up.
-// The NMEA/CRSF output already runs in its own task, so waiting here is fine.
-bool portalRequested(tsync::BootStore& store) {
+// Returns what the user asked for at power-up:
+//   - BOOT pressed (held 100 ms) during the first TSYNC_BOOT_BUTTON_WINDOW_MS
+//     and released: the portal;
+//   - that press kept held until TSYNC_BOOT_WIPE_HOLD_MS after it began: wipe
+//     the portal password and networks, then the portal (recovery). The LED
+//     is on while held, so you can see the press counts;
+//   - TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row (see
+//     tsync::beginBoot): the portal (never a wipe).
+// BOOT is only read here, after the boot: GPIO9 is a strapping pin, and held
+// AT power-up (or at any reset, e.g. a brownout during the hold) it enters
+// the ROM bootloader instead. A brownout LOOP caused by Wi-Fi current can't
+// open the portal: the caller ends the quick window right after this
+// function, before the first RF activity, so only boots that end before
+// Wi-Fi starts add up. The NMEA/CRSF output already runs in its own task, so
+// waiting here is fine.
+BootRequest portalRequested(tsync::BootStore& store) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
   const esp_reset_reason_t why = esp_reset_reason();
   const tsync::BootPlan plan = tsync::beginBoot(store, trig, tsync::resetKindFromEspReason(why));
   const bool cycles = plan.openPortal;
 
-  bool button = false;
+  tsync::BootGesture::Result gesture = tsync::BootGesture::Result::NoPress;
   if (!cycles) {
     g_ledManual = true;
     pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
-    tsync::ButtonDebouncer debounce(100);
-    const uint32_t start = millis();
-    while (!button && millis() - start < TSYNC_BOOT_BUTTON_WINDOW_MS) {
+    tsync::BootGesture g(millis(), TSYNC_BOOT_BUTTON_WINDOW_MS, 100, 50, TSYNC_BOOT_WIPE_HOLD_MS);
+    for (;;) {
       const uint32_t now = millis();
-      button = debounce.update(digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW, now);
+      gesture = g.update(digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW, now);
+      if (gesture != tsync::BootGesture::Result::Waiting) break;
 #if TSYNC_LED_PIN >= 0
-      ledWrite((now / 60) % 2);  // flicker: "press BOOT now for the portal"
+      // flicker: "press BOOT now for the portal"; steady: "held: keep holding
+      // for the reset, or let go for the portal"
+      ledWrite(g.held() || (now / 60) % 2);
 #endif
       delay(10);
     }
@@ -470,18 +675,46 @@ bool portalRequested(tsync::BootStore& store) {
 #endif
     g_ledManual = false;
   }
-  LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %d\n", static_cast<int>(why),
-      cycles ? trig.threshold() : plan.countToStore, trig.threshold(), button);
-  return button || cycles;
+  const bool button = gesture == tsync::BootGesture::Result::Portal;
+  const bool wipe = gesture == tsync::BootGesture::Result::Wipe;
+  LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %s\n", static_cast<int>(why),
+      cycles ? trig.threshold() : plan.countToStore, trig.threshold(),
+      wipe ? "held (reset)" : (button ? "pressed" : "no"));
+  if (wipe) return BootRequest::WipeThenPortal;
+  return (button || cycles) ? BootRequest::Portal : BootRequest::None;
+}
+
+// The recovery: portal password and portal networks erased (secrets.h ones
+// stay), then the portal opens for first setup.
+void recoveryWipe() {
+  const tsync::NetResult r = g_nets.wipe();
+  if (r == tsync::NetResult::Ok) {
+    LOG("[portal] BOOT held: setup password and saved networks erased; first setup next (open access point)\n");
+  } else {
+    LOG("[portal] BOOT held, but erasing failed (%s): portal disabled\n", tsync::describe(r));
+  }
+#if TSYNC_LED_PIN >= 0
+  g_ledManual = true;
+  for (int i = 0; i < 10; ++i) {  // 1 s of fast flashing: "done, let go"
+    ledWrite(i % 2 == 0);
+    delay(100);
+  }
+  ledWrite(false);
+  g_ledManual = false;
+#endif
 }
 
 // WiFiManager registers its firmware upload (/update, /u), /erase, /restart
 // and /info pages on every portal start, whatever the menu shows. They are
-// unauthenticated (the AP is open by default), the reboots skip our
-// credential restore, and /info shows the saved SSID, MACs and chip ID. WiFiManager's names aren't constexpr, so this runs at
-// portal start and fails closed: no portal if the guard list doesn't cover
-// WiFiManager's routes, or if WiFiManager isn't the audited version (re-read
-// WiFiManager::setupHTTPServer before changing kAuditedWifiManagerVersion).
+// unauthenticated (anyone on the access point), the reboots skip our
+// cleanup, and /info shows MACs and the chip ID. Its /wifisave would store
+// and join a network without our checks (and apply a static IP), so ours
+// replaces it. WiFiManager's names aren't constexpr, so this runs at portal
+// start and fails closed: no portal if the guard list doesn't cover
+// WiFiManager's routes, if its save route isn't the one we replace, if one of
+// our routes is one of its own, or if WiFiManager isn't the audited version
+// (re-read WiFiManager::setupHTTPServer before changing
+// kAuditedWifiManagerVersion).
 bool portalGuardHolds() {
   if (strcmp(WM_VERSION_STR, tsync::kAuditedWifiManagerVersion) != 0) {
     LOG("[portal] WiFiManager %s is not the audited %s: portal disabled\n", WM_VERSION_STR,
@@ -494,8 +727,23 @@ bool portalGuardHolds() {
       return false;
     }
   }
+  if (strcmp(R_wifisave, tsync::kRouteSave) != 0) {
+    LOG("[portal] WiFiManager saves on %s, not %s: portal disabled\n", R_wifisave, tsync::kRouteSave);
+    return false;
+  }
+  for (const char* route : {R_root, R_wifi, R_wifinoscan, R_info, R_param, R_paramsave, R_restart, R_exit, R_close,
+                            R_erase, R_status, R_update, R_updatedone}) {
+    if (strcmp(route, tsync::kRouteNetworks) == 0) {
+      LOG("[portal] WiFiManager already has %s: portal disabled\n", route);
+      return false;
+    }
+  }
   return true;
 }
+
+// Our own routes never reopen a blocked one.
+static_assert(!tsync::isBlockedPortalRoute(tsync::kRouteNetworks) && !tsync::isBlockedPortalRoute(tsync::kRouteSave),
+              "an own portal route is on the blocked list");
 
 #ifdef TSYNC_PORTAL_PASSWORD
 // A string literal, so that its length is known here (sizeof of a pointer
@@ -513,12 +761,131 @@ static_assert(!std::is_array<std::remove_reference<decltype(TSYNC_PORTAL_PASSWOR
 // client keeps loading pages.
 static_assert(TSYNC_PORTAL_TIMEOUT_S >= 10 && TSYNC_PORTAL_TIMEOUT_S <= 3600, "TSYNC_PORTAL_TIMEOUT_S: 10..3600");
 constexpr uint32_t kPortalHardLimitMs = 2UL * TSYNC_PORTAL_TIMEOUT_S * 1000UL;
+constexpr uint32_t kPortalJoinMs = 20000;  // a save's test join
+
+// A save the web handler accepted (checked), joined by the portal loop.
+struct PendingSave {
+  bool pending;
+  char ssid[tsync::kSsidMaxLen + 1];
+  char pass[tsync::kPassMaxLen + 1];
+  char portalPw[tsync::kPortalPwMax + 1];
+};
+PendingSave g_pending;
+
+void forgetPending() { memset(&g_pending, 0, sizeof g_pending); }
+
+// Copies a form field already checked for length (and for no NUL inside).
+void copyArg(char* dst, size_t cap, const String& v) {
+  const size_t n = v.length() < cap ? v.length() : cap - 1;
+  memcpy(dst, v.c_str(), n);
+  dst[n] = 0;
+}
+
+// A page in WiFiManager's look around one of our bodies (already escaped).
+void sendPage(WiFiManager& wm, int code, const char* title, const std::string& body) {
+  String page = FPSTR(HTTP_HEAD_START);
+  page.replace(FPSTR(T_v), title);
+  page += FPSTR(HTTP_SCRIPT);
+  page += FPSTR(HTTP_STYLE);
+  String headEnd = FPSTR(HTTP_HEAD_END);
+  headEnd.replace(FPSTR(T_c), "");
+  page += headEnd;
+  page += body.c_str();
+  page += FPSTR(HTTP_END);
+  wm.server->sendHeader("Cache-Control", "no-store");
+  wm.server->send(code, FPSTR(HTTP_HEAD_CT), page);
+}
+
+const char kMenuNetworks[] = "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
+
+// POST /wifisave, in place of WiFiManager's: checks everything (SSID,
+// password, room in the list, the setup password on first setup) BEFORE
+// anything happens; only a request that passes is joined, and only a
+// successful join is stored. The static IP / DNS fields are never read.
+void handleSave(WiFiManager& wm) {
+  WebServer& s = *wm.server;
+  if (s.method() != HTTP_POST) {
+    sendPage(wm, 405, "Not saved", tsync::renderResultBody("Use the Configure WiFi page to save a network."));
+    return;
+  }
+  if (g_pending.pending) {
+    sendPage(wm, 409, "Busy", tsync::renderResultBody("A network is being tried already."));
+    return;
+  }
+  const String ssid = s.arg("s");
+  const String pass = s.arg("p");
+  const String pw1 = s.arg("tpa");
+  const String pw2 = s.arg("tpb");
+  const tsync::NetResult r = g_nets.checkSave(ssid.c_str(), ssid.length(), pass.c_str(), pass.length(), pw1.c_str(),
+                                              pw1.length(), pw2.c_str(), pw2.length());
+  if (r != tsync::NetResult::Ok) {
+    LOG("[portal] save refused: %s\n", tsync::describe(r));
+    sendPage(wm, 400, "Not saved", tsync::renderResultBody(tsync::describe(r)));
+    return;
+  }
+  forgetPending();
+  copyArg(g_pending.ssid, sizeof g_pending.ssid, ssid);
+  copyArg(g_pending.pass, sizeof g_pending.pass, pass);
+  if (g_nets.portalAuth() == tsync::PortalAuth::OpenFirstSetup) {
+    copyArg(g_pending.portalPw, sizeof g_pending.portalPw, pw1);
+  }
+  g_pending.pending = true;
+  LOG("[portal] trying to join %s\n", g_pending.ssid);
+  sendPage(wm, 200, "Joining", tsync::renderJoiningBody(g_pending.ssid));
+}
+
+// GET: the saved networks. POST: Up / Down / Forget / Forget all. Only on an
+// access point with a password: on an open first-setup one, nothing is
+// listed or changed.
+void handleNetworks(WiFiManager& wm) {
+  WebServer& s = *wm.server;
+  const bool editable = g_nets.portalAuth() != tsync::PortalAuth::OpenFirstSetup;
+  if (s.method() == HTTP_GET) {
+    sendPage(wm, 200, "Saved networks",
+             tsync::renderNetworksBody(g_nets.list(), g_builtInUsable, g_builtInUsableCount, editable));
+    return;
+  }
+  if (s.method() != HTTP_POST) {
+    sendPage(wm, 405, "Saved networks", tsync::renderResultBody("Not allowed."));
+    return;
+  }
+  if (!editable) {
+    sendPage(wm, 403, "Saved networks", tsync::renderResultBody("Set a setup password first (save a network)."));
+    return;
+  }
+  const String a = s.arg("a");
+  const String i = s.arg("i");
+  const String ssid = s.arg("s");
+  const tsync::NetAction act = tsync::parseNetAction(a.c_str(), a.length(), i.c_str(), i.length());
+  // The SSID must match the entry exactly; one with a NUL inside never does.
+  const char* name = strlen(ssid.c_str()) == ssid.length() ? ssid.c_str() : nullptr;
+  tsync::NetResult r = tsync::NetResult::NoSuchNetwork;
+  switch (act.kind) {
+    case tsync::NetAction::Kind::Up:
+      r = g_nets.moveUp(act.index, name);
+      break;
+    case tsync::NetAction::Kind::Down:
+      r = g_nets.moveDown(act.index, name);
+      break;
+    case tsync::NetAction::Kind::Forget:
+      r = g_nets.forget(act.index, name);
+      break;
+    case tsync::NetAction::Kind::ForgetAll:
+      r = g_nets.forgetAll();
+      break;
+    case tsync::NetAction::Kind::Invalid:
+      break;
+  }
+  LOG("[portal] %s %s: %s\n", a.c_str(), act.kind == tsync::NetAction::Kind::ForgetAll ? "" : ssid.c_str(),
+      tsync::describe(r));
+  sendPage(wm, r == tsync::NetResult::Ok ? 200 : 400, "Saved networks", tsync::renderResultBody(tsync::describe(r)));
+}
 
 // Runs inside WiFiManager::setupHTTPServer, after it creates the web server
 // and BEFORE it registers its own pages. The ESP32 WebServer hands a request
-// to the first handler whose method and exact path match, so these 404s win.
-// They have no upload function, so an upload POSTed to /u is read and dropped,
-// never passed to Update.
+// to the first handler whose method and exact path match, so these win:
+// first the 404s for the blocked routes (no upload function, so an upload
+// POSTed to /u is read and dropped, never passed to Update), then ours.
 void blockPortalRoutes(WiFiManager& wm) {
   for (const char* route : tsync::kBlockedPortalRoutes) {
     wm.server->on(route, HTTP_ANY, [&wm]() {
@@ -528,108 +895,139 @@ void blockPortalRoutes(WiFiManager& wm) {
   }
 }
 
-// Puts the network saved before the portal back. WiFiManager's shutdown may
-// have just called WiFi.reconnect(), and esp_wifi_set_config() refuses to
-// change the station config while it is connecting (ESP_ERR_WIFI_STATE).
-void restoreStation(const wifi_config_t& before) {
-  esp_err_t err = ESP_FAIL;
-  for (int attempt = 0; attempt < 5 && err != ESP_OK; ++attempt) {
-    // The disconnect is asynchronous: give the driver time, more per attempt.
-    WiFi.disconnect(false, false);
-    delay(100 + 200 * attempt);
-    wifi_config_t copy = before;  // set_config takes a non-const pointer
-    err = esp_wifi_set_config(WIFI_IF_STA, &copy);
-  }
-  if (err == ESP_OK) {
-    LOG("[portal] no successful join: previous network restored\n");
-  } else {
-    LOG("[portal] restoring the previous network FAILED (%s)\n", esp_err_to_name(err));
-  }
+void addOwnRoutes(WiFiManager& wm) {
+  wm.server->on(tsync::kRouteSave, HTTP_ANY, [&wm]() { handleSave(wm); });
+  wm.server->on(tsync::kRouteNetworks, HTTP_ANY, [&wm]() { handleNetworks(wm); });
 }
 
-bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
-  return memcmp(a.sta.ssid, b.sta.ssid, sizeof a.sta.ssid) == 0 &&
-         memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
-}
-
-// Logs the network the next boots will use. On an open portal, anyone in
-// range could have saved theirs: check this line after every portal session.
-void logSavedStation() {
-  wifi_config_t conf;
-  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
-    LOG("[portal] could not read the saved network\n");
-    return;
-  }
-  char ssid[33];
-  memcpy(ssid, conf.sta.ssid, 32);
-  ssid[32] = 0;
-  LOG("[portal] saved network, used from the next boot: %s\n", ssid[0] ? ssid : "(none)");
+// Logs the networks the next boots will use (SSIDs only). Anyone who knows
+// the setup password could have changed them: check this after a session.
+void logSavedNetworks() {
+  const tsync::NetworkList& l = g_nets.list();
+  LOG("[portal] saved networks, in order (%u of %u):\n", static_cast<unsigned>(l.size()),
+      static_cast<unsigned>(tsync::kPortalMaxNetworks));
+  for (size_t i = 0; i < l.size(); ++i) LOG("[portal]   %u. %s\n", static_cast<unsigned>(i + 1), l.at(i).ssid);
 }
 
 // The way out when the TX power cap can't be kept: radio off and restart at
 // once. WiFiManager's own shutdown would keep the AP up for another second
-// and then reconnect the station. A network that failed to join during this
-// session stays saved (as when the power is cut).
+// and then reconnect the station. Nothing from this session is stored unless
+// its test join succeeded.
 [[noreturn]] void abortPortal(const char* why) {
   LOG("[portal] %s: radio off, restarting\n", why);
+  forgetPending();
   wifiOff();
   delay(200);  // let the log line out
   esp_restart();
 }
 
-// Returns only if the portal never started (the guard refused, or the TX
-// power cap failed). Once WiFiManager has run, it ends in a reboot (see the
-// end).
+// Joins the pending network (the access point stays up), and stores it, with
+// the setup password on first setup, only if that worked. True if stored.
+bool joinPending(uint32_t opened) {
+  // The driver must not keep this in its own flash copy: the list is ours.
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (!WiFi.enableSTA(true) || !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT) || !txPowerWithinCap()) {
+    abortPortal("the TX power cap failed");
+  }
+  WiFi.begin(g_pending.ssid, g_pending.pass[0] ? g_pending.pass : nullptr);
+  const uint32_t t0 = millis();
+  uint32_t checked = t0;
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < kPortalJoinMs && millis() - opened < kPortalHardLimitMs) {
+    if (millis() - checked >= 250) {
+      checked = millis();
+      if (!txPowerWithinCap()) abortPortal("TX power above the cap");
+    }
+    delay(50);
+  }
+  bool stored = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    const bool firstSetup = g_nets.portalAuth() == tsync::PortalAuth::OpenFirstSetup;
+    const tsync::NetResult r = g_nets.commitSave(g_pending.ssid, g_pending.pass, g_pending.portalPw);
+    stored = r == tsync::NetResult::Added || r == tsync::NetResult::Updated;
+    LOG("[portal] joined %s: %s\n", g_pending.ssid, tsync::describe(r));
+    if (stored && firstSetup) LOG("[portal] setup password set: the access point needs it from now on\n");
+  } else {
+    LOG("[portal] could not join %s: nothing saved\n", g_pending.ssid);
+  }
+  forgetPending();
+  if (!stored) {
+    // Leave, and drop the attempt from the driver's RAM copy (the Wi-Fi page
+    // shows that SSID), then back to a quiet access point.
+    WiFi.disconnect(false, true);
+    WiFi.enableSTA(false);
+  }
+  return stored;
+}
+
+// Returns only if the portal never started (the guard refused, the setup
+// password is unusable, or the TX power cap failed). Once WiFiManager has
+// run, it ends in a reboot (see the end).
 void runPortal() {
   if (!portalGuardHolds()) return;
+  const tsync::PortalAuth auth = g_nets.portalAuth();
+  if (auth == tsync::PortalAuth::Refuse) {
+    LOG("[portal] the stored setup password is unreadable or invalid: portal disabled (reset: hold BOOT for "
+        "%u s within %u s of power-up)\n",
+        TSYNC_BOOT_WIPE_HOLD_MS / 1000, TSYNC_BOOT_BUTTON_WINDOW_MS / 1000);
+    return;
+  }
   g_portalRunning = true;
-  LOG("[portal] AP \"%s\", closes after %u s without activity, %u s at most\n", TSYNC_PORTAL_SSID,
+  LOG("[portal] AP \"%s\" (%s), closes after %u s without activity, %u s at most\n", TSYNC_PORTAL_SSID,
+      auth == tsync::PortalAuth::Compiled ? "password compiled in"
+      : auth == tsync::PortalAuth::Stored ? "password set in the portal"
+                                          : "OPEN: first setup, saving a network sets the password",
       TSYNC_PORTAL_TIMEOUT_S, 2 * TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
+  // Its destructor would otherwise switch WiFi.persistent back on.
+  wm.setRestorePersistent(false);
   // Start the radio at low power as a station first (it doesn't transmit
   // until it scans or joins), and only then add the AP, which beacons from
   // its start: so the AP never starts at the default ~20 dBm. Cap again once
   // it runs; the event hooks (hookTxPowerCap) re-cap on every later start or
   // join, inside WiFiManager too. No portal at full power: if the cap fails
   // now, give up before the AP starts.
-  if (!WiFi.mode(WIFI_STA) || !capTxPower(STA_STARTED_BIT) || !WiFi.mode(WIFI_AP_STA) ||
-      !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
+  if (!WiFi.mode(WIFI_STA) || !capTxPower(STA_STARTED_BIT)) {
     LOG("[portal] not opened: the TX power cap failed\n");
     wifiOff();
     g_portalRunning = false;
     return;
   }
-  // WiFiManager writes new credentials to flash BEFORE it knows whether they
-  // work, over the single saved network. Keep the old one to put it back if
-  // the portal closes without a successful join.
-  wifi_config_t before;
-  const bool haveBefore = esp_wifi_get_config(WIFI_IF_STA, &before) == ESP_OK;
+  adoptDriverNetwork();  // first boot of this firmware: so the page shows it
+  if (!WiFi.mode(WIFI_AP_STA) || !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
+    LOG("[portal] not opened: the TX power cap failed\n");
+    wifiOff();
+    g_portalRunning = false;
+    return;
+  }
   // A failed join must not keep retrying (and hopping channels) under the AP.
   WiFi.setAutoReconnect(false);
+  forgetPending();
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
-  wm.setConnectTimeout(20);      // default 0 = a 60 s wait with the portal frozen
-  wm.setSaveConnectTimeout(20);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TX16S Time Sync");
-  // Only the Wi-Fi setup and Exit buttons, and no upload/erase buttons on the
-  // info page. Hiding is cosmetic: blockPortalRoutes() makes those pages
+  // Wi-Fi setup, our saved-networks page, Exit; no upload/erase buttons on
+  // the info page. Hiding is cosmetic: blockPortalRoutes() makes those pages
   // unreachable.
-  const char* menu[] = {"wifi", "exit"};
+  const char* menu[] = {"wifi", "custom", "exit"};
   wm.setMenu(menu, sizeof menu / sizeof menu[0]);
+  wm.setCustomMenuHTML(kMenuNetworks);
   wm.setShowInfoUpdate(false);
   wm.setShowInfoErase(false);
-  wm.setWebServerCallback([&wm]() { blockPortalRoutes(wm); });
-#ifdef TSYNC_PORTAL_PASSWORD
-  wm.startConfigPortal(TSYNC_PORTAL_SSID, TSYNC_PORTAL_PASSWORD);
-#else
-  wm.startConfigPortal(TSYNC_PORTAL_SSID);
-#endif
+  // First setup: the setup-password fields on the Wi-Fi form (custom HTML
+  // only; our handleSave reads them, WiFiManager's parameter code ignores it).
+  WiFiManagerParameter firstSetupFields(tsync::kFirstSetupFieldsHtml);
+  if (auth == tsync::PortalAuth::OpenFirstSetup) wm.addParameter(&firstSetupFields);
+  wm.setWebServerCallback([&wm]() {
+    blockPortalRoutes(wm);
+    addOwnRoutes(wm);
+  });
+  wm.startConfigPortal(TSYNC_PORTAL_SSID, g_nets.apPassword());  // nullptr = open (first setup only)
   // Non-blocking, startConfigPortal() returns false even on success.
   if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");
   if (wm.getConfigPortalActive() && !(capTxPower(AP_STARTED_BIT) && txPowerWithinCap())) {
     abortPortal("the TX power cap failed");
   }
-  bool joined = false;
+  bool saved = false;
   const uint32_t opened = millis();
   uint32_t checked = opened;
   while (wm.getConfigPortalActive()) {
@@ -645,29 +1043,26 @@ void runPortal() {
       checked = now;
       if (!txPowerWithinCap()) abortPortal("TX power above the cap");
     }
-    if (wm.process()) {  // true once credentials were saved and joined
-      joined = true;
+    // Serves the pages; its own save never runs (handleSave replaces it), so
+    // it never reports a join itself.
+    wm.process();
+    if (g_pending.pending && joinPending(opened)) {
+      saved = true;
       break;
     }
     delay(10);
   }
-  // WiFiManager's exits (timeout, Exit button, save) have already shut the
-  // portal down; a second shutdown would call into its web server, already
-  // reset to null. Only our hard limit leaves it running here.
+  // WiFiManager's exits (timeout, Exit button) have already shut the portal
+  // down; a second shutdown would call into its web server, already reset to
+  // null. Our hard limit and a successful save leave it running here.
   if (wm.getConfigPortalActive()) wm.stopConfigPortal();
-  if (!joined && haveBefore) {
-    wifi_config_t now;
-    if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) restoreStation(before);
-  }
-  logSavedStation();
-  // Reboot rather than return: a form POST can carry a static IP, gateway and
-  // DNS server (WiFiManager handleWifiSave, even with the fields hidden), and
-  // WiFiManager applies them with WiFi.config() before the join. The core
-  // keeps them for the rest of this boot (WiFiSTAClass::_useStaticIp is
-  // static), so this boot's NTP sync could use someone else's DNS server. A
-  // software reset clears all of it, and it doesn't count as a quick power-up
-  // (tsync::countsAsPowerUp), so the next boot simply syncs. g_portalRunning
-  // stays set until then: CRSF stays silent.
+  if (!saved) LOG("[portal] no network saved in this session\n");
+  logSavedNetworks();
+  // Reboot rather than return: the next boot starts from a clean Wi-Fi state
+  // (nothing a visitor typed, no static IP, the new list loaded), and a
+  // software reset doesn't count as a quick power-up
+  // (tsync::countsAsPowerUp), so it simply syncs. g_portalRunning stays set
+  // until then: CRSF stays silent.
   LOG("[portal] closed, restarting\n");
   delay(200);  // let the log line out
   esp_restart();
@@ -708,12 +1103,33 @@ void setup() {
 #endif
   sntp_set_time_sync_notification_cb(onTimeSync);
   hookTxPowerCap();  // before anything starts the radio
-  WiFi.persistent(true);  // let the portal save credentials in NVS
+  WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  // The Wi-Fi driver keeps no network in flash: the list is ours (NVS).
+  WiFi.persistent(false);
+
+  if (!g_netStore.begin()) LOG("[wifi] could not open NVS: saved networks unavailable\n");
+  bool unavailable = false;
+  switch (g_nets.load(&unavailable)) {
+    case tsync::NetBlobStatus::Ok:
+      break;
+    case tsync::NetBlobStatus::UnknownVersion:
+      LOG("[wifi] saved network list has an unknown format: ignored\n");
+      break;
+    case tsync::NetBlobStatus::Corrupt:
+      LOG("[wifi] saved network list is corrupt: ignored\n");
+      break;
+  }
+  if (unavailable) LOG("[wifi] saved networks or setup password unreadable\n");
+  for (size_t i = 0; i < kBuiltInCount; ++i) {
+    if (kBuiltIn[i].ssid != nullptr && kBuiltIn[i].ssid[0] != 0 && !tsync::invalidBuiltIn(kBuiltIn[i])) {
+      g_builtInUsable[g_builtInUsableCount++] = kBuiltIn[i];
+    }
+  }
 
   Preferences prefs;
   prefs.begin("tsync", false);
   PrefsBootStore store(prefs);
-  const bool portal = portalRequested(store);
+  const BootRequest req = portalRequested(store);
   tsync::endQuickWindow(store);  // from here on, this boot is no longer "quick"
   prefs.end();
 
@@ -728,14 +1144,12 @@ void setup() {
   LOG("[tsync] %s\n", kPrivateBuildMarker);
 #endif
 
-  if (portal) runPortal();  // reboots once the portal has run
+  if (req == BootRequest::WipeThenPortal) recoveryWipe();
+  if (req != BootRequest::None) runPortal();  // reboots once the portal has run
 
-  // Normal operation doesn't save Wi-Fi credentials (the driver may still
-  // write its own PHY calibration data to NVS on the first radio start).
-  WiFi.persistent(false);
   loadNetworks();
-  if (g_networkCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
-  g_sync.begin(g_networkCount > 0);
+  if (g_prioCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
+  g_sync.begin(g_prioCount > 0);
 }
 
 void loop() {
