@@ -21,8 +21,22 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
     python3 tools/lua_link.py /dev/ttyUSB0 status        # needs: pip install pyserial
     python3 tools/lua_link.py /dev/cu.usbmodemflip_XXX1 list
     python3 tools/lua_link.py /dev/ttyUSB0 add "My Wi-Fi"   # asks for the password twice
+    python3 tools/lua_link.py /dev/ttyUSB0 test          # sync now, narrated (like the radio's Test)
+    python3 tools/lua_link.py /dev/ttyUSB0 diag          # why did the last attempt fail?
     python3 tools/lua_link.py /dev/ttyUSB0 update firmware-xiao_esp32c3.bin
     python3 tools/lua_link.py --self-test                # runs test/vectors/lua_link.txt
+
+`test` is the bench twin of the radio tool's Test screen: it starts a sync window
+(SYNC) and follows it with DIAG and STATUS about once a second, printing each phase
+once: scanning, joining "<ssid>" (its place in the try order, signal, candidate c of
+n heard), waiting for NTP, a failed attempt and why, then "synced via <ssid>" with
+the ESP32's UTC time, or "failed: <reason>" with advice. The ESP32 can't answer
+while its scan runs (2-4 s): a few timeouts are normal; 15 s without any reply ends
+the test. It gives up after 190 s. --compare-clock adds this computer's clock minus
+the ESP32's (good to +-1-2 s). `diag` prints one DIAG: the newest window, its
+attempt, the network being joined, the last failure and the Wi-Fi driver's reason.
+A firmware older than DIAG answers ER UNKNOWN: `diag` says so, `test` falls back to
+STATUS only.
 
 `update FILE` installs a new firmware over the link (docs/lua-link.md, section 7).
 FILE is the app image firmware-<env>.bin that CI and tools/merge_bin.sh publish,
@@ -44,7 +58,10 @@ fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an e
 adapter), and in a line that doesn't parse they mask every run of hex digits.
 
 Exit codes: 0 = OK, 1 = an ER reply, no reply, a malformed reply, or an update that
-was refused, cancelled, failed or rolled back, 2 = usage error.
+was refused, cancelled, failed or rolled back, 2 = usage error. `test` differs: 0 =
+synced, 1 = the sync failed (or SYNC was refused, or no result within 190 s), 2 =
+no reply (also 15 s of silence in a row) or a usage error, 130 = Ctrl-C (the sync
+window goes on on the ESP32).
 """
 import argparse
 import base64
@@ -881,6 +898,275 @@ def cmd_sync(link, a, out):
         link.sleep(1.0)
 
 
+# ---- DIAG: what the sync schedule is doing, and `test`, the bench twin of the radio's Test screen
+
+RES_TEXT = {"-": "none yet", "RUN": "running", "OK": "synced", "FAIL": "failed"}
+RETRY_S = 30              # TSYNC_RETRY_INTERVAL_S: the pause between two attempts of a window
+TEST_LIMIT_S = 190.0      # the whole test: a window lasts at most 150 s (TSYNC_WIFI_WINDOW_S), plus margin
+TEST_SILENCE_S = 15.0     # no reply for this long in a row: the ESP32 stopped answering
+TEST_POLL_S = 1.0
+NO_DIAG = "this firmware predates DIAG: update it"
+
+SYNC_REFUSED = {
+    "NONETS": "no network is saved: add one first (add, or the Wi-Fi setup portal)",
+    "BUSY": "a Wi-Fi scan is running: try again in a few seconds",
+    "PORTAL": "the Wi-Fi setup portal is open: finish it (the ESP32 restarts afterwards), then test again",
+}
+
+
+def _quoted(ssid):
+    return '"%s"' % printable(ssid)
+
+
+def fail_reason(d):
+    """A decoded DIAG -> (reason, advice) for its newest window's latest failed attempt, or None."""
+    fail, why, code = d["fail"], d["why"], int(d["code"])
+    ap = _quoted(d["ssid"]) if d["ssid"] else "the access point"
+    if fail == "-":
+        return None
+    if fail == "RADIO":
+        r = ("Wi-Fi couldn't start, or its transmit-power cap couldn't be confirmed (nothing was sent)",
+             "power-cycle the ESP32; if it repeats, report it")
+    elif fail == "NONE":
+        r = ("none of the saved networks was heard",
+             "check the range; a hidden SSID is never joined; the ESP32 hears 2.4 GHz networks only")
+    elif fail == "NTP":
+        r = ("joined %s, but no NTP server answered" % ap,
+             "that network may have no internet, or it blocks NTP (UDP port 123)")
+    elif fail == "WINDOW":
+        r = ("the sync window's time ran out", "try again; if it repeats, the network is too slow or too weak")
+    elif why == "PASS":
+        r = ("%s refused the login: wrong password?" % ap, "add it again with the right password")
+    elif why == "NOAP":
+        r = ("the access point %s disappeared during the join" % ap, "out of range, or switched off?")
+    elif why == "TIMEOUT":
+        r = ("%s gave no answer in time (weak signal?)" % ap, "move closer, or check the access point")
+    else:
+        return ("joining %s failed (driver reason %d)" % (ap, code),
+                "check the access point's settings (WPA2 or WPA2/WPA3 mixed mode, no MAC filter)")
+    if code:
+        r = (r[0] + " (driver reason %d)" % code, r[1])
+    return r
+
+
+def diag_lines(d):
+    """A decoded DIAG -> the lines `diag` prints."""
+    win, res = int(d["win"]), d["res"]
+    if win == 0:
+        lines = ["no sync window since power-up yet"]
+    else:
+        lines = ["window %d: %s, attempt %s of %s" % (win, RES_TEXT[res], d["att"], d["max"])]
+    if d["cand"] != "0":
+        verb = {"RUN": "joining", "OK": "synced via"}.get(res, "last tried")
+        lines.append("%s %s (#%s in the try order, %s dBm, candidate %s of %s heard)"
+                     % (verb, _quoted(d["ssid"]), d["prio"], d["rssi"], d["cand"], d["ncand"]))
+    elif res == "RUN":
+        lines.append("no network picked yet (the attempt is due, or its scan runs)")
+    r = fail_reason(d)
+    lines.append("last failure: none" if r is None else "last failure: %s; %s" % r)
+    return lines
+
+
+def cmd_diag(link, a, out):
+    try:
+        d = link.call(["DIAG"])
+    except ErReply as e:
+        if e.err != "UNKNOWN":
+            raise
+        out(NO_DIAG)
+        return 1
+    for line in diag_lines(d):
+        out(line)
+    return 0
+
+
+class _Tester:
+    """`test`: SYNC, then follow the new window with DIAG + STATUS until it ends (see cmd_test)."""
+
+    def __init__(self, link, a, out):
+        self.link, self.a, self.out = link, a, out
+        self.shown = set()        # phases printed
+        self.failed = set()       # attempts whose failure was printed
+        self.win = None           # the window followed
+        self.quiet = False        # in a stretch without replies
+        self.last_state = None    # STATUS-only mode
+
+    def say(self, text):
+        self.out("%5.1f s  %s" % (self.link.clock() - self.start, text))
+
+    def once(self, key, text):
+        if key not in self.shown:
+            self.shown.add(key)
+            self.say(text)
+
+    def run(self):
+        link, out = self.link, self.out
+        hello = link.call(["HELLO"])
+        out("ESP32: firmware %s, board %s" % (hello["fw"], hello["board"]))
+        try:
+            base = link.call(["DIAG"])
+        except ErReply as e:
+            if e.err != "UNKNOWN":
+                raise
+            base = None
+            out("%s; until then this test follows STATUS only (no attempt details, no failure reasons)"
+                % NO_DIAG)
+            self.last0 = int(link.call(["STATUS"])["last"])
+        try:
+            r = link.call(["SYNC"])
+        except ErReply as e:
+            if e.err not in SYNC_REFUSED:
+                raise
+            out("can't start a sync: " + SYNC_REFUSED[e.err])
+            return 1
+        running = r["result"] == "RUNNING"
+        self.start = self.heard = link.clock()
+        if base is not None:
+            # SYNC opened a new window: follow the first one above the baseline. RUNNING: an attempt
+            # already ran, in the newest window (the baseline's, unless one opened since).
+            self.w_min = int(base["win"]) + (0 if running else 1)
+        self.seen_running = running
+        self.say("a sync attempt was already running: following it" if running else "sync started")
+        while True:
+            if link.clock() - self.start > TEST_LIMIT_S:
+                self.say("no result after %d s (a sync window lasts at most 150 s): run diag or status"
+                         % TEST_LIMIT_S)
+                return 1
+            snap = self.poll(base is not None)
+            if snap is None:
+                if link.clock() - self.heard >= TEST_SILENCE_S:
+                    self.say("the ESP32 stopped answering (no reply for %d s): check its power and the "
+                             "wiring" % TEST_SILENCE_S)
+                    return 2
+                continue
+            rc = self.step_diag(*snap) if base is not None else self.step_status(snap[1])
+            if rc is not None:
+                return rc
+            link.sleep(TEST_POLL_S)
+
+    def poll(self, diag):
+        """DIAG, STATUS, DIAG -> (diag, status), or None: no reply, or DIAG changed meanwhile (so STATUS
+        may belong to either side of the change: read again). Without DIAG: (None, status)."""
+        try:
+            d1 = self.call(["DIAG"]) if diag else None
+            s = self.call(["STATUS"])
+            d2 = self.call(["DIAG"]) if diag else None
+        except LinkError:
+            if not self.quiet:
+                self.quiet = True
+                self.say("no answer: the ESP32 can't answer while it scans (2-4 s); retrying")
+            return None
+        self.quiet = False
+        return (d1, s) if d1 == d2 else None
+
+    def call(self, tokens):
+        d = self.link.call(tokens)
+        self.heard = self.link.clock()
+        return d
+
+    def step_diag(self, d, s):
+        win = int(d["win"])
+        if win < self.w_min:
+            return None                     # an older window: not ours
+        if self.win is not None and win != self.win:
+            self.say("window %d ended while the ESP32 didn't answer; window %d opened since: following it"
+                     % (self.win, win))
+            self.failed.clear()
+            self.shown.clear()
+        self.win = win
+        res, att, mx = d["res"], int(d["att"]), int(d["max"])
+        if res == "OK":
+            return self.synced(d["ssid"] or s["ssid"], s)
+        if res == "FAIL":
+            r = fail_reason(d)
+            self.say("failed: the window ended without a sync" if r is None
+                     else "failed: %s. %s" % (r[0], r[1][:1].upper() + r[1][1:]))
+            return 1
+        if res != "RUN":
+            return None
+        state = s["state"]
+        busy = state in ("CONNECT", "NTP")
+        if d["fail"] != "-":
+            k = att - 1 if busy else att    # the attempt that failed: the running one's predecessor
+            if 1 <= k < mx and k not in self.failed:
+                self.failed.add(k)
+                self.say("attempt %d failed: %s (next attempt in ~%d s)" % (k, fail_reason(d)[0], RETRY_S))
+        if state == "CONNECT" and d["cand"] != "0":
+            self.once(("join", att, d["cand"]),
+                      "attempt %d of %d: joining %s (#%s in the try order, %s dBm, candidate %s of %s heard)"
+                      % (att, mx, _quoted(d["ssid"]), d["prio"], d["rssi"], d["cand"], d["ncand"]))
+        elif state == "CONNECT":
+            self.once(("scan", att), "attempt %d of %d: scanning" % (att, mx))
+        elif state == "NTP":
+            self.once(("ntp", att), "attempt %d of %d: joined %s, waiting for NTP" % (att, mx, _quoted(d["ssid"])))
+        elif att == 0:
+            self.once(("due",), "window %d open: the first attempt is due" % win)
+        return None
+
+    def step_status(self, s):
+        """STATUS-only progress (a firmware without DIAG): no window counter, so the result counts once
+        an attempt was seen running, or once the last-sync time moved."""
+        state = s["state"]
+        if state != self.last_state:
+            self.last_state = state
+            self.say("%s (%s)" % (state, STATE_TEXT[state]))
+        if state in ("IDLE", "CONNECT", "NTP"):
+            self.seen_running = True
+            return None
+        if state == "DONE" and (self.seen_running or int(s["last"]) > self.last0):
+            return self.synced(s["ssid"], s)
+        if state in ("GAVEUP", "NONETS") and self.seen_running:
+            self.say("failed: %s (this firmware can't say why: update it for the reason)" % STATE_TEXT[state])
+            return 1
+        return None
+
+    def synced(self, ssid, s):
+        ntp = s["ntp"] if s["ntp"] not in ("-", "?") else "unknown"
+        self.say("synced via %s (NTP server %s)" % (_quoted(ssid), ntp))
+        if not getattr(self.a, "compare_clock", False):
+            self.out("ESP32 UTC: %s" % _utc_text(int(s["utc"])))
+            return 0
+        wall = self.a.wallclock
+        try:
+            t0 = wall()
+            s = self.link.call(["STATUS"])
+            t1 = wall()
+        except (LinkError, ErReply) as e:
+            self.out("can't compare the clocks: %s" % e)
+            return 0
+        utc = int(s["utc"])
+        self.out("ESP32 UTC: %s" % _utc_text(utc))
+        if utc <= 0:
+            return 0
+        # The ESP32 sends whole seconds (truncated): its time was utc + 0.5 s on average, read halfway
+        # through the exchange.
+        diff = (t0 + t1) / 2.0 - (utc + 0.5)
+        self.out("this computer minus the ESP32: %+.1f s (only good to +-1-2 s: the ESP32 reports whole seconds, "
+                 "the reply took %.2f s, and this computer's clock is only as right as its own time sync)"
+                 % (diff, t1 - t0))
+        return 0
+
+
+def _utc_text(utc):
+    return WRAPPED if utc < 0 else iso(utc) if utc else "unknown (not synced)"
+
+
+def cmd_test(link, a, out):
+    """The bench twin of the radio tool's Test screen: start a sync window and narrate it.
+
+    HELLO, DIAG (the baseline window), SYNC, then DIAG + STATUS about once a second, printing each
+    phase once. Exit 0 synced, 1 failed (or refused, or no result in 190 s), 2 no reply (also 15 s of
+    silence in a row), 130 Ctrl-C (the window goes on on the ESP32)."""
+    try:
+        return _Tester(link, a, out).run()
+    except KeyboardInterrupt:
+        out("interrupted: the sync window goes on on the ESP32 (diag or status show how it ends)")
+        return 130
+    except LinkError as e:
+        out("error: %s" % e)
+        return 2
+
+
 def cmd_ppw_set(link, a, out):
     pw = _read_password(a, "New portal password")
     if not 8 <= len(pw) <= 63:
@@ -1202,7 +1488,7 @@ def cmd_monitor(link, a, out):
 COMMANDS = {
     "hello": cmd_hello, "status": cmd_status, "list": cmd_list, "scan": cmd_scan, "add": cmd_add,
     "forget": _slot_cmd("FORGET"), "up": _slot_cmd("UP"), "down": _slot_cmd("DOWN"),
-    "sync": cmd_sync, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
+    "sync": cmd_sync, "diag": cmd_diag, "test": cmd_test, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
     "portal": cmd_portal, "update": cmd_update,
     "raw": cmd_raw, "monitor": cmd_monitor,
 }
@@ -1231,6 +1517,12 @@ def build_parser():
         p.add_argument("ssid")
     p = sub.add_parser("sync", help="sync now")
     p.add_argument("--wait", action="store_true", help="poll STATUS until DONE/GAVEUP/NONETS (200 s max)")
+    sub.add_parser("diag", help="what the sync schedule is doing: window, attempt, network, why the last "
+                                "attempt failed")
+    p = sub.add_parser("test", help="sync now and narrate it (scan, join, NTP, result and why), like the "
+                                    "radio's Test screen; exit 0 synced, 1 failed, 2 no reply")
+    p.add_argument("--compare-clock", action="store_true",
+                   help="after a sync, print this computer's clock minus the ESP32's")
     p = sub.add_parser("ppw-set", help="set the portal password (asked twice)")
     p.add_argument("--password-stdin", action="store_true", help="read the password as one line from stdin")
     p = sub.add_parser("ppw-clear", help="clear the portal password (next portal: OPEN first setup)")
@@ -1261,7 +1553,7 @@ def open_serial(a):
 
 
 def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.sleep, start_id=None,
-         out=print, log=None, ask=ask_stdin):
+         out=print, log=None, ask=ask_stdin, wallclock=time.time):
     ap = build_parser()
     if "--self-test" in (sys.argv[1:] if argv is None else argv):
         return self_test()
@@ -1271,6 +1563,7 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
     if a.command in ("ppw-clear", "wipe", "portal") and not a.yes:
         ap.error("%s changes the ESP32's settings: add --yes" % a.command)
     a.ask = ask
+    a.wallclock = wallclock
     a.tty = log is None and sys.stderr.isatty()     # progress: redraw one line, or plain lines
     try:
         port = open_port(a)
