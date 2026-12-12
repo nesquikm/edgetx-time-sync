@@ -95,10 +95,7 @@ void SyncMachine::networksChanged(bool haveNetworks) {
   if (radioActive()) return;
   const uint32_t now = hal_.nowMs();
   if (!haveNetworks) {
-    if (state_ != SyncState::NoNetworks) {
-      resyncScheduled_ = false;
-      setState(SyncState::NoNetworks, now);
-    }
+    if (state_ != SyncState::NoNetworks) setState(SyncState::NoNetworks, now);  // step() then does nothing
   } else if (state_ == SyncState::NoNetworks) {
     openWindow(now);
   }

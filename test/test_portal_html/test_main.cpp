@@ -5,6 +5,7 @@
 
 #include <string.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,13 @@ static void test_host_check_refuses_others() {
   // The length given is what counts: a NUL inside never matches.
   TEST_ASSERT_FALSE(portalHostAllowed("192.168.4.1\0x", 13, "192.168.4.1", 80));
   TEST_ASSERT_FALSE(portalHostAllowed("192.168.4.1", 10, "192.168.4.1", 80));
+  // A bare ":" is no port, not port 0.
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:", "192.168.4.1", 0));
+  TEST_ASSERT_TRUE(hostOk("192.168.4.1:1", "192.168.4.1", 1));
+  // Never reads past hostLen (AddressSanitizer: a heap copy of exactly that size).
+  std::unique_ptr<char[]> shortHost(new char[10]);
+  memcpy(shortHost.get(), "192.168.4.", 10);
+  TEST_ASSERT_FALSE(portalHostAllowed(shortHost.get(), 10, "192.168.4.1", 80));
 }
 
 // --- result texts ---
