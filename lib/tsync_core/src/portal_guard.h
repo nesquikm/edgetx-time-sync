@@ -2,8 +2,10 @@
 //
 // WiFiManager 2.0.17 registers, on every portal start and whatever the menu
 // shows, an unauthenticated firmware upload (/update + /u), /erase (wipes the
-// saved Wi-Fi) and /restart. The upload lets anyone near an open portal flash
-// their own firmware, and all three reboot without our credential restore. src/main.cpp registers a 404 handler for each route below before
+// saved Wi-Fi), /restart and /info. The upload lets anyone near an open
+// portal flash their own firmware, the other three reboot without our
+// credential restore, and /info shows the saved SSID, MACs and chip ID (the
+// /wifi form still shows the saved SSID: it needs it). src/main.cpp registers a 404 handler for each route below before
 // WiFiManager registers its own (the ESP32 WebServer uses the first match),
 // and refuses to open the portal at all if the list no longer covers
 // WiFiManager's routes or WiFiManager is not the audited version.
@@ -18,7 +20,7 @@ namespace tsync {
 // WiFiManager::setupHTTPServer and updates this.
 constexpr const char kAuditedWifiManagerVersion[] = "v2.0.17";
 
-constexpr const char* kBlockedPortalRoutes[] = {"/update", "/u", "/erase", "/restart"};
+constexpr const char* kBlockedPortalRoutes[] = {"/update", "/u", "/erase", "/restart", "/info"};
 constexpr size_t kBlockedPortalRouteCount = sizeof kBlockedPortalRoutes / sizeof kBlockedPortalRoutes[0];
 
 constexpr bool sameText(const char* a, const char* b) {

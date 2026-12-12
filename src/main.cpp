@@ -414,10 +414,10 @@ bool portalRequested(tsync::BootStore& store) {
   return button || cycles;
 }
 
-// WiFiManager registers its firmware upload (/update, /u), /erase and
-// /restart pages on every portal start, whatever the menu shows. They are
-// unauthenticated (the AP is open by default), and the reboots skip our
-// credential restore. WiFiManager's names aren't constexpr, so this runs at
+// WiFiManager registers its firmware upload (/update, /u), /erase, /restart
+// and /info pages on every portal start, whatever the menu shows. They are
+// unauthenticated (the AP is open by default), the reboots skip our
+// credential restore, and /info shows the saved SSID, MACs and chip ID. WiFiManager's names aren't constexpr, so this runs at
 // portal start and fails closed: no portal if the guard list doesn't cover
 // WiFiManager's routes, or if WiFiManager isn't the audited version (re-read
 // WiFiManager::setupHTTPServer before changing kAuditedWifiManagerVersion).
@@ -427,7 +427,7 @@ bool portalGuardHolds() {
         tsync::kAuditedWifiManagerVersion);
     return false;
   }
-  for (const char* route : {R_update, R_updatedone, R_erase, R_restart}) {
+  for (const char* route : {R_update, R_updatedone, R_erase, R_restart, R_info}) {
     if (!tsync::isBlockedPortalRoute(route)) {
       LOG("[portal] WiFiManager route %s is not blocked: portal disabled\n", route);
       return false;
@@ -480,6 +480,8 @@ bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
          memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
 }
 
+// Returns only if the guard refuses to open the portal. Once the AP has
+// started, it ends in a reboot (see the end).
 void runPortal() {
   if (!portalGuardHolds()) return;
   g_portalRunning = true;
@@ -532,10 +534,17 @@ void runPortal() {
     wifi_config_t now;
     if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) restoreStation(before);
   }
-  WiFi.setAutoReconnect(true);
-  g_portalRunning = false;
-  wifiOff();
-  LOG("[portal] closed\n");
+  // Reboot rather than return: a form POST can carry a static IP, gateway and
+  // DNS server (WiFiManager handleWifiSave, even with the fields hidden), and
+  // WiFiManager applies them with WiFi.config() before the join. The core
+  // keeps them for the rest of this boot (WiFiSTAClass::_useStaticIp is
+  // static), so this boot's NTP sync could use someone else's DNS server. A
+  // software reset clears all of it, and it doesn't count as a quick power-up
+  // (tsync::countsAsPowerUp), so the next boot simply syncs. g_portalRunning
+  // stays set until then: CRSF stays silent.
+  LOG("[portal] closed, restarting\n");
+  delay(200);  // let the log line out
+  esp_restart();
 }
 
 }  // namespace
@@ -589,7 +598,7 @@ void setup() {
 #endif
       TSYNC_TX_PIN);
 
-  if (portal) runPortal();
+  if (portal) runPortal();  // reboots once the portal has run
 
   // Normal operation doesn't save Wi-Fi credentials (the driver may still
   // write its own PHY calibration data to NVS on the first radio start).

@@ -55,6 +55,7 @@ static void test_year_window() {
   TEST_ASSERT_FALSE(yearIsReportable(1970));
   TEST_ASSERT_FALSE(yearIsReportable(2023));
   TEST_ASSERT_TRUE(yearIsReportable(kMinValidYear));
+  TEST_ASSERT_TRUE(yearIsReportable(2024));  // the literal floor, whatever kMinValidYear says
   TEST_ASSERT_TRUE(yearIsReportable(2026));
   TEST_ASSERT_TRUE(yearIsReportable(2099));
   TEST_ASSERT_FALSE(yearIsReportable(2100));  // would wrap to "00" -> 2000
@@ -206,17 +207,41 @@ static void test_crashes_and_brownout_loops_never_open_the_portal() {
   TEST_ASSERT_EQUAL_UINT8(1, nvs.boots);
 }
 
-// The portal must never serve WiFiManager's firmware upload, erase or restart
-// pages (src/main.cpp ties this list to WiFiManager's own route names).
-static void test_portal_blocks_upload_erase_restart() {
-  for (const char* r : {"/update", "/u", "/erase", "/restart"}) TEST_ASSERT_TRUE_MESSAGE(isBlockedPortalRoute(r), r);
-  TEST_ASSERT_EQUAL(4, kBlockedPortalRouteCount);
+// runPortal() ends in esp_restart(). That software reset must not count as a
+// quick power-up, whatever the stored count, so the boot after it doesn't
+// reopen the portal and goes on to sync.
+static void test_the_reboot_after_the_portal_syncs_normally() {
+  const PowerCycleTrigger trig(3);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kSoftware) == ResetKind::Software);
+  FakeNvs nvs;
+  // Portal opened by three quick power-ups; Wi-Fi (the portal) then starts.
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_TRUE(boot(nvs, trig, ResetKind::PowerOn, true));
+  for (int i = 0; i < 5; ++i) {  // the reboot, and a few more for good measure
+    TEST_ASSERT_FALSE(boot(nvs, trig, resetKindFromEspReason(esp_reason::kSoftware), true));
+    TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  }
+  // Even with a stale count one short of the threshold, it neither opens the
+  // portal nor advances the count.
+  nvs.boots = 2;
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::Software, false));
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+}
+
+// The portal must never serve WiFiManager's firmware upload, erase, restart
+// or info pages (src/main.cpp ties this list to WiFiManager's own route names).
+static void test_portal_blocks_upload_erase_restart_info() {
+  for (const char* r : {"/update", "/u", "/erase", "/restart", "/info"}) {
+    TEST_ASSERT_TRUE_MESSAGE(isBlockedPortalRoute(r), r);
+  }
+  TEST_ASSERT_EQUAL(5, kBlockedPortalRouteCount);
   static_assert(isBlockedPortalRoute("/update"), "usable at compile time");
 }
 
 static void test_portal_keeps_the_pages_it_needs() {
   // Root, Wi-Fi setup, save, exit, captive-portal probes: exact matches only.
-  for (const char* r : {"/", "/wifi", "/0wifi", "/wifisave", "/exit", "/close", "/info", "/status", "/param",
+  for (const char* r : {"/", "/wifi", "/0wifi", "/wifisave", "/exit", "/close", "/status", "/info/", "/param",
                         "/paramsave", "/generate_204", "/updates", "/update/", "/U", "", "/u/"}) {
     TEST_ASSERT_FALSE_MESSAGE(isBlockedPortalRoute(r), r);
   }
@@ -238,7 +263,8 @@ int main(int, char**) {
   RUN_TEST(test_three_quick_power_ups_open_the_portal_once);
   RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
   RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
-  RUN_TEST(test_portal_blocks_upload_erase_restart);
+  RUN_TEST(test_the_reboot_after_the_portal_syncs_normally);
+  RUN_TEST(test_portal_blocks_upload_erase_restart_info);
   RUN_TEST(test_portal_keeps_the_pages_it_needs);
   return UNITY_END();
 }
