@@ -53,10 +53,11 @@ static void test_finish_rejects_small_buffer_and_missing_dollar() {
 
 static void test_gga_exact_text() {
   char buf[kNmeaMaxSentence];
-  const size_t n = buildGga(buf, sizeof buf, T(2026, 12, 12, 9, 5, 7, 250));
+  const size_t n = buildGga(buf, sizeof buf, T(2025, 6, 15, 12, 34, 56, 250));
   TEST_ASSERT_TRUE(n > 0);
   // Body checked character by character; checksum verified by the model.
-  TEST_ASSERT_EQUAL_STRING_LEN("$GPGGA,090507.25,,,,,0,00,,,M,,M,,*", buf, 35);
+  TEST_ASSERT_EQUAL_STRING_LEN("$GPGGA,123456.25,,,,,0,00,,,M,,M,,*", buf, 35);
+  TEST_ASSERT_EQUAL_STRING("$GPGGA,123456.25,,,,,0,00,,,M,,M,,*48\r\n", buf);  // XOR computed offline
   ParsedNmea p = parseLikeEdgeTx(buf);
   TEST_ASSERT_TRUE(p.ok);
   TEST_ASSERT_EQUAL_STRING("GGA", p.type);
