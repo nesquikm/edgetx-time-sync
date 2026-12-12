@@ -166,7 +166,7 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 | `rssi` | its signal at the scan, dBm; `0` if none |
 | `ssid` | its SSID (hex), `-` if none |
 | `ntp` | the NTP server that answered last (host name as configured, if it is 1–40 characters of `A-Z a-z 0-9 . -`; else `?`), `-` if none |
-| `flash` | the longest flash write a link command caused since power-up, ms (the NMEA stall, see §5) |
+| `flash` | the longest flash write a link command caused since power-up, ms (the NMEA stall, see §5); for a `UDATA` that wrote a sector it includes the wait for the NMEA pair (§7.5) |
 | `pend` | `1` while changes wait for a running sync attempt to end |
 
 **Year 2038:** `utc` and `last` are 32-bit signed integers, like every integer field (and like the firmware's
@@ -411,7 +411,7 @@ UABORT                        -> OK                 (discard, any time)
 The ESP32-C3's bootloader (arduino-esp32 2.0.17 ships it with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`) boots a newly
 activated slot in the state *pending verify*; if that boot ends (reset, crash, power loss) before the app confirms
 it, the next boot marks it aborted and starts the previous firmware again. This firmware confirms a new image only
-when the **Lua link proves to work**: the first request that gets past step 6 of §3 (the radio tool's `HELLO`
+when the **Lua link proves to work**: the first request that gets past step 7 of §3 (the radio tool's `HELLO`
 after the restart). Not confirmed within **5 minutes** (`TSYNC_UPDATE_TRIAL_S`): the ESP32 rolls back itself. So:
 **keep the tool open after an update until it shows the new version**; switching the radio off before that brings
 back the old firmware (harmless: update again).
