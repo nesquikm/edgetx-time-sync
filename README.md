@@ -399,7 +399,7 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | `TSYNC_WIFI_MIN_RSSI` | −85 | Networks heard weaker than this (dBm) are skipped; −127 = no limit. With the TX power cap, the access point hears us ~11 dB weaker than we hear it |
 | `TSYNC_PORTAL_PASSWORD` | (set in the portal) | WPA2 password for the portal, 8–63 characters, compiled in. Without it, the first portal session sets one |
 | `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
-| `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The optional Lua link on AUX2. 0 compiles it out |
+| `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The optional Lua link on AUX2. 0 compiles it out (such an image is marked `NOLINK`, and the radio won't install it over the link: it would lose the link) |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical §3.2](docs/electrical.md#32-pins-on-the-esp32) explains the choice) |
 | `TSYNC_FW_VERSION` | "1.1.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git) |
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
