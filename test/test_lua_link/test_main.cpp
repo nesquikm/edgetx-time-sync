@@ -102,6 +102,8 @@ class FakeHost : public LinkHost {
   int flashCalls = 0;
   uint32_t flashCost = 0;  // ms the fake clock moves per flash-writing command
   std::vector<uint32_t> tookLog;
+  Diag dg;
+  int diagCalls = 0;
 
   FakeHost() {
     memset(&st, 0, sizeof st);
@@ -118,6 +120,21 @@ class FakeHost : public LinkHost {
     add("cafe", -50, true);
     add("home", -61, false);
     add("Caf\xC3\xA9 *", -80, true);
+    // DIAG: window 2 open, attempt 2 of 3 joining candidate 1 of 2 (priority
+    // 1, "home" at -61 dBm); attempt 1 failed: JOIN, PASS (reason 15).
+    memset(&dg, 0, sizeof dg);
+    dg.windows = 2;
+    dg.res = DiagResult::Run;
+    dg.att = 2;
+    dg.max = 3;
+    dg.cand = 1;
+    dg.ncand = 2;
+    dg.prio = 1;
+    dg.rssi = -61;
+    strcpy(dg.ssid, "home");
+    dg.fail = DiagFail::Join;
+    dg.why = DiagWhy::Pass;
+    dg.code = 15;
   }
   void add(const char* s, int32_t rssi, bool open) {
     ScanResult r;
@@ -130,6 +147,10 @@ class FakeHost : public LinkHost {
   uint32_t nowMs() override { return now; }
   bool portalRunning() override { return portal; }
   void status(Status& s) override { s = st; }
+  void diag(Diag& d) override {
+    ++diagCalls;
+    d = dg;
+  }
   ScanStart startScan() override {
     if (scanBusy || syncRunning) return ScanStart::Busy;
     if (scan == ScanState::Running) return ScanStart::Running;
@@ -501,6 +522,9 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       {"UP", {{"i"}}},
       {"DOWN", {{"i"}}},
       {"SYNC", {{"W:STARTED|RUNNING"}}},
+      {"DIAG",
+       {{"n", "W:-|RUN|OK|FAIL", "n", "n", "n", "n", "n", "i", "t", "W:-|RADIO|NONE|JOIN|NTP|WINDOW",
+         "W:-|PASS|NOAP|TIMEOUT|OTHER", "n"}}},
       {"PPWSET", {{}}},
       {"PPWCLR", {{}}},
       {"WIPE", {{}}},
@@ -1974,6 +1998,126 @@ static void test_session_times_out() {
   TEST_ASSERT_TRUE(rig.h.updating());
 }
 
+
+// DIAG (docs/lua-link.md §4): every field as the host gives it, each word of
+// each enum, and the worst case fits a reply line.
+static void test_diag_fields() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "DIAG")), 1, "OK 2 RUN 2 3 1 2 1 -61 " + hex("home") + " JOIN PASS 15"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "DIAG X")), 2, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "DIAG 0")), 3, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "DIAG A B C D")), 4, "ER ARGS"));
+  TEST_ASSERT_EQUAL_INT(1, rig.host.diagCalls);  // ER ARGS asks nothing
+  memset(&rig.host.dg, 0, sizeof rig.host.dg);
+  rig.host.dg.max = 2;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "DIAG")), 5, "OK 0 - 0 2 0 0 0 0 - - - 0"));
+  struct {
+    DiagResult res;
+    DiagFail fail;
+    DiagWhy why;
+    const char* words;
+  } const kWords[] = {
+      {DiagResult::Ok, DiagFail::Radio, DiagWhy::None, "OK RADIO -"},
+      {DiagResult::Fail, DiagFail::NoneInRange, DiagWhy::None, "FAIL NONE -"},
+      {DiagResult::Fail, DiagFail::Ntp, DiagWhy::None, "FAIL NTP -"},
+      {DiagResult::Fail, DiagFail::Window, DiagWhy::None, "FAIL WINDOW -"},
+      {DiagResult::Run, DiagFail::Join, DiagWhy::NoAp, "RUN JOIN NOAP"},
+      {DiagResult::Run, DiagFail::Join, DiagWhy::Timeout, "RUN JOIN TIMEOUT"},
+      {DiagResult::Run, DiagFail::Join, DiagWhy::Other, "RUN JOIN OTHER"},
+  };
+  uint16_t id = 10;
+  for (const auto& w : kWords) {
+    rig.host.now += 1000;
+    rig.host.dg.res = w.res;
+    rig.host.dg.fail = w.fail;
+    rig.host.dg.why = w.why;
+    const std::string r = rig.send(req(id, "DIAG"));
+    const std::string words = w.words;
+    const std::string res = words.substr(0, words.find(' '));
+    const std::string rest = words.substr(words.find(' ') + 1);
+    TEST_ASSERT_TRUE_MESSAGE(replyIs(r, id, "OK 0 " + res + " 0 2 0 0 0 0 - " + rest + " 0"), r.c_str());
+    ++id;
+  }
+}
+
+static void test_diag_worst_case_fits() {
+  Rig rig;
+  Diag& d = rig.host.dg;
+  d.windows = 0xFFFFFFFFu;  // sent clamped
+  d.res = DiagResult::Fail;
+  d.att = d.max = d.cand = d.ncand = d.prio = 255;
+  d.rssi = -2147483647 - 1;
+  memset(d.ssid, 0xFF, kDiagSsidMax);  // a 32-byte SSID: Wi-Fi's limit
+  d.ssid[kDiagSsidMax] = 0;
+  d.fail = DiagFail::Window;
+  d.why = DiagWhy::Timeout;
+  d.code = 65535;
+  const std::string r = rig.send(req(0xFFFF, "DIAG"));
+  TEST_ASSERT_TRUE_MESSAGE(replyIs(r, 0xFFFF,
+                                   "OK 2147483647 FAIL 255 255 255 255 255 -2147483648 " +
+                                       std::string(64, 'F') + " WINDOW TIMEOUT 65535"),
+                           r.c_str());
+  TEST_ASSERT_TRUE(r.size() <= kMaxReplyLine);
+  TEST_ASSERT_TRUE(replyFits("DIAG", r));
+  Frame f;
+  TEST_ASSERT_TRUE(parseLine(r.data(), r.size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+  TEST_ASSERT_EQUAL_UINT32(12, f.fields);
+  TEST_ASSERT_EQUAL_UINT32(kMaxReplyFields, f.fields);
+  // An SSID the host left unterminated is cut at 32 bytes, never read past.
+  memset(d.ssid, 'z', sizeof d.ssid);
+  rig.host.now += 1000;
+  const std::string r2 = rig.send(req(2, "DIAG"));
+  TEST_ASSERT_TRUE_MESSAGE(r2.find(" " + hex(std::string(kDiagSsidMax, 'z')) + " ") != std::string::npos, r2.c_str());
+}
+
+// Read-only: allowed during an update session, refused (like everything)
+// while the portal runs, rate-limited, and no part of the changing
+// commands' replay cache or flash pacing.
+static void test_diag_rules() {
+  {
+    Rig rig;
+    const auto img = appImage(1000);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UBEGIN 1000 " + shaHex(img))), 1, "OK 156 7"));
+    TEST_ASSERT_TRUE(rig.h.updating());
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "DIAG")), 2, "OK 2 RUN 2 3 1 2 1 -61 " + hex("home") + " JOIN PASS 15"));
+    TEST_ASSERT_TRUE(rig.h.updating());  // the session goes on
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(3, udata(img, 0))), 3, "OK 1"));
+  }
+  {
+    Rig rig;
+    rig.host.portal = true;
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "DIAG")), 1, "ER PORTAL"));
+    TEST_ASSERT_EQUAL_INT(0, rig.host.diagCalls);
+  }
+  {
+    Rig rig;
+    for (int i = 0; i < 10; ++i) TEST_ASSERT_TRUE(rig.send(req(i, "DIAG")).find(" OK 2 RUN ") != std::string::npos);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(10, "DIAG")), 10, "ER RATE"));
+    TEST_ASSERT_EQUAL_INT(10, rig.host.diagCalls);
+  }
+  {
+    // A change, a DIAG, then the change's retry: still its cached reply
+    // (not executed again), and a DIAG right after a change isn't paced.
+    Rig rig;
+    const std::string up = req(7, "UP 2 " + hex("work"));
+    TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "OK 1"));
+    const int writes = rig.store.writes;
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "DIAG")), 8, "OK 2 RUN 2 3 1 2 1 -61 " + hex("home") + " JOIN PASS 15"));
+    rig.host.now += 600;
+    TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "OK 1"));
+    TEST_ASSERT_EQUAL_INT(writes, rig.store.writes);
+    TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(1).ssid);
+    // A DIAG with the cached change's id is a DIAG all the same.
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "DIAG")), 7, "OK 2 RUN 2 3 1 2 1 -61 " + hex("home") + " JOIN PASS 15"));
+    // ...and doesn't make the next new change wait (no flash write).
+    rig.host.now += 600;
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(9, "DIAG")), 9, "OK 2 RUN 2 3 1 2 1 -61 " + hex("home") + " JOIN PASS 15"));
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "DOWN 1 " + hex("work"))), 11, "OK 2"));
+    TEST_ASSERT_EQUAL_INT(2, rig.host.flashCalls);  // the two changes only
+  }
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_vectors_crc);
@@ -2032,5 +2176,8 @@ int main(int, char**) {
   RUN_TEST(test_session_times_out);
   RUN_TEST(test_parse_bounds);
   RUN_TEST(test_flash_longest_kept_and_clamped);
+  RUN_TEST(test_diag_fields);
+  RUN_TEST(test_diag_worst_case_fits);
+  RUN_TEST(test_diag_rules);
   return UNITY_END();
 }

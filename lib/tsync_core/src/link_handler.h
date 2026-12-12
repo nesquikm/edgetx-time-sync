@@ -23,6 +23,7 @@
 #include "lua_link.h"
 #include "network_manager.h"
 #include "network_priority.h"
+#include "sync_diag.h"
 #include "update_session.h"
 #include "wifi_sync.h"
 
@@ -63,6 +64,9 @@ enum class SyncNow : uint8_t { Started, Running, NoNetworks, Busy };
 // password, or the WiFiManager audit failed).
 enum class PortalOpen : uint8_t { Opening, Busy, Disabled };
 
+// DIAG's data (docs/lua-link.md §4): the firmware's SyncDiag report.
+using Diag = DiagReport;
+
 struct ScanResult {
   char ssid[kSsidMaxLen + 1];
   int32_t rssi;
@@ -75,6 +79,8 @@ class LinkHost {
   virtual uint32_t nowMs() = 0;
   virtual bool portalRunning() = 0;
   virtual void status(Status& s) = 0;
+  // DIAG: what the sync schedule is doing (read-only).
+  virtual void diag(Diag& d) = 0;
   virtual ScanStart startScan() = 0;
   virtual ScanState scanState() = 0;
   virtual size_t scanCount() = 0;
@@ -147,6 +153,7 @@ class Handler {
     Up,
     Down,
     Sync,
+    Diag,
     PpwSet,
     PpwClr,
     Wipe,
@@ -168,6 +175,7 @@ class Handler {
   size_t run(Cmd c, const Frame& f);
   bool rateAllow(uint32_t now);
   size_t doStatus(const Frame& f);
+  size_t doDiag(const Frame& f);
   size_t doNet(const Frame& f);
   size_t doScanR(const Frame& f);
   size_t doAdd(const Frame& f);

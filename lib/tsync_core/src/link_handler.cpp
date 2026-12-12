@@ -102,6 +102,54 @@ const char* sessionWord(update::State s) {
   return "IDLE";
 }
 
+const char* diagResultWord(DiagResult r) {
+  switch (r) {
+    case DiagResult::None:
+      return "-";
+    case DiagResult::Run:
+      return "RUN";
+    case DiagResult::Ok:
+      return "OK";
+    case DiagResult::Fail:
+      return "FAIL";
+  }
+  return "-";
+}
+
+const char* diagFailWord(DiagFail f) {
+  switch (f) {
+    case DiagFail::None:
+      return "-";
+    case DiagFail::Radio:
+      return "RADIO";
+    case DiagFail::NoneInRange:
+      return "NONE";
+    case DiagFail::Join:
+      return "JOIN";
+    case DiagFail::Ntp:
+      return "NTP";
+    case DiagFail::Window:
+      return "WINDOW";
+  }
+  return "-";
+}
+
+const char* diagWhyWord(DiagWhy w) {
+  switch (w) {
+    case DiagWhy::None:
+      return "-";
+    case DiagWhy::Pass:
+      return "PASS";
+    case DiagWhy::NoAp:
+      return "NOAP";
+    case DiagWhy::Timeout:
+      return "TIMEOUT";
+    case DiagWhy::Other:
+      return "OTHER";
+  }
+  return "-";
+}
+
 int32_t clampInt(uint32_t v) { return static_cast<int32_t>(v > 0x7FFFFFFF ? 0x7FFFFFFF : v); }
 
 }  // namespace
@@ -152,7 +200,7 @@ Handler::Cmd Handler::command(const Frame& f) {
     Cmd cmd;
   } kCmds[] = {{"HELLO", Cmd::Hello}, {"STATUS", Cmd::Status}, {"NET", Cmd::Net},       {"SCAN", Cmd::Scan},
                {"SCANR", Cmd::ScanR}, {"ADD", Cmd::Add},       {"FORGET", Cmd::Forget}, {"UP", Cmd::Up},
-               {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
+               {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"DIAG", Cmd::Diag},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
                {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}, {"UINFO", Cmd::UInfo}, {"UBEGIN", Cmd::UBegin},
                {"UDATA", Cmd::UData}, {"UEND", Cmd::UEnd},     {"UAPPLY", Cmd::UApply}, {"UABORT", Cmd::UAbort}};
   for (const auto& c : kCmds) {
@@ -326,6 +374,8 @@ size_t Handler::run(Cmd c, const Frame& f) {
           break;
       }
       return error(f.id, "BUSY");
+    case Cmd::Diag:
+      return doDiag(f);
     case Cmd::PpwSet:
       return doPpwSet(f);
     case Cmd::PpwClr: {
@@ -398,6 +448,28 @@ size_t Handler::doStatus(const Frame& f) {
   out_.field(s.ntp == nullptr || s.ntp[0] == 0 ? "-" : plainHostName(s.ntp) ? s.ntp : "?");
   out_.integer(clampInt(flashMaxMs_));
   out_.integer(s.pending ? 1 : 0);
+  return finish(f.id);
+}
+
+size_t Handler::doDiag(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  Diag d;
+  memset(&d, 0, sizeof d);
+  host_.diag(d);
+  d.ssid[sizeof d.ssid - 1] = 0;
+  out_.begin(f.id, "OK");
+  out_.integer(clampInt(d.windows));
+  out_.field(diagResultWord(d.res));
+  out_.integer(d.att);
+  out_.integer(d.max);
+  out_.integer(d.cand);
+  out_.integer(d.ncand);
+  out_.integer(d.prio);
+  out_.integer(d.rssi);
+  out_.text(d.ssid);
+  out_.field(diagFailWord(d.fail));
+  out_.field(diagWhyWord(d.why));
+  out_.integer(d.code);
   return finish(f.id);
 }
 

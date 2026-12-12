@@ -35,6 +35,7 @@
 #include "portal_guard.h"
 #include "portal_html.h"
 #include "power_cycle_trigger.h"
+#include "sync_diag.h"
 #include "sync_policy.h"
 #include "wifi_sync.h"
 
@@ -78,6 +79,12 @@ using tsync::UtcTime;
   "TSYNC-IMAGE 1 " TSYNC_BOARD_WORD " " TSYNC_VARIANT_WORD " " TSYNC_FW_VERSION_FULL
 static_assert(sizeof(TSYNC_FW_VERSION_FULL) - 1 >= 1 && sizeof(TSYNC_FW_VERSION_FULL) - 1 <= tsync::image::kMaxVersion,
               "TSYNC_FW_VERSION (with TSYNC_FW_REV): 1..32 characters");
+// Each character a link field may carry (0x21..0x7E except '*'), so HELLO
+// and UINFO can send it as it is (e.g. "0.1.0+1a2b3c4-dirty").
+constexpr bool versionCharsOk(const char* s) {
+  return *s == 0 || (*s >= 0x21 && *s <= 0x7E && *s != '*' && versionCharsOk(s + 1));
+}
+static_assert(versionCharsOk(TSYNC_FW_VERSION_FULL), "TSYNC_FW_VERSION (with TSYNC_FW_REV): 0x21..0x7E, no '*'");
 static_assert(sizeof(TSYNC_IMAGE_DESC_TEXT) <= tsync::image::kDescLen, "the image descriptor must fit 64 bytes");
 extern "C" __attribute__((section(".rodata_custom_desc"), used)) const char tsync_image_desc[tsync::image::kDescLen] =
     TSYNC_IMAGE_DESC_TEXT;
@@ -217,6 +224,8 @@ uint8_t g_targetCount = 0;
 
 // Join failure detection (fed from the Wi-Fi event task).
 tsync::JoinWatch g_joinWatch;
+// What the schedule is doing, for the link's DIAG and the log (loop task only).
+tsync::SyncDiag g_diag;
 
 HardwareSerial& RadioSerial = Serial1;
 
@@ -486,7 +495,7 @@ void wifiOff() {
 // decides which ones count).
 void onStaDisconnected(arduino_event_id_t, arduino_event_info_t info) {
   const wifi_event_sta_disconnected_t& d = info.wifi_sta_disconnected;
-  g_joinWatch.onDisconnect(d.reason == WIFI_REASON_ASSOC_LEAVE, d.bssid);
+  g_joinWatch.onDisconnect(d.reason == WIFI_REASON_ASSOC_LEAVE, d.bssid, d.reason);
 }
 
 // Erases a network the Wi-Fi driver kept in its own flash copy (old
@@ -605,6 +614,7 @@ uint8_t EspSyncHal::scan() {
     t.rssi = entries[cand[i].scan].rssi;
   }
   g_targetCount = static_cast<uint8_t>(c);
+  g_diag.scanned(g_targetCount);
   WiFi.scanDelete();
   LOG("[wifi] scan: %d networks, %u known in range (at least %d dBm)\n", found, static_cast<unsigned>(c),
       TSYNC_WIFI_MIN_RSSI);
@@ -631,6 +641,8 @@ void EspSyncHal::join(uint8_t i) {
     while (!settled && g_joinWatch.leaves() == leaves && millis() - t0 < kJoinFenceMs) delay(5);
   }
   g_joinWatch.begin(t.hasBssid ? t.bssid : nullptr);
+  // A copy: g_prio and g_targets may be rebuilt once the attempt is over.
+  g_diag.joining(static_cast<uint8_t>(i + 1), static_cast<uint8_t>(t.network + 1), t.rssi, p.ssid);
   LOG("[wifi] trying %s (%u of %u, %ld dBm, channel %ld)\n", p.ssid, static_cast<unsigned>(i + 1),
       static_cast<unsigned>(g_targetCount), static_cast<long>(t.rssi), static_cast<long>(t.channel));
   // begin()'s return value is no use here: it returns WiFi.status(), which
@@ -657,7 +669,28 @@ void EspSyncHal::radioOff() {
   wifiOff();
 }
 
+// For the log: how a failed join ended (the same words as DIAG's why).
+const char* joinWhyWord(uint16_t reason) {
+  switch (tsync::classifyJoinFailure(reason)) {
+    case tsync::DiagWhy::Pass:
+      return "handshake refused: wrong password?";
+    case tsync::DiagWhy::NoAp:
+      return "access point not found";
+    case tsync::DiagWhy::Timeout:
+      return "timed out";
+    case tsync::DiagWhy::Other:
+    case tsync::DiagWhy::None:
+      break;
+  }
+  return "other";
+}
+
 void EspSyncHal::onEvent(SyncEvent e) {
+  // The driver's reason of the disconnect that failed the join, if one
+  // counted (else it timed out): read before the next join starts.
+  const bool joinEnd = e == SyncEvent::JoinFailed || e == SyncEvent::NotJoined;
+  const uint16_t reason = joinEnd ? g_joinWatch.failReason() : 0;
+  g_diag.onEvent(e, g_sync.windows(), reason);
   switch (e) {
     case SyncEvent::AttemptStarted:
       LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
@@ -680,10 +713,12 @@ void EspSyncHal::onEvent(SyncEvent e) {
       LOG("[wifi] none of the known networks in range\n");
       break;
     case SyncEvent::JoinFailed:
-      LOG("[wifi] not joined, trying the next network\n");
+      LOG("[wifi] not joined (%s, reason %u), trying the next network\n", joinWhyWord(reason),
+          static_cast<unsigned>(reason));
       break;
     case SyncEvent::NotJoined:
-      LOG("[wifi] no known network joined\n");
+      LOG("[wifi] no known network joined (the last: %s, reason %u)\n", joinWhyWord(reason),
+          static_cast<unsigned>(reason));
       break;
     case SyncEvent::WindowOver:
       LOG("[wifi] sync window over, Wi-Fi off\n");
@@ -1031,6 +1066,10 @@ class EspLinkHost : public tsync::link::LinkHost {
     const uint8_t srv = g_ntpServer;
     s.ntp = (srv >= 1 && srv <= 3) ? kServers[srv - 1] : nullptr;
     s.pending = g_netsDirty;
+  }
+
+  void diag(tsync::link::Diag& d) override {
+    g_diag.report(d, g_sync.windows(), g_sync.windowOpen(), TSYNC_MAX_ATTEMPTS);
   }
 
   tsync::link::ScanStart startScan() override {
