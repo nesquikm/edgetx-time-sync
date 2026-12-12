@@ -11,6 +11,8 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      PIO_VERSION: "6.2.0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -19,9 +21,9 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.platformio
-          key: pio-${{ hashFiles('platformio.ini') }}
+          key: pio-${{ runner.os }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini') }}
       - name: Install PlatformIO
-        run: pip install "platformio==6.2.0"
+        run: pip install "platformio==$PIO_VERSION"
       - name: NMEA checker self-test
         run: python3 tools/check_nmea.py --self-test
       - name: Unit tests (native)
@@ -41,6 +43,7 @@ jobs:
         with:
           name: firmware
           path: merged-*.bin
+          if-no-files-found: error
       # After the upload, so the published images never contain secrets.h.
       - name: Build with include/secrets.h (example credentials)
         run: |

@@ -7,12 +7,16 @@
 # Wi-Fi credentials: never commit
 include/secrets.h
 secrets.h
+secrets.h.bak
 
 # Build artefacts / OS junk
 *.bin
 *.elf
 *.map
 .DS_Store
+*.swp
+*~
+compile_commands.json
 __pycache__/
 *.pyc
 
