@@ -1004,6 +1004,43 @@ static void test_scan_start_failure_and_sync_cases() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "STATUS 1")), 5, "ER ARGS"));
 }
 
+// The first network added while the schedule is parked in NONETS starts a
+// sync; in any other state (or when nothing changed) ADD only stores.
+static void test_add_starts_sync_from_nonets() {
+  Rig rig;
+  rig.host.st.state = SyncState::NoNetworks;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " " + hex("password1"))), 1, "OK ADDED 3"));
+  TEST_ASSERT_TRUE(rig.host.syncRunning);
+  TEST_ASSERT_TRUE(rig.host.st.state == SyncState::Connecting);
+  TEST_ASSERT_EQUAL_INT(1, rig.host.listChanges);
+
+  Rig same;  // NONETS, but nothing changed
+  same.host.st.state = SyncState::NoNetworks;
+  TEST_ASSERT_TRUE(replyIs(same.send(req(1, "ADD " + hex("cafe") + " -")), 1, "OK SAME 0"));
+  TEST_ASSERT_FALSE(same.host.syncRunning);
+
+  const SyncState others[] = {SyncState::Idle, SyncState::Done, SyncState::GaveUp, SyncState::WaitNtp};
+  for (SyncState st : others) {
+    Rig r;
+    r.host.st.state = st;
+    TEST_ASSERT_TRUE(replyIs(r.send(req(1, "ADD " + hex("lab") + " -")), 1, "OK ADDED 3"));
+    TEST_ASSERT_FALSE(r.host.syncRunning);
+  }
+  // A refused ADD (list full) doesn't either.
+  Rig full;
+  full.host.st.state = SyncState::NoNetworks;
+  full.host.now += 1000;
+  full.send(req(1, "ADD " + hex("n4") + " -"));
+  full.host.syncRunning = false;
+  full.host.now += 1000;
+  full.send(req(2, "ADD " + hex("n5") + " -"));
+  full.host.syncRunning = false;
+  full.host.st.state = SyncState::NoNetworks;
+  full.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(full.send(req(3, "ADD " + hex("n6") + " -")), 3, "ER FULL"));
+  TEST_ASSERT_FALSE(full.host.syncRunning);
+}
+
 // The wired link may open the setup portal (physical access, like the power
 // trick or BOOT); a retry of a lost OK then meets the portal: ER PORTAL.
 static void test_portal_open() {
@@ -1320,6 +1357,7 @@ int main(int, char**) {
   RUN_TEST(test_ssid_with_nul_never_matches);
   RUN_TEST(test_scan_results_and_limits);
   RUN_TEST(test_scan_start_failure_and_sync_cases);
+  RUN_TEST(test_add_starts_sync_from_nonets);
   RUN_TEST(test_portal_open);
   RUN_TEST(test_net_lists_with_no_builtin);
   RUN_TEST(test_net_used_flags);
