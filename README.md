@@ -40,6 +40,11 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
 4. EdgeTX, with *Adjust RTC* on, calls `rtcAdjust()` on each valid RMC. That function checks at most once a minute
    and only corrects the clock if it is **more than 20 s off**. It adds your *Time zone* setting.
 
+**Optional: manage it from the radio.** With three more wires to the radio's AUX2 header, the **TimeSync** Lua tool
+(*SYS → Tools*) shows the sync status and the network in use, edits the saved networks (add from a scan or by name,
+reorder, forget), sets or clears the portal password, opens the setup portal, syncs now, or wipes the settings
+([details](#optional-manage-it-from-the-radio-lua-link)). Without those wires everything works as described here.
+
 ### Things the EdgeTX source taught us (v2.12.6)
 
 | Behaviour | Consequence for this design | Source |
@@ -59,6 +64,7 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
 | **Seeed XIAO ESP32C3** *or* **ESP32-C3 SuperMini** | XIAO: well documented, 1 A LDO behind a 500 mA polyfuse, external U.FL antenna (included): **attach the U.FL antenna before the first USB power-up, flashing included**. SuperMini: tiny and cheap with a PCB antenna. **Get one with the ME6211 regulator** (about 500 mA, typical), not a 200 mA XC6206 clone. Community lore for telling them apart: a 5-pin chip marked `65..` is the ME6211, a 3-pin one marked `662x` (often `662K`; the last character varies) the XC6206. |
 | **JST-GH 1.25 mm 4-pin pigtail** (single-ended, "GHR" cable housing) | For the radio's UART5 header. Wire colours are arbitrary: map them with a meter. |
 | **1 kΩ resistor** (any small one: ¼ W through-hole or 0805) | **Required, one per ESP32**, whichever route you build (two if you build one of each). It goes in series with GPIO21, soldered at the ESP32 end under heat-shrink. It current-limits wiring mistakes. See [electrical §1.3](docs/electrical.md#13-logic-levels-both-directions). |
+| *(Lua link only)* a second **JST-GH 4-pin pigtail**, a second **1 kΩ** resistor and a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35) | For the optional AUX2 link. The diode is **required** there, and must be a small-signal type: it stops the radio's TX from powering the ESP32 while AUX1 is off, and a power Schottky (1N5817, SS14) is too slow at 115200 baud. See [electrical §3.4](docs/electrical.md#34-back-feeding-through-the-radios-tx-and-why-a-diode). |
 | Schottky diode, e.g. 1N5817 / SS14 (optional) | Lets you plug USB into the ESP32 without back-feeding the radio. See [electrical §1.5](docs/electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time). |
 | 22–47 µF / ≥ 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Use an **aluminium electrolytic** (or polymer) and **mind its polarity**: its series resistance damps the ringing that a hard-switched supply at the end of a long wire can cause. **Never a solid tantalum** on this hot-switched rail (an inrush surge can make it fail short: ✅ KYOCERA AVX, [electrical §1.4](docs/electrical.md#14-power-supply-regulator-current)). A ceramic only with about 1 Ω in series (🟡 [electrical §1.4](docs/electrical.md#14-power-supply-regulator-current)). Keep it small: it sits on a GPIO-switched rail. With the diode fitted it also lands on USB VBUS when USB is plugged in, which expects at most 10 µF: one more reason to unplug the ESP32 from the radio before plugging in USB. |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
@@ -88,13 +94,43 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
   ([electrical §1.3](docs/electrical.md#13-logic-levels-both-directions)).
 - **The ESP32's 5V pad is wired straight to its USB VBUS.** Never plug USB into the ESP32 while it is connected to the
   radio, unless you fitted the Schottky diode.
-- The spare header **USART3** (AUX2) works the same way. Its reported pin orders conflict, so measure it.
+- **AUX1 needs no wire back from the radio**: GPS mode only listens. Leave the header's **TX** unconnected: it idles
+  high and would back-power the ESP32 whenever AUX1's power is off, which breaks the power-toggle portal trick
+  ([electrical §1.3](docs/electrical.md#13-logic-levels-both-directions)).
+- NMEA goes to **AUX1**; AUX2 is kept for the optional Lua link (below).
+
+### Optional: the Lua link on AUX2
+
+![Lua link wiring](docs/schematic-lua-link.svg)
+
+```
+ TX16S MK3 AUX2 header (USART3)            ESP32-C3 (the same board, powered from AUX1)
+ pin order: two sources disagree — MEASURE YOURS
+
+   GND  ─────────────────────────────────  GND
+   5V       NOT CONNECTED (cut short, insulate)
+   RX   ◄──────────────────────[ 1 kΩ ]──  GPIO6   (XIAO D4, SuperMini 6)
+   TX   ────────────────────────|◄───────  GPIO20  (XIAO D7, SuperMini 20/RX)
+                      small-signal Schottky (BAT43 / BAT85 / 1N5711), band towards the radio
+```
+
+- **Never AUX2's 5V**: the ESP32 already has its power from AUX1.
+- **The diode is required.** The radio's TX idles at 3.3 V even while AUX1's power (and so the ESP32) is off. Wired
+  directly, or through a resistor, it would keep the ESP32 half-powered through GPIO20 (≈ 0.3–3 mA), and the
+  power-toggle trick would stop counting power-ups. Through the diode the radio can only pull GPIO20 low; the
+  ESP32's own pull-up makes the high level, and less than 0.5 µA leaks back. A small-signal type is needed: its
+  ~7 pF lets the line rise in ~0.6 µs, 7 % of a 115200-baud bit, where a 1N5817 (125 pF) would take most of one.
+  Numbers and sources: [electrical §3](docs/electrical.md#3-optional-lua-link-on-aux2).
+- Both parts go at the ESP32 end, under heat-shrink.
+- Without these wires the firmware behaves exactly as before: GPIO20 has a pull-up, and the ESP32 never sends on
+  GPIO6 unless asked by a valid request.
 
 | | Verified | Inferred / unknown: **measure** |
 |---|---|---|
 | UART5 = AUX1, TX PB6 / RX PB5, power-switch GPIO PB7 | ✅ EdgeTX source | that PB7 really switches the header's 5V pin: 🟡 measure |
 | USART3 = AUX2, TX PB10 / RX PB11, power-switch GPIO PC13 | ✅ EdgeTX source | that PC13 really switches the header's 5V pin: 🟡 measure |
 | UART5 silkscreen `GND, 5V, RX, TX` | | 🟡 reported on V1.4.4 boards |
+| AUX2 TX idles high in LUA mode, whatever its *Port power* says | ✅ EdgeTX source (UART pins, no pulls) | |
 | USART3 pin order | | ❓ two sources disagree |
 | Connector JST-GH, 1.25 mm pitch | | 🟡 named by an EdgeTX dev, not calipered |
 | Header 5 V current budget | | ❓ unknown |
@@ -105,7 +141,7 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
 
 1. **SYS → Hardware**, *Serial port* section: set **AUX1** to **`GPS`** and switch its **Port power** toggle **ON**
    (it is off on a fresh EdgeTX setup; per the EdgeTX source it switches the header's 5 V, which you confirm with the
-   meter). Use AUX2 if you wired USART3. The warning under the port
+   meter). The warning under the port
    ("Warning: Do not exceed 3.3V on TX/RX pins!") is satisfied: the ESP32 drives 3.3 V.
 2. **SYS → Radio Settings → GPS** sub-page (the *Radio Settings* tab, also the *Radio Settings* tile of the quick
    menu; the GPS sub-page's header then reads *Radio Setup / GPS*):
@@ -113,6 +149,9 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
      automatic daylight-saving switching, so change it yourself twice a year if your region uses DST.
    - **Adjust RTC: ON**.
 3. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s).
+4. *(Lua link only)* **SYS → Hardware**: set **AUX2** to **`LUA`** and leave its *Port power* **OFF** (nothing uses
+   it). Only one port can be in LUA mode. Copy `radio/SCRIPTS/TOOLS/TimeSync/` to the SD card as
+   `/SCRIPTS/TOOLS/TimeSync/` (both files, `main.lua` and `link.lua`).
 
 To test it: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2 minutes.
 
@@ -153,7 +192,8 @@ attach a locally built `.bin` to a GitHub release, because it embeds paths from 
 
 ### Wi-Fi setup: no credentials in the repo
 
-Pick either option, or both:
+Pick either option, or both (and with the [Lua link](#optional-manage-it-from-the-radio-lua-link) wired, the
+radio's TimeSync tool edits the same portal list):
 
 **A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
 5 minutes without use, and after 10 minutes in any case. Connect to it with a phone, choose *Configure WiFi*, pick
@@ -229,6 +269,8 @@ To open the portal:
   or a crash never opens it. Three quick presses of the board's RESET (EN) button count too: the ESP32-C3 reports
   them as power-ups. 🟡 Untested on a radio: the USB log prints the reset reason and the count if it
   doesn't trigger. This relies on the header's 5 V following that switch, so check it once with a meter.
+- with the [Lua link](#optional-manage-it-from-the-radio-lua-link) wired: the TimeSync tool's **Open setup portal**
+  button. The wire is physical access, like the two triggers above, so this makes the power trick unnecessary.
 
 The portal only opens on one of those two triggers, but the second one can happen **by accident**: any three quick
 power-ups in a row count, e.g. switching the radio on and off quickly three times (🟡 depends on how fast the header
@@ -261,6 +303,30 @@ joins networks it finds in a scan, so a hidden SSID won't work. The SSID can be 
 Wi-Fi allows 32, and a password must be empty (open network), 8–63 characters, or 64 hex digits; a `secrets.h` entry
 that breaks this is skipped (the USB log says so).
 
+### Optional: manage it from the radio (Lua link)
+
+With the [AUX2 wiring](#optional-the-lua-link-on-aux2) and the [radio settings](#radio-settings-edgetx-212-colour-ui)
+(AUX2 = LUA, the tool on the SD card), open **SYS → Tools → TimeSync** (EdgeTX 2.12.6 or later, colour screen):
+
+- **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
+  `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
+- **Sync now**: opens a sync window at once, as at power-up.
+- **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have
+  *Up*, *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
+  Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
+  and tried at the next sync.
+- **Portal password**: set (typed twice) or clear. ⚠️ After a clear, the next portal is an **open first setup**.
+- **Open setup portal**, and **Wipe** (portal list and portal password, as the BOOT 10 s reset), each with a
+  confirmation.
+
+⚠️ EdgeTX has no password field: **what you type is visible on the radio's screen** (the tool says so). Passwords
+travel the wire as hex and are never sent back, shown in a list or written to the log.
+
+**SCAN and Sync now switch Wi-Fi on** (at the same capped power, for a few seconds): only when you ask, and never
+in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts. The protocol, the
+firmware rules (rate limit, flash-write pacing, repeats) and a host-side client are in
+[docs/lua-link.md](docs/lua-link.md).
+
 ### Options
 
 All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformio.ini`:
@@ -279,10 +345,13 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | `TSYNC_WIFI_MIN_RSSI` | −85 | Networks heard weaker than this (dBm) are skipped; −127 = no limit. With the TX power cap, the access point hears us ~11 dB weaker than we hear it |
 | `TSYNC_PORTAL_PASSWORD` | (set in the portal) | WPA2 password for the portal, 8–63 characters, compiled in. Without it, the first portal session sets one |
 | `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
+| `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The optional Lua link on AUX2. 0 compiles it out |
+| `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical §3.2](docs/electrical.md#32-pins-on-the-esp32) explains the choice) |
+| `TSYNC_FW_VERSION` | "1.0.0" | Reported to the radio's tool |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
 power-ups open the portal); steady while BOOT is held, then a second of fast flashing = portal password and networks
-erased; fast blink = connecting / NTP; slow blink = setup portal; a short blip every 3 s =
+erased; fast blink = connecting / NTP, or a scan for the radio's tool; slow blink = setup portal; a short blip every 3 s =
 synced; a double blip every 3 s = not synced (no network, gave up, or the 30 s pause before the second attempt).
 
 **Power:** Wi-Fi is on only for the few seconds a sync takes, then off. The ESP32 can't deep-sleep afterwards,
@@ -290,17 +359,91 @@ because the radio needs the steady NMEA stream to keep its GPS port locked and t
 With the radio off, the ESP32 should be unpowered anyway (🟡 to be confirmed by the "radio off" and "off but
 charging" measurements in [install step 3](#installing-it-in-the-radio)).
 
-### Bench test before installing
+### Bench test before installing (Flipper Zero)
 
-The USB log shows Wi-Fi, NTP and the UTC time. To check exactly what the radio will see, wire GPIO21 → RX of any
-3.3 V USB-UART adapter, GND → GND (adapter TX and VCC unconnected, ESP32 on its own USB), then:
+Test everything on the desk first: the ESP32 on its own USB, and a **Flipper Zero** (stock firmware, *GPIO → USB-UART
+Bridge*) or any **3.3 V** USB-UART adapter as the radio's stand-in. Flipper channel **"13,14"**: pin **13 = TX**,
+pin **14 = RX**, GND on pins 8/11/18. Set the bridge's baud rate to a **fixed** value, never *Host*. Both
+devices use 3.3 V logic. The Flipper's inputs tolerate 5 V but its outputs are 3.3 V only.
+
+> ⚠️ **Never connect** the Flipper's 3.3 V or 5 V pins, nor the radio header's 5V, to anything in these setups.
+> Signal wires and **one common GND** only. The ESP32 is powered by its own USB; the Flipper by its own USB.
+
+One Flipper bridges **one UART at a time**: run (b) and (c) one after the other (re-wire, change the baud), or use a
+second adapter for one of them.
+
+**(a) USB log.** Plug the ESP32 into the computer and open its USB serial port at 115200 (e.g.
+`pio device monitor`). Expected: `[tsync] mode NMEA, TX pin 21`, `[tsync] Lua link on UART0: RX 20, TX 6, 115200
+baud`, the networks in priority order, the scan, then `[ntp] UTC <date time>, Wi-Fi off`. No passwords
+appear in it.
+
+**(b) The AUX1 output (NMEA).** ESP32 **GPIO21 → 1 kΩ → Flipper pin 14 (RX)**, GND ↔ GND. Bridge at a **fixed 9600**.
+Start the checker *before* powering the ESP32, so it sees status V first:
 
 ```sh
 pip install pyserial
-python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usbserial-XXXX
+python3 tools/check_nmea.py /dev/cu.usbmodemflip_XXXX1    # any 3.3 V USB-UART adapter works the same
 # checks checksums, order, gaps, UTC, the 2070 trap; fails if no status A is seen in --seconds (default 180)
 # and warns if A comes before any V (start it before powering the ESP32, so it sees V first)
 ```
+
+**(c) The Lua link.** With the link's own parts already soldered at the ESP32 (1 kΩ at GPIO6, the Schottky at GPIO20,
+[wiring](#optional-the-lua-link-on-aux2)): **GPIO6 → 1 kΩ → Flipper pin 14 (RX)**, **Flipper pin 13 (TX) → Schottky
+→ GPIO20**, GND ↔ GND. Bridge at a **fixed 115200**. Then exercise every command the radio's tool uses:
+
+```sh
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 hello
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 status
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 list
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 scan
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 add "Bench test"       # asks for the password twice
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 up "Bench test"
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 forget "Bench test"
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TX16S-TimeSync; close it
+python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
+```
+
+`-v` prints every line on the wire (passwords replaced by `<hidden>`). Watch the USB log meanwhile:
+`[link] flash write: N ms` after each change (the longest is also in `status` as `flash`; tens of ms is normal,
+over ~250 ms would make the radio's GPS port re-lock).
+
+**(d) The radio tool without a radio: EdgeTX Companion's simulator.** Companion's **TX16S MK3** simulator (800×480)
+runs Lua tools with real serial ports: its window menu **Serial Ports** maps the simulated AUX1/AUX2 to host serial
+devices (✅ EdgeTX source: `companion/src/simulation/hostserialconnector.cpp`, `simulatormainwindow.ui`;
+`targets/simu/opentxsimulator.cpp` installs the host driver on both AUX ports). The standalone SDL simulator has
+only a null serial driver: use Companion's. Copy `radio/SCRIPTS/` into the simulator's SD folder (profile *SD
+Structure path*), set **AUX2 = LUA** in the simulated *SYS → Hardware*, map **AUX2** to the adapter wired as in (c),
+and open *SYS → Tools → TimeSync*. (🟡 Not tried yet; `serialSetPower` doesn't exist in the simulator, and the tool
+doesn't use it.)
+
+**(e) Install day, radio side first: a fake GPS from the computer.** Before the ESP32 goes in, check the radio's
+half of the NMEA route with a scripted GPS whose time is **30 s off**: with the case open and the AUX1 pigtail
+mapped (install step 3), **Flipper pin 13 (TX) → 1 kΩ → the header's RX** (UART5 RX), GND ↔ GND, nothing on 5V or
+the header's TX. Bridge at a **fixed 9600**. Radio: AUX1 = GPS, *Adjust RTC* ON, then reboot it and run:
+
+```sh
+python3 tools/send_nmea.py /dev/cu.usbmodemflip_XXXX1 --offset 30   # GGA+RMC at 10 Hz, 9600 8N1, 5 s of V first
+```
+
+Within ~2 minutes of the reboot the radio's clock jumps **30 s ahead** of the computer's UTC (plus your time zone).
+Stop with Ctrl-C (it stops after 300 s anyway) and set the clock back, or let the ESP32 fix it later. This proves
+the header pin, the port settings and *Adjust RTC* before anything is soldered. (`--self-test` checks its output
+against `check_nmea.py`.)
+
+**(f) PASS list.** Install only when all of these hold:
+
+- [ ] (a) USB log: `[ntp] UTC …, Wi-Fi off` with the right UTC time; no password in the log.
+- [ ] (b) `check_nmea.py` exits 0: status V first, then A with the computer's UTC (±5 s), no gap over 200 ms.
+- [ ] (c) `lua_link.py` `hello` shows the firmware version; `status` shows `synced`; `list` matches the USB log's
+      priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash
+      write` under ~100 ms; `sync --wait` ends in `DONE`; `portal --yes` opens `TX16S-TimeSync` and the ESP32
+      restarts when it closes.
+- [ ] (c) With the link wires **unplugged** the NMEA output in (b) is unchanged (run (b) again).
+- [ ] (d) *(optional)* The TimeSync tool in the simulator shows the same status and list.
+- [ ] (e) The radio clock moves 30 s with `send_nmea.py`.
+- [ ] Later, in the radio (install step 5): with AUX1 *Port power* OFF the ESP32's 3V3 reads ≤ ~0.3 V, i.e. the
+      Lua link's diode blocks the back-feed.
 
 ## Installing it in the radio
 
@@ -321,6 +464,8 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    maximum; the SuperMini's ME6211 6.5 V absolute maximum; below 4.75 V suggests the wrong pin or a loaded rail).
    Also measure with the radio **off**, and off but **charging on USB-C**: 5V should then be near 0 V. Write it all
    down. Finish with *Port power* **OFF**, then the battery back out.
+   *Lua link:* map the **AUX2** header the same way with a second pigtail (AUX2 set to **LUA**; its *Port power* ON
+   only while you find its 5V wire, which then stays unconnected), [electrical, step 6](docs/electrical.md#measure-before-you-plug-in).
 4. **Solder the pigtail to the ESP32**, battery out, pigtail unplugged from the radio:
    - use the pigtail's own thin wires (typically 28 AWG) or 26–30 AWG silicone wire, kept short but with enough slack
      to reach the mounting spot;
@@ -332,6 +477,9 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    - the optional Schottky diode goes in the 5V wire with its **band (cathode) towards the ESP32**; put heat-shrink
      over the whole diode body, not just the joints;
    - heat-shrink every joint; cut the pigtail's TX wire short and insulate its end;
+   - *Lua link (second pigtail):* GND → **GND**; RX → **1 kΩ → GPIO6** (XIAO D4); TX → **Schottky → GPIO20** (XIAO
+     D7), the diode's **band (cathode) towards the pigtail**, its other lead cut short at the GPIO20 pad; **5V: cut
+     short and insulated, never connected**; both parts at the ESP32 end under heat-shrink;
    - check again with the meter: no short between 5V and GND, and each pigtail pin reaches the right pad.
 5. **First power-up with the case still open.** XIAO: its U.FL antenna stays attached (step 1). With the radio
    **off** (battery in, *Port power* still OFF from step 3), plug in the JST-GH plug the right way round, and lay the
@@ -344,6 +492,10 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    one diode drop below the header); lower is an early warning of brownouts. A meter shows only the average: use its
    MIN-hold if it has one, or a scope. The real test is no brownout resets over a few power-ups. Anything odd:
    *Port power* OFF and investigate before going further.
+   *Lua link:* plug in the AUX2 pigtail too (AUX2 = LUA). With AUX1 *Port power* **OFF**, measure the ESP32's **3V3**
+   pin against GND: **≤ ~0.3 V** (1–2 V means the diode is missing, reversed or bridged: fix it before closing up,
+   [electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)). Then AUX1 *Port power* ON, open
+   *SYS → Tools → TimeSync*: it shows the status within a few seconds.
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−
      pads** on the underside: they are live (up to ~4.2 V from the on-board charger) whenever the board is powered,
@@ -378,7 +530,11 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 - NMEA years run 2000–2099. This build (Arduino-ESP32 2.x) uses a 32-bit `time_t`, so **any** build of it stops
   working in January 2038 (it fails safe: the year guard sends status V and the radio is left alone). Rebuild with a
   newer core before then.
-- The back-bay CRSF route is **experimental** ([docs/crsf-bay.md](docs/crsf-bay.md)).
+- The back-bay CRSF route is **experimental** ([docs/crsf-bay.md](docs/crsf-bay.md)), and has no Lua link.
+- With the Lua link, **Scan** and **Sync now** switch Wi-Fi on whenever you press them (capped power, a few
+  seconds): not in flight. Passwords typed in the tool are visible on screen (EdgeTX has no password field), and networks
+  added from the radio are stored without a test join.
+- Lua link changes made while a sync attempt runs take effect at the next attempt (`pend` in the status).
 
 ## Troubleshooting
 
@@ -393,7 +549,10 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | Portal says "The list is full" | Five networks saved: forget one on *Saved networks* first |
 | Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](#forgot-the-portal-password)); erases the portal's networks too |
 | `[portal] the stored setup password is unreadable or invalid: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
-| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
+| Can't open the portal in the radio | With the Lua link: the TimeSync tool's *Open setup portal*. Otherwise toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure AUX1's TX is **not** wired to the ESP32, and that AUX2's TX reaches it only through the Schottky (either would keep the ESP32 powered: its 3V3 must read ≤ ~0.3 V with AUX1 power off); otherwise use BOOT on the bench |
+| TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX**, AUX2 **TX** → diode → GPIO20, diode band towards the radio; not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
+| TimeSync tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
+| TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
 | GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the AUX port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it keeps until the port is set again or the radio restarts (it falls back on its own only if NMEA had already locked since the radio booted). It never sets a wrong time that way, it just gets none |
 | CRSF bay route: the *Date* sensor stops updating | Reselect the model (or restart the radio): a reply the radio received cut short can leave EdgeTX waiting for the rest of a frame ([docs/crsf-bay.md](docs/crsf-bay.md#limits-that-make-this-the-second-choice)) |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal (and hold it 10 s only for the reset) |
@@ -402,14 +561,20 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
+                  Lua link line codec + command handler,
                   Wi-Fi/NTP schedule, network list + priority + portal password (network_manager),
                   portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
-src/              Arduino firmware (Wi-Fi, NTP, portal, output task)
+src/              Arduino firmware (Wi-Fi, NTP, portal, output task, Lua link glue)
+radio/            the TimeSync Lua tool for the radio's SD card (SCRIPTS/TOOLS/TimeSync)
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
-                  radio's GPS auto-baud and rtcAdjust)
-tools/            check_nmea.py bench checker, merge_bin.sh, check_dns_override.sh, check_cxx11.sh
-docs/             electrical.md, crsf-bay.md, schematic.svg
+                  radio's GPS auto-baud and rtcAdjust); test/vectors: the Lua link's shared test
+                  vectors, also run by test/lua (run.sh: host Lua 5.3, LUA_32BITS, mocked EdgeTX API)
+                  and test/python (python3 -m unittest discover -s test/python)
+tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.py Lua-link client,
+                  merge_bin.sh, check_dns_override.sh, check_cxx11.sh
+docs/             electrical.md, lua-link.md (protocol), crsf-bay.md, schematic.svg,
+                  schematic-lua-link.svg
 ```
 
 ### Checking the DNS override
