@@ -39,7 +39,7 @@ XIAO: **attach the U.FL antenna before the first USB power-up**, flashing includ
 
 1. Copy `firmware-<env>.bin` onto the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`**.
 2. Update the radio's tool from the same release (the zip below).
-3. *SYS → Tools → TimeSync → **Update firmware***, pick the file, and keep the radio on and the tool open until it
+3. *SYS → Apps → TimeSync → **Update firmware***, pick the file, and keep the radio on and the tool open until it
    says **"Updated"** (about 4 minutes). Details: [updating the firmware from the radio]({{REPO_URL}}/blob/{{TAG}}/README.md#updating-the-firmware-from-the-radio).
 
 ## The radio's Lua tool

@@ -69,7 +69,7 @@
 
   <!-- notes -->
   <g font-size="13">
-    <text x="40" y="538" font-weight="bold">Radio: SYS → Hardware → AUX2 = LUA (Port power: leave OFF, nothing uses it). AUX1 stays GPS. Tool: SYS → Tools → TimeSync.</text>
+    <text x="40" y="538" font-weight="bold">Radio: SYS → Hardware → AUX2 = LUA (Port power: leave OFF, nothing uses it). AUX1 stays GPS. Tool: SYS → Apps → TimeSync.</text>
     <text x="40" y="562">Why the diode: the radio's TX idles high even while AUX1 power (and so the ESP32) is off. Through the diode it can only pull</text>
     <text x="40" y="580">GPIO20 low, never push current into the unpowered ESP32; GPIO20's internal pull-up makes the high level.</text>
     <text x="40" y="604">The 1 kΩs limit the current after a wiring mistake, or a bridged or reversed diode. Common GND with AUX1 (one pad is fine).</text>

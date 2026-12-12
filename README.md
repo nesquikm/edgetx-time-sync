@@ -41,9 +41,9 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
    and only corrects the clock if it is **more than 20 s off**. It adds your *Time zone* setting.
 
 **Optional: manage it from the radio.** With three more wires to the radio's AUX2 header, the **TimeSync** Lua tool
-(*SYS → Tools*) shows the sync status and the network in use, edits the saved networks (add from a scan or by name,
-reorder, forget), sets or clears the portal password, opens the setup portal, syncs now, wipes the settings, or
-installs a new ESP32 firmware from the SD card
+(*SYS → Apps*; *Tools* in EdgeTX 3.x) shows the sync status and the network in use, edits the saved networks (add
+from a scan or by name, reorder, forget), sets or clears the portal password, opens the setup portal, syncs now, wipes
+the settings, or installs a new ESP32 firmware from the SD card
 ([details](#optional-manage-it-from-the-radio-lua-link)). Without those wires everything works as described here.
 
 ### Things the EdgeTX source taught us (v2.12.6)
@@ -179,7 +179,7 @@ every push to `main` are only in the CI run's artifacts; only tagged releases ar
 | File | Use it for |
 |---|---|
 | `merged-<env>.bin` | First install over USB: flash it at **0x0** ([browser flasher](#without-a-toolchain-browser-flasher) or `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin`) |
-| `firmware-<env>.bin` | NMEA builds: [update from the radio](#updating-the-firmware-from-the-radio), copied to `/SCRIPTS/TOOLS/TimeSync/update/` on the SD card, then *SYS → Tools → TimeSync → Update firmware*. Never at 0x0 |
+| `firmware-<env>.bin` | NMEA builds: [update from the radio](#updating-the-firmware-from-the-radio), copied to `/SCRIPTS/TOOLS/TimeSync/update/` on the SD card, then *SYS → Apps → TimeSync → Update firmware*. Never at 0x0 |
 | `TimeSync-lua-<version>.zip` | The radio's tool: unzip onto the SD card's root (`SCRIPTS/TOOLS/TimeSync/*.lua` and an empty `update/` folder) |
 | `SHA256SUMS` | `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux): every line `OK` |
 
@@ -342,7 +342,7 @@ that breaks this is skipped (the USB log says so).
 ### Optional: manage it from the radio (Lua link)
 
 With the [AUX2 wiring](#optional-the-lua-link-on-aux2) and the [radio settings](#radio-settings-edgetx-212-colour-ui)
-(AUX2 = LUA, the tool on the SD card), open **SYS → Tools → TimeSync** (EdgeTX 2.12.6 or later, colour screen):
+(AUX2 = LUA, the tool on the SD card), open **SYS → Apps → TimeSync** (EdgeTX 2.12.6 or later, colour screen):
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
@@ -390,7 +390,7 @@ Not tried on hardware yet.
    starts with the bootloader and is for the browser flasher.
 2. Copy it to the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`** (create the folder; not `/FIRMWARE`, which is
    the radio's own). Update the tool's Lua files from the same commit too.
-3. *SYS → Tools → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
+3. *SYS → Apps → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
    other board, a CRSF build, a merged image or a damaged header is greyed out with the reason. Pick one: it shows
    the installed and the new version (the same version asks whether to reinstall) and the expected time.
 4. Wait **about 4 minutes** (~935 KB at ~4.1 KB/s, 🟡 modelled): a bar, the speed and the time left. *Cancel* stops
@@ -512,7 +512,7 @@ devices (✅ EdgeTX source: `companion/src/simulation/hostserialconnector.cpp`, 
 `targets/simu/opentxsimulator.cpp` installs the host driver on both AUX ports). The standalone SDL simulator has
 only a null serial driver: use Companion's. Copy `radio/SCRIPTS/` into the simulator's SD folder (profile *SD
 Structure path*), set **AUX2 = LUA** in the simulated *SYS → Hardware*, map **AUX2** to the adapter wired as in (c),
-and open *SYS → Tools → TimeSync*. (🟡 Not tried yet; `serialSetPower` doesn't exist in the simulator, and the tool
+and open *SYS → Apps → TimeSync*. (🟡 Not tried yet; `serialSetPower` doesn't exist in the simulator, and the tool
 doesn't use it.)
 
 **(e) Install day, radio side first: a fake GPS from the computer.** Before the ESP32 goes in, check the radio's
@@ -609,7 +609,7 @@ against `check_nmea.py`.)
    needn't be 0 V); then plug in the AUX2 pigtail: 3V3 should move by **less than ~50 mV**. A bigger rise (~1 V or
    more: reversed or bridged diode) means **AUX1 *Port power* ON or the radio off at once**, unplug, and fix it
    before closing up ([electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)). Then AUX1
-   *Port power* ON, open *SYS → Tools → TimeSync*: it shows the status within a few seconds.
+   *Port power* ON, open *SYS → Apps → TimeSync*: it shows the status within a few seconds.
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−
      pads** on the underside: they are live (up to ~4.2 V from the on-board charger) whenever the board is powered,
