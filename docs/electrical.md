@@ -6,6 +6,10 @@ This page explains why the wiring in the README is what it is. Every claim is la
 - 🟡 **inferred**: follows from the sources, or was seen in a photo, but has not been measured on a radio.
 - ❓ **unknown**: no source found. **Measure it yourself.**
 
+STM32H750 table numbers refer to datasheet DS12556 **Rev 8** (January 2026), section 6 "Electrical characteristics
+(rev Y)". For silicon revision V the same data is in section 7 (Tables 107, 108, 145 and 146 instead of 9, 10, 48
+and 49); the values cited here are identical in both. Table 7 (pin definitions) is common to both.
+
 > ⚠️ **Nothing in this project has been tested on a radio yet.** Before anything plugs into the radio, check every
 > pin with a multimeter, using [the procedure below](#measure-before-you-plug-in).
 
@@ -21,11 +25,11 @@ This page explains why the wiring in the README is what it is. Every claim is la
 | AUX2 is `USART3`: TX = PB10, RX = PB11. Its 5 V is switched by PC13. It exists because `BLUETOOTH` is off by default | ✅ source, 🟡 that release binaries use the defaults | same file, `AUX2_SERIAL_*`; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) |
 | Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
 | JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered | JST GH series |
-| Mainboard `TX16S-MK3_V1.4.4`: 4-pin header silkscreened `UART5` with **GND, 5V, RX, TX** | 🟡 read from the silkscreen of one V1.4.4 board; other revisions may differ | — |
-| 5-pin `USART3` header: [PR #7056](https://github.com/EdgeTX/edgetx/pull/7056) lists the signals as GND, 5V, RX, TX, CS (a signal mapping, not necessarily the physical order); one board's silkscreen reads 5V, RX, TX, GND, CS | ❓ **unclear: measure** | PR #7056 |
+| Mainboard `TX16S-MK3_V1.4.4`: 4-pin header silkscreened `UART5` with **GND, 5V, RX, TX** | 🟡 silkscreen reported on V1.4.4 boards; other revisions may differ | — |
+| 5-pin `USART3` header: [PR #7056](https://github.com/EdgeTX/edgetx/pull/7056) lists the signals as GND, 5V, RX, TX, CS (a signal mapping, not necessarily the physical order); a reported board silkscreen reads 5V, RX, TX, GND, CS | ❓ **unclear: measure** | PR #7056 |
 | The header labels `RX` and `TX` are from the **radio's** point of view (`RX` = PB5 = the radio listens) | 🟡 the usual convention, matching the firmware names | — |
 | Current available from the header's 5 V | ❓ **not published anywhere we could find** | — |
-| In `BLUETOOTH` builds the AUX2/BT connector had **no 5 V** (a module "has to be powered externally"); the same report says the AUX1 power toggle works | ✅ reported | [EdgeTX #7854](https://github.com/EdgeTX/edgetx/issues/7854), fixed by [PR #7855](https://github.com/EdgeTX/edgetx/pull/7855) (in 2.12.6) |
+| In `BLUETOOTH` builds the AUX2/BT connector had **no 5 V** (a module "has to be powered externally"); the same report says the AUX1 power toggle works | ✅ reported | [EdgeTX #7854](https://github.com/EdgeTX/edgetx/issues/7854), fixed by [PR #7855](https://github.com/EdgeTX/edgetx/pull/7855) (since 2.12.5) |
 
 ### 1.2 Wiring
 
@@ -39,12 +43,14 @@ This page explains why the wiring in the README is what it is. Every claim is la
  │          │  (optional,  ═╪═ 47 µF (optional)
  │          │  see 1.5)    │
  │          │             GND
- │ RX   ●◄──┼──────────────────────────────── GPIO21  (TX / D6)
- │ TX   ●   │  not connected
- └──────────┘
+ │ RX   ●◄──┼─────────────────────────[ 1 kΩ ]─ GPIO21  (TX / D6)
+ │ TX   ●   │  not connected            resistor at the ESP32 end,
+ └──────────┘                           under heat-shrink
 ```
 
 Only three wires are needed. The radio's TX stays unconnected because the firmware never listens to the radio.
+The RX wire carries a **1 kΩ series resistor**, soldered straight to the GPIO21 pad and covered with heat-shrink
+(why: §1.3).
 
 ### 1.3 Logic levels (both directions)
 
@@ -53,12 +59,29 @@ Only three wires are needed. The radio's TX stays unconnected because the firmwa
 | ESP32-C3 output high, V<sub>OH</sub> min | 0.8 × VDD = **2.64 V** at 3.3 V | ✅ [ESP32-C3 datasheet](https://www.espressif.com/sites/default/files/documentation/esp32-c3_datasheet_en.pdf) Table 5-4 |
 | STM32H750 input high, V<sub>IH</sub> min | 0.7 × VDD = **2.31 V** (CMOS spec) | ✅ [STM32H750VB datasheet DS12556](https://www.st.com/resource/en/datasheet/stm32h750vb.pdf) Table 48 |
 | ⇒ ESP32 TX → radio RX | 2.64 V > 2.31 V, so a **direct connection is valid**. No level shifter is needed | ✅ from the two rows above |
-| PB5, PB6, PB10, PB11, PA9 | FT (5 V tolerant) at the MCU, but only up to min(VDD + 4 V, 6 V), i.e. ~4 V with the radio off. And the radio may have parts between MCU and header: **EdgeTX itself warns "Do not exceed 3.3V on TX/RX pins!"** under every serial port. Treat the header as **3.3 V only**; this design never drives more | ✅ DS12556 Tables 7, 9; [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp) `STR_TTL_WARNING` |
+| PB5, PB6, PB10, PB11, PA9 | FT (5 V tolerant) at the MCU, but only up to min(VDD + 4 V, 6 V), i.e. ~4 V with the radio off. And the radio may have parts between MCU and header: **EdgeTX itself warns "Warning: Do not exceed 3.3V on TX/RX pins!"** under each non-USB serial port. Treat the header as **3.3 V only**; this design never drives more | ✅ DS12556 Tables 7, 9; [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp) `STR_TTL_WARNING` |
 | ESP32-C3 GPIOs | **not** 5 V tolerant (V<sub>IH</sub> max = VDD + 0.3 V) | ✅ ESP32-C3 datasheet Table 5-4 |
 | Radio TX → ESP32 | not wired. If you wire it anyway (e.g. for your own experiments), the STM32 drives 3.3 V, which is safe for the ESP32. But it idles high, so while the header's 5 V is switched off it back-powers the ESP32 through its input protection diode: that can keep the ESP32 half-alive and **defeats the power-cycle portal trick**. Another reason to leave it unconnected | 🟡 assumes the header TX is an unbuffered MCU pin |
 
-**Never** connect the header's **5V** pin to an ESP32 GPIO. Swapping the 5V and RX wires is the one mistake that
-can kill the ESP32. That is why you measure first.
+**The 1 kΩ series resistor in the RX wire.** Fit it at the ESP32 end (soldered to the GPIO21 pad, under
+heat-shrink), so that it protects whatever wire ends up on that pad. It limits the current in each of these cases:
+- **A 5V/RX mix-up** that puts the header's 5V on GPIO21. The current through the ESP32's input protection diode is
+  then about (5 − 3.6) V / 1 kΩ ≈ **1.4 mA** with the ESP32 powered, and below ~4.4 mA ((5 − 0.6) V / 1 kΩ) with it
+  unpowered, instead of whatever the 5 V rail can deliver.
+- **The ESP32 powered while the radio is off**, e.g. on USB with the Schottky fitted: GPIO21 idles at 3.3 V and
+  would otherwise drive an unpowered PB5, and any protection parts between PB5 and the header, with no limit.
+  (3.3 V is within PB5's FT rating even unpowered: DS12556 Table 9.)
+- **Back-powering**: a radio pin that drives or pulls the line high while the ESP32 is unpowered (for example the
+  radio's TX wired there by mistake) feeds the ESP32's 3.3 V rail through the same protection diode. The resistor
+  keeps that to about 2–3 mA.
+
+At 9600 baud it costs nothing. A bit lasts 104 µs. PB5 is an FT pin with at most ±250 nA input leakage (0.25 mV
+across 1 kΩ) and about 5 pF pin capacitance (✅ DS12556 Tables 7 and 48); with a few tens of pF of wire, the RC
+time constant is a few tens of ns. (🟡 Espressif publishes no injection-current limit for ESP32-C3 GPIOs; a few mA
+through the protection diode is the usual rule of thumb, not a datasheet figure.)
+
+**Never** connect the header's **5V** pin to an ESP32 GPIO. With the resistor fitted, a 5V/RX swap is
+current-limited and the ESP32 should survive it (🟡), but don't rely on that: measure first.
 
 ### 1.4 Power: supply, regulator, current
 
@@ -80,11 +103,13 @@ The firmware keeps the power demand low on purpose:
   allow about 25–35 mA for the whole board (🟡).
 - With no known network it makes a second attempt 30 s later, then gives up and stays Wi-Fi-off until the next
   power-up. A hard limit (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, so with the defaults
-  **all Wi-Fi activity ends within about 2.5 minutes of the ESP32 powering up** (plus a few seconds for a blocking
+  **all Wi-Fi activity ends within about 2.5 minutes of the ESP32 powering up** (plus up to ~10 s for a blocking
   scan to return). The setup portal, which only opens on request, is separate.
 
 The optional capacitor across 5V/GND at the ESP32 board (47 µF or less, last resort) smooths Wi-Fi current steps if
 the header's supply turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log).
+Use a ceramic X5R/X7R (10 V or more). **Never a solid tantalum**: on a rail that is switched on hard, the inrush
+surge can make one fail short. An aluminium electrolytic works too, but mind its polarity.
 Don't go bigger: it sits on a power switch that the radio toggles (PB7/PC13), so a large capacitor means a large
 inrush current, repeated three times by the portal trick. With the Schottky fitted and USB plugged in, it also sits
 on USB VBUS, where USB allows only 10 µF at attach. A brownout reset loop caused by Wi-Fi does **not** open the setup
@@ -105,7 +130,8 @@ shorted together through the cable. Either:
 1. **Unplug the ESP32 from the radio header before connecting USB** (simplest; do this on the bench), or
 2. Fit a **Schottky diode** (e.g. 1N5817, SS14, BAT60) in the 5V wire, **anode at the radio, cathode at the ESP32**,
    as drawn above. After this diode and the board's own (XIAO: polyfuse + MSK4005; SuperMini: BAT60J) the LDO
-   input is roughly 4.1–4.3 V at Wi-Fi peak current if the header gives a full 5.0 V (🟡 the header voltage and the
+   input is roughly 3.9–4.3 V at Wi-Fi peak current if the header gives a full 5.0 V: 5 V minus two diode drops of
+   about 0.3–0.5 V each at a few hundred mA, minus ~0.1 V across the XIAO's polyfuse (🟡 the header voltage and the
    on-board drops are not specified; even ~3.8 V would still clear the TLV757P's ≤ 475 mV dropout at 1 A, while
    the ME6211 has about 260 mV at 200 mA). It works, but don't add anything else in series. The diode stops USB
    from feeding the radio's 5 V rail. It does **not** stop the radio from feeding the computer's VBUS. In practice the
@@ -134,7 +160,7 @@ engineering precautions (🟡), not measured results:
 
 ### 1.8 Header 5 V switching (useful, and needed for the setup-portal trick)
 
-✅ In EdgeTX the port's power pin is driven by the *Power* setting of that serial port (`AUX_SERIAL_PWR_GPIO` PB7 for
+✅ In EdgeTX the port's power pin is driven by the *Port power* setting of that serial port (`AUX_SERIAL_PWR_GPIO` PB7 for
 AUX1, `AUX2_SERIAL_PWR_GPIO` PC13 for AUX2) through
 [`boards/generic_stm32/aux_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/aux_ports.cpp).
 In the colour UI that is the **Port power** toggle next to the port's mode (shown only for ports that have a power
@@ -160,8 +186,9 @@ See [crsf-bay.md](crsf-bay.md) for the full description. The electrical facts:
 | Bay pin order | ❓ **measure**; don't trust a generic JR-bay drawing | — |
 
 So: a **5 V buck converter** from VBAT to the ESP32's 5V pad, GND to GND, and the ESP32 GPIO21 to S.Port **through a
-1 kΩ series resistor**. The resistor limits the current if both ends ever drive the line at once. CRSF frames at
-400 kbaud last 2.5 µs per bit, which a 1 kΩ resistor with ~100 pF of line capacitance (τ ≈ 0.1 µs) passes easily.
+1 kΩ series resistor** (the same part and position as on the AUX route, §1.3). The resistor limits the current if
+both ends ever drive the line at once. CRSF at 400 kbaud has 2.5 µs per bit (8.7 µs at 115200), which a 1 kΩ
+resistor with ~100 pF of line capacitance (τ ≈ 0.1 µs) passes easily.
 The firmware runs its pin inverted with a weak pull-down while listening, matching the radio's idle-low line.
 The same USB back-feed warning applies: the buck's output lands on the ESP32's USB VBUS.
 
@@ -175,24 +202,44 @@ The riskiest moment is the radio powered with its case open: the battery is in, 
 the internal RF module and its antenna coax) is lifted. Rest the cover next to the radio without straining the
 coax, select a model with the **internal RF module off**, keep metal tools away from the board, and don't probe the
 live 1.25 mm header directly (a slipped probe can short the switched 5 V to its neighbour). Instead **plug in a
-JST-GH pigtail and measure at its loose wire ends**, which you have stripped, spread apart and kept from touching
-each other.
+JST-GH pigtail and measure at its loose wire ends**. Strip them and land each one in its own screw-terminal slot
+(or tape them apart on the bench) so that live ends can't touch each other or the board.
 
 1. **Find GND.** **Battery out** (continuity/beep mode must never be used on a powered board). Beep each pigtail wire
    against a known ground: the GND pin of the radio's battery connector, the GND pin of the USB-C socket, or a large
    ground pad. (The USB-C shell is not always tied to GND.) One wire should beep steadily: that's GND. A short
    "chirp" on another wire is a capacitor charging, not a short.
 2. **Find 5V.** Battery in, radio on, voltage mode. In *SYS → Hardware*, set the port (**AUX1** for UART5) to **GPS**
-   and switch its **Port power** ON. Measure each remaining wire against GND: one reads about 5 V. Set *Port power*
-   OFF: it should drop well below that (an unloaded, switched-off rail may float at 1–2 V instead of 0 V). This also
-   confirms the power switching that the setup-portal trick relies on.
-3. **Find TX vs RX** with the meter alone. With the port in GPS mode, the radio's **TX** pin is a push-pull UART
-   output that idles **high, about 3.3 V**. The radio's **RX** pin is an input with no pull in the MCU, so it reads
-   floating (anything, often drifting) unless the board adds a pull resistor. The silkscreen should agree. Identify
-   all four wires this way before connecting anything. The two swaps that cause damage are the header's **5V onto
-   the ESP32's GPIO** (kills the ESP32) and the ESP32's **5V pad onto the header TX** (the board's input capacitors
-   and LDO then load a push-pull STM32 pin, which is rated for only ±20 mA; DS12556 Table 10). If you are still
-   unsure, don't guess: compare with the silkscreen under a magnifier.
+   and switch its **Port power** ON. Measure each remaining wire against GND: one reads about 5 V.
+   - **Accept 4.75–5.25 V.**
+   - **Above 5.5 V, or anything near the battery voltage (7–8 V): STOP, don't connect the ESP32.** The radio has a
+     2S rail (6.6–8.4 V), and both boards pass their 5V pad to the regulator through only a diode (and, on the
+     XIAO, a polyfuse). The XIAO's
+     TLV757P is rated 5.5 V maximum input, 6.0 V absolute maximum (✅ [TI TLV757P](https://www.ti.com/product/TLV757P)
+     datasheet SBVS322C, §5.1 and §5.3).
+   - Set *Port power* OFF: it should drop well below that (an unloaded, switched-off rail may float at 1–2 V instead
+     of 0 V). This also confirms the power switching that the setup-portal trick relies on.
+   - Set *Port power* ON again, then **switch the radio off** and measure again; then plug a charger into the radio's
+     USB-C (radio still off) and measure once more. Both should read near 0 V (🟡 expected, not yet measured on a
+     radio). If 5V stays up, the ESP32 would stay powered, and drain the battery, while the radio is off.
+3. **Find TX vs RX.** With the port in GPS mode, EdgeTX sets up both pins as UART pins
+   (`ETX_Dir_TX_RX` in [`serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/serial.cpp)) and
+   `gpio_init_af()` clears the MCU's pull-up/pull-down
+   ([`stm32_gpio.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/common/arm/stm32/stm32_gpio.cpp)).
+   So the radio's **TX** pin is a push-pull UART output that idles **high, about 3.3 V**, and the radio's **RX** pin
+   is an input with no pull in the MCU: it reads floating (anything, often drifting), or ~3.3 V if the board adds a
+   pull-up, in which case both pins look the same on the meter. To tell them apart, **put a 10 kΩ resistor from each
+   candidate wire to GND** in turn and measure again:
+   - the push-pull **TX** stays at ~3.3 V;
+   - an **RX** with a board pull-up drops to 1.65 V or less (assuming the pull-up is 10 kΩ or more);
+   - a floating **RX** goes to ~0 V.
+
+   The silkscreen should agree. Identify all four wires this way before connecting anything. The two swaps that
+   cause damage are the header's **5V onto the ESP32's GPIO** (current-limited by the 1 kΩ resistor, but don't test
+   it) and the ESP32's **5V pad onto the header TX** (the board's input capacitors and LDO then load a push-pull
+   STM32 pin, which is specified for at most 20 mA sourced, and then only with a relaxed V<sub>OH</sub>: DS12556
+   "Output driving current" and Table 49; Table 10 gives 20 mA per pin as the absolute-maximum *sink* current). If
+   you are still unsure, don't guess: compare with the silkscreen under a magnifier.
 4. **Pigtail wire colours mean nothing.** Write down which colour is GND, 5V, RX and TX on *your* pigtail.
-5. **Then solder** per §1.2 (battery out), and before the first power-up check that the ESP32's 5V and GND are not shorted
-   (no steady beep between them).
+5. **Then solder** per §1.2 (battery out), with the 1 kΩ resistor at the GPIO21 pad, and before the first power-up
+   check that the ESP32's 5V and GND are not shorted (no steady beep between them).
