@@ -88,11 +88,14 @@
 // Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
 // descriptor (docs/lua-link.md §7.1). Bump on a release.
 #ifndef TSYNC_FW_VERSION
-#define TSYNC_FW_VERSION "1.1.0"
+#define TSYNC_FW_VERSION "0.1.0"
 #endif
-// The full version: plus "+<commit>" when the build defines TSYNC_FW_REV (7
-// lowercase hex digits, set by tools/fw_version.py from git; a build without
-// git just has the semver).
+// The full version: plus "+<commit>" when the build defines TSYNC_FW_REV
+// (set by tools/fw_version.py from git: the 7-digit short hash, followed by
+// "-dirty" when the work tree had uncommitted changes, e.g.
+// "0.1.0+1a2b3c4-dirty"; a build without git just has the semver). At most
+// 32 characters of 0x21..0x7E except '*' (a link field and the image
+// descriptor's version; main.cpp checks the length).
 #ifdef TSYNC_FW_REV
 #define TSYNC_FW_VERSION_FULL TSYNC_FW_VERSION "+" TSYNC_FW_REV
 #else
