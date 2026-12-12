@@ -1027,6 +1027,7 @@ do -- the page: UINFO, the list with verdicts, mismatches greyed and not selecta
   check(sm and sm.cur.color == 11, "update: the SuperMini image greyed with the reason")
   check(U.find("button", "firmware-supermini") == nil, "update: a mismatch is not selectable")
   check(U.find("label", "merged-xiao_esp32c3.bin: not a TimeSync app image (merged-*.bin"), "update: merged explained")
+  check(not has(s, "more files not shown"), "update: all files shown")
   eq(U.F.open_handles, 0, "update: files closed after listing")
   -- the confirm: old -> new, duration, keep on; cancel sends nothing
   U.press("firmware-xiao_esp32c3.bin: 2.0.0")
@@ -1045,8 +1046,9 @@ do -- the page: UINFO, the list with verdicts, mismatches greyed and not selecta
   U.close_modal("cancel")
   -- go: progress page, nothing else sent meanwhile
   U.press("firmware-xiao_esp32c3.bin: 2.0.0")
+  local uinfo_id = tonumber(string.sub(U.tx[#U.tx], 5, 8), 16)
   U.close_modal("confirm")
-  local n0 = #U.esp.log
+  local n0, tx0 = #U.esp.log, #U.tx
   U.tick(1)
   eq(U.roots[1].cur.subtitle, "Updating the ESP32 firmware", "update: progress page")
   check(has(U.screen_text(), "Installing 2.0.0 (now 1.0.0)"), "update: what is installed")
@@ -1058,8 +1060,21 @@ do -- the page: UINFO, the list with verdicts, mismatches greyed and not selecta
   for _, o in ipairs(U.shown("rectangle")) do if o.p.filled then fill = o end end
   check(fill ~= nil, "update: a progress bar")
   check(U.find("button", "Cancel") ~= nil, "update: Cancel shown while sending")
+  eq(tonumber(string.sub(U.tx[tx0 + 1], 5, 8), 16), L.next_id(uinfo_id), "update: UBEGIN's id follows the client's")
+  -- after UAPPLY: no Cancel any more, the keep-open note instead
+  local seen_apply
+  for _ = 1, 60 do
+    U.tick(1)
+    if has(U.screen_text(), "Keep this tool open until it shows the new version") then
+      seen_apply = true
+      check(U.find("button", "Cancel") == nil, "update: no Cancel after UAPPLY")
+      break
+    end
+  end
+  check(seen_apply, "update: the keep-open note after UAPPLY")
   U.tick(60)
   check(has(U.screen_text(), "Updated: 1.0.0 -> 2.0.0"), "update: result shown")
+  eq(U.find("label", "Updated: 1.0.0 -> 2.0.0").cur.color, 1, "update: success in the normal colour")
   eq(U.esp.received, NEWIMG, "update: the ESP32 got the file byte for byte")
   eq(U.esp.activated, "2.0.0", "update: activated")
   eq(log_since(U, n0, "^STATUS"), 0, "update: no STATUS while updating")
@@ -1069,11 +1084,11 @@ do -- the page: UINFO, the list with verdicts, mismatches greyed and not selecta
   eq(U.F.open_handles, 0, "update: file closed")
   -- ids go on after the transfer: the client's next request has a fresh id
   local last_id = tonumber(string.sub(U.tx[#U.tx], 5, 8), 16)
+  local ntx = #U.tx
   U.press("Done")
   U.tick(50)
   eq(U.roots[1].cur.subtitle, "ESP32 firmware 2.0.0 (XIAO)", "update: HELLO again: the new version on Status")
-  local after = tonumber(string.sub(U.tx[#U.tx], 5, 8), 16)
-  check(after ~= last_id, "update: the client goes on with new ids")
+  eq(tonumber(string.sub(U.tx[ntx + 1], 5, 8), 16), L.next_id(last_id), "update: the client goes on with the next id")
   check(U.all_runs_zero(), "update: run() returned 0")
   count("ui: update")
 end
@@ -1082,7 +1097,9 @@ do -- cancel: inline question (no modal: the transfer goes on), UABORT, nothing 
   local U = upd_world({ files = { [FOLDER .. "firmware-xiao_esp32c3.bin"] = C.make_image({ size = 60000, version = "2.0.0" }) } })
   U.press("Update firmware") U.tick(3)
   U.press("firmware-xiao_esp32c3.bin: 2.0.0") U.close_modal("confirm")
-  U.tick(4)
+  U.tick(25)
+  local pt = U.screen_text()
+  check(has(pt, " KB/s, about ") and has(pt, " left"), "progress: rate and time left (" .. pt .. ")")
   U.press("Cancel")
   U.tick(1)
   check(U.modal() == nil, "cancel: asked inline, not in a modal")
@@ -1096,12 +1113,17 @@ do -- cancel: inline question (no modal: the transfer goes on), UABORT, nothing 
   U.back() U.tick(1)
   eq(U.roots[1].cur.subtitle, "Updating the ESP32 firmware", "cancel: back doesn't leave while updating")
   check(has(U.screen_text(), "Cancel the update?"), "cancel: back asks to cancel")
+  U.esp.drop = 1 -- the UABORT reply is lost: the tool waits for it a while
   U.press("Yes, cancel")
-  U.tick(5)
-  eq(U.sent("^UABORT"), 1, "cancel: UABORT sent")
+  U.tick(2)
+  check(has(U.screen_text(), "Stopping..."), "cancel: stopping")
+  check(U.find("button", "Cancel") == nil, "cancel: no Cancel while stopping")
+  U.tick(30)
+  eq(U.sent("^UABORT"), 2, "cancel: UABORT sent (and re-sent after its lost reply)")
   eq(U.esp.sess, nil, "cancel: session discarded")
   eq(U.esp.activated, nil, "cancel: nothing activated")
   check(has(U.screen_text(), "Cancelled"), "cancel: result shown")
+  eq(U.find("label", "Cancelled").cur.color, 10, "cancel: result in the warning colour")
   local udata = U.sent("^UDATA")
   U.tick(20)
   eq(U.sent("^UDATA"), udata, "cancel: no more data")
@@ -1122,6 +1144,15 @@ do -- BUSY: retried, said on screen
   U.tick(150)
   check(has(U.screen_text(), "Updated: 1.0.0 -> 2.0.0"), "busy: then updated")
   eq(U.sent("^UBEGIN"), 3, "busy: UBEGIN retried")
+  -- a question left open when the transfer ends goes away
+  U.back() U.tick(2)
+  U.press("Update firmware") U.tick(3)
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0") U.close_modal("confirm")
+  U.tick(2)
+  U.press("Cancel")
+  U.tick(80)
+  check(has(U.screen_text(), "Updated: 2.0.0 -> 2.0.0"), "open question: the transfer ended")
+  check(not has(U.screen_text(), "Cancel the update?"), "open question: gone at the end")
   count("ui: update")
 end
 
@@ -1153,7 +1184,7 @@ do -- too old, no slot, no answer, empty and missing folder, missing update.lua
   U.esp.max = 1310720
   U.esp.online = false
   U.press("Reload") U.tick(70)
-  check(has(U.screen_text(), "No answer from the ESP32"), "no answer")
+  check(has(U.screen_text(), "No answer from the ESP32. Check the Status page's hints."), "no answer")
   U.esp.online = true
   U.press("Reload") U.tick(3)
   check(U.find("button", "firmware-xiao_esp32c3.bin: 2.0.0"), "reload: list again")
@@ -1170,9 +1201,16 @@ do -- too old, no slot, no answer, empty and missing folder, missing update.lua
     "missing folder: path shown")
   local N2 = upd_world({ no_update = true })
   N2.press("Update firmware") N2.tick(3)
-  check(has(N2.screen_text(), "Can't load /SCRIPTS/TOOLS/TimeSync/update.lua"), "missing update.lua: explained")
+  check(has(N2.screen_text(), "Can't load /SCRIPTS/TOOLS/TimeSync/update.lua: loadScript"), "missing update.lua: explained")
+  check(has(N2.screen_text(), "File not found"), "missing update.lua: the reason")
   N2.back() N2.tick(3)
   check(has(N2.screen_text(), "Clock: synced"), "missing update.lua: the rest works")
+  -- more files than listed
+  local many = {}
+  for i = 1, UPD.MAX_FILES + 2 do many[FOLDER .. string.format("f%02d.bin", i)] = "x" end
+  local M3 = upd_world({ files = many })
+  M3.press("Update firmware") M3.tick(3)
+  check(has(M3.screen_text(), "(2 more files not shown)"), "many files: the rest counted")
   -- a rolled-back update is mentioned
   local R2 = upd_world()
   R2.esp.boot = "RB"

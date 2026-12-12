@@ -720,7 +720,7 @@ local function ask_uinfo()
   local gen = S.gen
   S.upd = { state = "asking" }
   send("UINFO", {}, function(res)
-    if gen ~= S.gen or S.screen ~= "update" then return end
+    if gen ~= S.gen then return end -- the page was left meanwhile
     local u = S.upd
     if res.ok == "1" then
       u.info = res
@@ -740,8 +740,8 @@ local function xfer_active() return S.xfer ~= nil and S.xfer.busy() end
 
 local function start_update(v)
   local info = S.upd and S.upd.info
-  if not info or xfer_active() then return end
-  client.cancel_all() -- nothing else may use the line now
+  if not info then return end
+  client.cancel_all() -- nothing else may use the line now (nothing is in flight here anyway)
   S.xfer = upd.new_transfer({
     link = link, fs = the_fs(), file = v, old = info.fw, id = client.id,
     port = { read = function() return serialRead() end, write = function(s) serialWrite(s) end, time = getTime },
