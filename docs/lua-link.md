@@ -79,7 +79,9 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 ### What the ESP32 does with a line
 
 1. A line that doesn't start with `TS`, a digit and a space, or that is longer than 240 bytes, is **ignored**
-   (noise; e.g. a boot log). No reply.
+   (noise; e.g. a boot log). No reply. So is a line whose bytes stop for **1 s** or more before its LF: the bytes
+   after the gap start a new line. A sender writes each line in one go, and a client re-sends the whole line after
+   1 s without a reply anyway.
 2. A line in that shape whose id isn't 4 hex digits is ignored. No reply.
 3. A CRC that doesn't match: `ER CRC`.
 4. Version other than `1` (CRC correct): `ER VERSION 1`.
