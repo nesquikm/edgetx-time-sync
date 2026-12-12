@@ -19,6 +19,9 @@ constexpr size_t kMaxReplyLine = 200;    // bytes, including the LF
 constexpr size_t kMaxRequestFields = 4;  // after the command word
 constexpr size_t kMaxReplyFields = 12;   // after OK / ER
 constexpr size_t kMaxField = 128;        // bytes
+// The one longer field: UDATA's data (field 1 of a request whose word is
+// UDATA), 156 bytes as base64 (docs/lua-link.md §7.2).
+constexpr size_t kMaxDataField = 208;
 constexpr size_t kMaxWord = 8;           // command letters
 
 // CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, not reflected, no final XOR.
@@ -33,6 +36,11 @@ size_t encodeText(const uint8_t* text, size_t len, char* out, size_t cap);
 bool decodeText(const char* field, size_t flen, uint8_t* out, size_t cap, size_t* len);
 // Decimal, optional '-', no leading zeros, no "-0", within [min, max].
 bool decodeInt(const char* field, size_t flen, int32_t min, int32_t max, int32_t* value);
+// Field -> bytes, strict base64 (RFC 4648 alphabet A-Z a-z 0-9 + /): a
+// length that is a multiple of 4, '=' only as the last one or two
+// characters, the unused bits of the last group zero (one encoding per byte
+// string). False (and *len = 0) if malformed or longer than cap bytes.
+bool decodeBase64(const char* field, size_t flen, uint8_t* out, size_t cap, size_t* len);
 
 // Collects the UART byte stream into lines. LF or CR ends a line; empty lines
 // are skipped; a line longer than the buffer is dropped whole (up to the next
@@ -84,7 +92,8 @@ struct Frame {
 };
 
 // Parses one line WITHOUT its LF (the bytes stay where they are; Frame points
-// into them). maxLine counts the LF (kMaxRequestLine / kMaxReplyLine);
+// into them). Fields are 1..kMaxField bytes, except UDATA's data field
+// (1..kMaxDataField). maxLine counts the LF (kMaxRequestLine / kMaxReplyLine);
 // maxFields is kMaxRequestFields / kMaxReplyFields. For BadCrc, BadVersion and
 // BadFormat, f.id holds the id to echo.
 Parse parseLine(const char* line, size_t len, size_t maxLine, size_t maxFields, Frame& f);

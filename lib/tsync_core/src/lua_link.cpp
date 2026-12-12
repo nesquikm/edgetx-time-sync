@@ -92,6 +92,49 @@ bool decodeInt(const char* field, size_t flen, int32_t min, int32_t max, int32_t
   return true;
 }
 
+namespace {
+
+// Base64 digit value, or -1 (also for '=').
+int b64Value(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+}  // namespace
+
+bool decodeBase64(const char* field, size_t flen, uint8_t* out, size_t cap, size_t* len) {
+  *len = 0;
+  if (flen % 4 != 0) return false;
+  size_t pad = 0;
+  if (flen > 0 && field[flen - 1] == '=') pad = field[flen - 2] == '=' ? 2 : 1;
+  const size_t n = flen / 4 * 3 - pad;
+  if (n > cap) return false;
+  size_t o = 0;
+  for (size_t i = 0; i < flen; i += 4) {
+    const bool lastGroup = i + 4 == flen;
+    const size_t digits = lastGroup ? 4 - pad : 4;
+    uint32_t v = 0;
+    for (size_t k = 0; k < 4; ++k) {
+      int d = 0;
+      if (k < digits) {
+        d = b64Value(field[i + k]);
+        if (d < 0) return false;
+      }
+      v = (v << 6) | static_cast<uint32_t>(d);
+    }
+    // Unused bits of a padded group must be zero: 4 bits for "xx==", 2 for "xxx=".
+    if (lastGroup && pad > 0 && (v & (pad == 2 ? 0xFFFFu : 0xFFu)) != 0) return false;
+    const size_t bytes = 3 - (lastGroup ? pad : 0);
+    for (size_t k = 0; k < bytes; ++k) out[o++] = static_cast<uint8_t>(v >> (16 - 8 * k));
+  }
+  *len = o;
+  return true;
+}
+
 bool LineReader::push(uint8_t byte) {
   if (complete_) {
     len_ = 0;
@@ -148,7 +191,9 @@ Parse parseLine(const char* line, size_t len, size_t maxLine, size_t maxFields, 
       ++i;
     }
     const size_t tlen = i - start;
-    if (tlen == 0 || tlen > kMaxField) return Parse::BadFormat;
+    // Only UDATA's data field (token 2 of a request) may be longer.
+    const bool data = n == 2 && f.wordLen == 5 && memcmp(f.word, "UDATA", 5) == 0;
+    if (tlen == 0 || tlen > (data ? kMaxDataField : kMaxField)) return Parse::BadFormat;
     if (n == 0) {
       if (tlen > kMaxWord) return Parse::BadFormat;
       for (size_t k = start; k < i; ++k) {
