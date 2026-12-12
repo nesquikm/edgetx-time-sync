@@ -18,6 +18,12 @@
 //     first, or the BOOT reset clears everything.
 //   - a stored password that fails validation, or storage that can't be
 //     read: the portal refuses to open (fail closed); wipe() recovers.
+//   - a password that was set but is gone: the portal refuses to open too.
+//     Storage may drop a damaged entry silently (the ESP-IDF NVS erases an
+//     entry whose CRC fails), which would otherwise look like "never set"
+//     and reopen first setup. So a separate marker records "a password was
+//     set"; only clearPortalPassword() and wipe() remove it. A password
+//     found without the marker (stored by an older firmware) gets it.
 // A list stored by a newer firmware (an unknown format version) is not used
 // and not overwritten: every list change is refused (Unavailable) except
 // forgetAll() and wipe(), so going back to an older firmware and forward
@@ -48,11 +54,17 @@ class NetStore {
   virtual Read loadPortalPassword(char* out, size_t cap) = 0;
   virtual bool savePortalPassword(const char* pw) = 0;
   virtual bool clearPortalPassword() = 0;
+  // The "a portal password was set" marker (Ok = set). The defaults are a
+  // store without one: then a lost password reads as never set.
+  virtual Read loadPwMarker() { return Read::Absent; }
+  virtual bool setPwMarker() { return true; }
+  virtual bool clearPwMarker() { return true; }
   // "The Wi-Fi driver's single network was imported (or deliberately
   // dropped)": survives wipe(), so a wiped list is never refilled from it.
   virtual bool migrated() = 0;
   virtual bool setMigrated() = 0;
-  // Erases the list and the portal password (not the migrated flag).
+  // Erases the list, the portal password and its marker (not the migrated
+  // flag).
   virtual bool wipe() = 0;
 };
 

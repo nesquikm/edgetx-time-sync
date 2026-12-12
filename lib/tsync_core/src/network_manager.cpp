@@ -107,6 +107,21 @@ NetBlobStatus NetworkManager::load(bool* unavailable) {
       unavailable_ = true;
       break;
   }
+  switch (store_.loadPwMarker()) {
+    case NetStore::Read::Ok:
+      // Set once, and the password is gone: lost, not "never set".
+      if (pw_ == Pw::Absent) pw_ = Pw::Unreadable;
+      break;
+    case NetStore::Read::Absent:
+      // Stored by a firmware without the marker: add it (if that fails,
+      // the next boot tries again).
+      if (pw_ == Pw::Valid || pw_ == Pw::Invalid) store_.setPwMarker();
+      break;
+    case NetStore::Read::Error:
+      // Can't tell "never set" from "lost": fail closed.
+      if (pw_ == Pw::Absent) pw_ = Pw::Unreadable;
+      break;
+  }
   if (pw_ != Pw::Valid) memset(stored_, 0, sizeof stored_);
   if (unavailable != nullptr) *unavailable = unavailable_;
   return st;
@@ -184,8 +199,9 @@ NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const c
   // point open next time.
   if (firstSetup && !store_.savePortalPassword(pw)) return NetResult::StoreFailed;
   if (storeList(next) != NetResult::Ok) {
-    // Back to "nothing changed". If even that fails, the password IS in
-    // flash: use it from now on rather than believe the AP is still open.
+    // Back to "nothing changed" (the marker isn't set yet). If even that
+    // fails, the password IS in flash: use it from now on rather than
+    // believe the AP is still open (the next load() marks it).
     if (firstSetup && !store_.clearPortalPassword()) {
       memcpy(stored_, pw, pwLen + 1);
       pw_ = Pw::Valid;
@@ -193,6 +209,7 @@ NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const c
     return NetResult::StoreFailed;
   }
   if (firstSetup) {
+    store_.setPwMarker();  // as in setPortalPassword
     memcpy(stored_, pw, pwLen + 1);
     pw_ = Pw::Valid;
   }
@@ -264,8 +281,14 @@ NetResult NetworkManager::setPortalPassword(const char* a, size_t alen, const ch
   char pw[kPortalPwMax + 1];
   memcpy(pw, a, alen);
   pw[alen] = 0;
-  if (!store_.savePortalPassword(pw)) return NetResult::StoreFailed;
-  memcpy(stored_, pw, alen + 1);
+  const bool saved = store_.savePortalPassword(pw);
+  memset(pw, 0, sizeof pw);
+  if (!saved) return NetResult::StoreFailed;
+  // After the password: a marker without it would refuse the portal. If
+  // this fails, the next load() adds it.
+  store_.setPwMarker();
+  memcpy(stored_, a, alen);
+  stored_[alen] = 0;
   pw_ = Pw::Valid;
   return NetResult::Ok;
 }
@@ -273,7 +296,9 @@ NetResult NetworkManager::setPortalPassword(const char* a, size_t alen, const ch
 NetResult NetworkManager::clearPortalPassword() {
   if (compiled_ != nullptr) return NetResult::PortalPwFixed;
   if (unavailable_) return NetResult::Unavailable;  // fail closed: only wipe() reopens
-  if (!store_.clearPortalPassword()) return NetResult::StoreFailed;
+  // The marker first: if the password then stays, it is simply still set
+  // (and the next load() marks it again).
+  if (!store_.clearPwMarker() || !store_.clearPortalPassword()) return NetResult::StoreFailed;
   memset(stored_, 0, sizeof stored_);
   pw_ = Pw::Absent;
   return NetResult::Ok;

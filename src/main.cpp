@@ -81,7 +81,8 @@ volatile bool g_linkScanning = false;  // Wi-Fi on for a Lua-link scan
 
 // ------------------------------------------------------- saved networks --
 // The portal's list and password live in NVS namespace "tsync_net" (list
-// blob "nets", password "ppw"); the "imported the old driver network" flag
+// blob "nets", password "ppw", its "a password was set" marker "pwset"; see
+// network_manager.h); the "imported the old driver network" flag
 // in "tsync" ("netmig"), so the BOOT recovery doesn't erase it. The Wi-Fi
 // driver itself keeps no network in flash any more: WiFi.persistent(false)
 // everywhere, and any network found there is imported once, then erased.
@@ -95,7 +96,10 @@ class PrefsNetStore : public tsync::NetStore {
   Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
     if (!netOk_) return Read::Error;
     if (!net_.isKey("nets")) return Read::Absent;
+    // 0 is a read error (Preferences returns 0 for one; a list is never
+    // stored empty), not an empty list.
     const size_t n = net_.getBytesLength("nets");
+    if (n == 0) return Read::Error;
     *len = n;
     if (n > cap) return Read::Ok;  // too long to be valid: the manager rejects it unread
     return net_.getBytes("nets", buf, cap) == n ? Read::Ok : Read::Error;
@@ -112,9 +116,16 @@ class PrefsNetStore : public tsync::NetStore {
     return netOk_ && net_.putString("ppw", pw) == strlen(pw);
   }
   bool clearPortalPassword() override { return netOk_ && (!net_.isKey("ppw") || net_.remove("ppw")); }
+  Read loadPwMarker() override {
+    if (!netOk_) return Read::Error;
+    if (!net_.isKey("pwset")) return Read::Absent;
+    return net_.getUChar("pwset", 0) == 1 ? Read::Ok : Read::Error;
+  }
+  bool setPwMarker() override { return netOk_ && net_.putUChar("pwset", 1) == 1; }
+  bool clearPwMarker() override { return netOk_ && (!net_.isKey("pwset") || net_.remove("pwset")); }
   bool migrated() override { return flagsOk_ && flags_.getBool("netmig", false); }
   bool setMigrated() override { return flagsOk_ && flags_.putBool("netmig", true) == 1; }
-  bool wipe() override { return netOk_ && net_.clear(); }
+  bool wipe() override { return netOk_ && net_.clear(); }  // the marker too
 
  private:
   Preferences net_, flags_;
@@ -1278,7 +1289,7 @@ void runPortal() {
   if (!portalGuardHolds()) return;
   const tsync::PortalAuth auth = g_nets.portalAuth();
   if (auth == tsync::PortalAuth::Refuse) {
-    LOG("[portal] the stored setup password is unreadable or invalid: portal disabled (reset: hold BOOT for "
+    LOG("[portal] the stored setup password is unreadable, invalid or lost: portal disabled (reset: hold BOOT for "
         "%u s within %u s of power-up)\n",
         TSYNC_BOOT_WIPE_HOLD_MS / 1000, TSYNC_BOOT_BUTTON_WINDOW_MS / 1000);
     return;

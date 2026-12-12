@@ -33,11 +33,13 @@ class FakeStore : public NetStore {
   bool hasPw = false;
   std::string pw;
   bool migratedFlag = false;
+  bool marker = false;  // "a password was set"
 
   // Knobs.
   bool listReadError = false;
   bool pwReadError = false;
-  FailKnob saveListFail, savePwFail, clearPwFail, setMigratedFail, wipeFail;
+  bool markerReadError = false;
+  FailKnob saveListFail, savePwFail, clearPwFail, setMigratedFail, wipeFail, setMarkerFail, clearMarkerFail;
 
   // Every successful write, in order.
   std::vector<std::string> log;
@@ -79,6 +81,22 @@ class FakeStore : public NetStore {
     note("clearPw");
     return true;
   }
+  Read loadPwMarker() override {
+    if (markerReadError) return Read::Error;
+    return marker ? Read::Ok : Read::Absent;
+  }
+  bool setPwMarker() override {
+    if (setMarkerFail.fails()) return false;
+    marker = true;
+    note("setMarker");
+    return true;
+  }
+  bool clearPwMarker() override {
+    if (clearMarkerFail.fails()) return false;
+    marker = false;
+    note("clearMarker");
+    return true;
+  }
   bool migrated() override { return migratedFlag; }
   bool setMigrated() override {
     if (setMigratedFail.fails()) return false;
@@ -92,6 +110,7 @@ class FakeStore : public NetStore {
     listBlob.clear();
     hasPw = false;
     pw.clear();
+    marker = false;
     note("wipe");
     return true;
   }
@@ -100,6 +119,7 @@ class FakeStore : public NetStore {
   void putPassword(const char* p) {
     hasPw = true;
     pw = p;
+    marker = true;
   }
   void putList(const NetworkList& l) {
     uint8_t buf[kNetBlobMax];
@@ -356,6 +376,163 @@ static void test_load_password_limits_accepted() {
   }
 }
 
+// ---------------------------------------------------------------- the "password set" marker
+
+// The storage dropped a damaged password: the marker says it existed, so the
+// portal stays shut instead of reopening first setup.
+static void test_marker_without_password_refuses() {
+  storedWith(2);
+  store->hasPw = false;
+  store->pw.clear();
+  NetworkManager m(*store, nullptr);
+  bool unavailable = true;
+  m.load(&unavailable);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_NULL(m.apPassword());
+  // The list itself was read fine: the trusted channels (the Lua link) may
+  // still change it, and set a new password, which recovers.
+  TEST_ASSERT_FALSE(unavailable);
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Added);
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+}
+
+static void test_marker_unreadable_without_password_refuses() {
+  store->markerReadError = true;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  // With the password there, it is used.
+  freshStore();
+  store->putPassword(kPortalPw);
+  store->markerReadError = true;
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::Stored);
+}
+
+// A password stored by an older firmware (no marker) gets one at load.
+static void test_marker_added_to_old_password() {
+  store->putPassword(kPortalPw);
+  store->marker = false;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_TRUE(store->marker);
+  // An invalid one too (it refuses either way; gone later, still refused).
+  freshStore();
+  store->putPassword("short");
+  store->marker = false;
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(store->marker);
+  // Nothing stored: no marker.
+  freshStore();
+  NetworkManager m3(*store, nullptr);
+  m3.load();
+  TEST_ASSERT_FALSE(store->marker);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  // The marker write fails: still Stored, retried at the next load.
+  freshStore();
+  store->putPassword(kPortalPw);
+  store->marker = false;
+  store->setMarkerFail.failOn = 1;
+  NetworkManager m4(*store, nullptr);
+  m4.load();
+  TEST_ASSERT_TRUE(m4.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_FALSE(store->marker);
+  m4.load();
+  TEST_ASSERT_TRUE(store->marker);
+}
+
+static void test_marker_set_with_password() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Ok);
+  TEST_ASSERT_TRUE(store->marker);
+  TEST_ASSERT_EQUAL_STRING("savePw", store->log[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("setMarker", store->log[1].c_str());
+  // The password write fails: no marker either (that would refuse the portal).
+  freshStore();
+  store->savePwFail.failOn = 1;
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::StoreFailed);
+  TEST_ASSERT_FALSE(store->marker);
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::OpenFirstSetup);
+  // The marker write fails: the password is set all the same.
+  freshStore();
+  store->setMarkerFail.failOn = 1;
+  NetworkManager m3(*store, nullptr);
+  m3.load();
+  TEST_ASSERT_TRUE(m3.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m3.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_FALSE(store->marker);
+}
+
+static void test_marker_cleared_by_clear_and_wipe() {
+  store->putPassword(kPortalPw);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->resetLog();
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::Ok);
+  TEST_ASSERT_FALSE(store->marker);
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_EQUAL_STRING("clearMarker", store->log[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("clearPw", store->log[1].c_str());
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::OpenFirstSetup);
+  // Wipe.
+  freshStore();
+  store->putPassword(kPortalPw);
+  NetworkManager m3(*store, nullptr);
+  m3.load();
+  TEST_ASSERT_TRUE(m3.wipe() == NetResult::Ok);
+  TEST_ASSERT_FALSE(store->marker);
+  NetworkManager m4(*store, nullptr);
+  m4.load();
+  TEST_ASSERT_TRUE(m4.portalAuth() == PortalAuth::OpenFirstSetup);
+}
+
+// Clearing fails half-way: never "marker without password" from it.
+static void test_marker_clear_failures() {
+  store->putPassword(kPortalPw);
+  store->clearMarkerFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(store->marker);
+  TEST_ASSERT_TRUE(store->hasPw);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  // The marker went, the password stayed: still set (the next load marks it).
+  freshStore();
+  store->putPassword(kPortalPw);
+  store->clearPwFail.failOn = 1;
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.clearPortalPassword() == NetResult::StoreFailed);
+  TEST_ASSERT_FALSE(store->marker);
+  TEST_ASSERT_TRUE(store->hasPw);
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::Stored);
+  NetworkManager m3(*store, nullptr);
+  m3.load();
+  TEST_ASSERT_TRUE(m3.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_TRUE(store->marker);
+}
+
+// First setup's rollback (the list write failed) leaves no marker.
+static void test_marker_not_set_on_failed_first_setup() {
+  store->saveListFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::StoreFailed);
+  TEST_ASSERT_FALSE(store->marker);
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::OpenFirstSetup);
+}
+
 // ---------------------------------------------------------------- TOFU
 
 static void test_first_setup_requires_portal_password() {
@@ -390,9 +567,11 @@ static void test_first_setup_commit_stores_password_before_list() {
   NetworkManager m(*store, nullptr);
   m.load();
   TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::Added);
-  TEST_ASSERT_EQUAL_UINT(2, store->log.size());
+  TEST_ASSERT_EQUAL_UINT(3, store->log.size());
   TEST_ASSERT_EQUAL_STRING("savePw", store->log[0].c_str());
   TEST_ASSERT_EQUAL_STRING("saveList", store->log[1].c_str());
+  TEST_ASSERT_EQUAL_STRING("setMarker", store->log[2].c_str());
+  TEST_ASSERT_TRUE(store->marker);
   TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
   TEST_ASSERT_EQUAL_STRING(kPortalPw, m.apPassword());
   TEST_ASSERT_EQUAL_UINT(1, m.list().size());
@@ -433,6 +612,7 @@ void listWithoutPassword(size_t n) {
   storedWith(n);
   store->hasPw = false;
   store->pw.clear();
+  store->marker = false;
 }
 
 // First setup only adds: a saved SSID is refused, but only at commit (after
@@ -1038,6 +1218,13 @@ int main() {
   RUN_TEST(test_load_password_error_refuses);
   RUN_TEST(test_load_invalid_stored_password_refuses);
   RUN_TEST(test_load_password_limits_accepted);
+  RUN_TEST(test_marker_without_password_refuses);
+  RUN_TEST(test_marker_unreadable_without_password_refuses);
+  RUN_TEST(test_marker_added_to_old_password);
+  RUN_TEST(test_marker_set_with_password);
+  RUN_TEST(test_marker_cleared_by_clear_and_wipe);
+  RUN_TEST(test_marker_clear_failures);
+  RUN_TEST(test_marker_not_set_on_failed_first_setup);
   RUN_TEST(test_first_setup_requires_portal_password);
   RUN_TEST(test_first_setup_portal_password_rules);
   RUN_TEST(test_first_setup_commit_stores_password_before_list);
