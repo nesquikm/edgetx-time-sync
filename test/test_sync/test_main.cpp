@@ -3,6 +3,7 @@
 // one join per attempt (no rescans), and the periodic re-sync.
 #include <unity.h>
 
+#include <initializer_list>
 #include <vector>
 
 #include "wifi_sync.h"
@@ -193,13 +194,15 @@ static void test_ntp_timeout_then_retry_succeeds() {
 static void test_millis_wrap() {
   // Same as the no-network case, but millis() overflows in the middle.
   FakeHal h;
-  h.now = 0xFFFFFFFFu - 40000u;
+  const uint32_t start = 0xFFFFFFFFu - 40000u;
+  h.now = start;
   h.joinBlocksMs = 4000;
   SyncMachine m(h, kDefaults);
   m.begin(true);
   run(m, h, 400000);
   TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
   TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL_UINT32(start, h.joinTimes[0]);
   TEST_ASSERT_EQUAL_UINT32(55000, h.joinTimes[1] - h.joinTimes[0]);
   // And a success across the wrap.
   FakeHal g;
@@ -318,6 +321,58 @@ static void test_no_attempt_after_a_stall_past_the_window() {
   TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
 }
 
+// Connected late in the connect budget: the NTP timeout counts from the
+// connect, not from the attempt start, and fires exactly at ntpTimeoutMs.
+static void test_ntp_timeout_counts_from_the_connect() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 24000;  // of a 25 s budget
+  SyncMachine m(h, kDefaults);
+  const uint32_t t0 = h.now;
+  m.begin(true);
+  m.step();
+  TEST_ASSERT_TRUE(m.state() == SyncState::Connecting);
+  h.now = t0 + 24000;
+  m.step();
+  TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  TEST_ASSERT_TRUE(m.radioActive());
+  const uint32_t connectedAt = h.now;
+  h.now = connectedAt + 30000 - 1;
+  m.step();
+  TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  TEST_ASSERT_EQUAL(0, h.count(SyncEvent::NtpTimeout));
+  h.now = connectedAt + 30000;
+  m.step();
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpTimeout));
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_FALSE(m.radioActive());
+}
+
+// The same exact boundary with millis() wrapping while waiting for NTP.
+static void test_ntp_timeout_across_the_wrap() {
+  FakeHal h;
+  h.now = 0xFFFFFFFFu - 20000u;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 5000;
+  SyncMachine m(h, kDefaults);
+  const uint32_t t0 = h.now;
+  m.begin(true);
+  m.step();
+  h.now = t0 + 5000;
+  m.step();
+  TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  const uint32_t connectedAt = h.now;
+  for (uint32_t dt : {20u, 15000u, 29999u}) {  // before, around and after the wrap
+    h.now = connectedAt + dt;
+    m.step();
+    TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  }
+  TEST_ASSERT_EQUAL(0, h.count(SyncEvent::NtpTimeout));
+  h.now = connectedAt + 30000;
+  m.step();
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpTimeout));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -333,5 +388,7 @@ int main(int, char**) {
   RUN_TEST(test_no_networks_never_touches_the_radio);
   RUN_TEST(test_window_beats_a_late_connect);
   RUN_TEST(test_no_attempt_after_a_stall_past_the_window);
+  RUN_TEST(test_ntp_timeout_counts_from_the_connect);
+  RUN_TEST(test_ntp_timeout_across_the_wrap);
   return UNITY_END();
 }
