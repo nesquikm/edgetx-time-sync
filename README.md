@@ -456,7 +456,7 @@ charging" measurements in [install step 3](#installing-it-in-the-radio)).
 Test everything on the desk first: the ESP32 on its own USB, and a **Flipper Zero** (stock firmware, *GPIO → USB-UART
 Bridge*) or any **3.3 V** USB-UART adapter as the radio's stand-in. Flipper channel **"13,14"**: pin **13 = TX**,
 pin **14 = RX**, GND on pins 8/11/18. Set the bridge's baud rate to a **fixed** value, never *Host*. Both
-devices use 3.3 V logic. The Flipper's inputs tolerate 5 V but its outputs are 3.3 V only.
+devices use 3.3 V logic: treat the Flipper's GPIO pins as 3.3 V only, inputs included.
 
 > ⚠️ **Never connect** the Flipper's 3.3 V or 5 V pins, nor the radio header's 5V, to anything in these setups.
 > Signal wires and **one common GND** only. The ESP32 is powered by its own USB; the Flipper by its own USB.
@@ -496,7 +496,7 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 test --compare-clock   # sync now, narrated; Δ to this computer
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 diag                   # why the last attempt failed
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TX16S-TimeSync; close it
-python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # ~3 min; see below
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # about 3 minutes; see below
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
 ```
 
@@ -504,7 +504,7 @@ python3 tools/lua_link.py --self-test                                         # 
 that doesn't parse every run of hex digits is masked). `raw` refuses `ADD`/`PPWSET` with a password: use `add` /
 `ppw-set`, which ask for it. Watch the USB log meanwhile:
 `[link] flash write: N ms` after each change (the longest is also in `status` as `flash`; tens of ms is normal,
-over ~250 ms would make the radio's GPS port re-lock).
+over ~280 ms would make the radio's GPS port re-lock).
 
 **(d) The radio tool without a radio: EdgeTX Companion's simulator.** Companion's **TX16S MK3** simulator (800×480)
 runs Lua tools with real serial ports: its **Tools → Serial Ports** menu maps the simulated AUX1/AUX2 to host serial
