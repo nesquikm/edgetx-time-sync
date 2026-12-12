@@ -91,6 +91,19 @@ SyncRequest SyncMachine::requestSync(bool haveNetworks) {
   return SyncRequest::Started;
 }
 
+void SyncMachine::networksChanged(bool haveNetworks) {
+  if (radioActive()) return;
+  const uint32_t now = hal_.nowMs();
+  if (!haveNetworks) {
+    if (state_ != SyncState::NoNetworks) {
+      resyncScheduled_ = false;
+      setState(SyncState::NoNetworks, now);
+    }
+  } else if (state_ == SyncState::NoNetworks) {
+    openWindow(now);
+  }
+}
+
 void SyncMachine::step() {
   const uint32_t now = hal_.nowMs();
   switch (state_) {

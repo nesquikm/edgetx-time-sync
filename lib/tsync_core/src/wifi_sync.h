@@ -95,6 +95,12 @@ class SyncMachine {
   // unless an attempt is running (AlreadyRunning) or there is no network
   // (NoNetworks); in those two cases nothing changes.
   SyncRequest requestSync(bool haveNetworks);
+  // The network list changed (call only while no attempt runs, as its
+  // networks are fixed for its duration). None left: parked in NoNetworks
+  // (no window, no periodic re-sync, so the radio stays off). Networks again
+  // after NoNetworks: a fresh window opens now, as in requestSync(). Any
+  // other case: nothing changes.
+  void networksChanged(bool haveNetworks);
 
   SyncState state() const { return state_; }
   uint8_t attempts() const { return attempts_; }

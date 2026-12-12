@@ -819,6 +819,70 @@ static void test_request_sync_window_hard_limit_and_resync() {
   TEST_ASSERT_EQUAL(scans + 1, h.joins);  // the re-sync's first attempt (its retry comes 30 s after it fails)
 }
 
+// ---------------------------------------------------------------- networksChanged
+
+// The last network removed after a sync: parked, and the periodic re-sync
+// no longer switches the radio on (to scan for nothing).
+static void test_emptied_list_parks_the_machine() {
+  FakeHal h;
+  h.connectAfterMs = 1000;
+  h.ntpAfterMs = 100;
+  SyncConfig cfg = kDefaults;
+  cfg.resyncMs = 3600000;
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  run(m, h, 5000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  const int offs = h.radioOffs, scans = h.joins;
+  m.networksChanged(false);
+  TEST_ASSERT_TRUE(m.state() == SyncState::NoNetworks);
+  TEST_ASSERT_FALSE(m.windowOpen());
+  run(m, h, 3 * 3600000);
+  TEST_ASSERT_EQUAL(scans, h.joins);
+  TEST_ASSERT_EQUAL(offs, h.radioOffs);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_TRUE(m.everSynced());
+  // Networks again: a sync at once.
+  m.networksChanged(true);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  m.step();
+  TEST_ASSERT_EQUAL(scans + 1, h.joins);
+}
+
+static void test_networks_changed_other_cases() {
+  // While an attempt runs: nothing (the caller waits for it to end).
+  FakeHal h;
+  h.connectAfterMs = -1;
+  SyncMachine m(h, kDefaults);
+  m.begin(true);
+  m.step();
+  TEST_ASSERT_TRUE(m.radioActive());
+  m.networksChanged(false);
+  TEST_ASSERT_TRUE(m.radioActive());
+  // Networks still there: nothing, the schedule stays.
+  FakeHal h2;
+  h2.connectAfterMs = -1;
+  SyncMachine m2(h2, kDefaults);
+  m2.begin(true);
+  m2.step();
+  run(m2, h2, 26000);
+  TEST_ASSERT_TRUE(m2.state() == SyncState::Idle);
+  const uint32_t end = m2.windowEndMs();
+  m2.networksChanged(true);
+  TEST_ASSERT_TRUE(m2.state() == SyncState::Idle);
+  TEST_ASSERT_EQUAL_UINT32(end, m2.windowEndMs());
+  TEST_ASSERT_EQUAL(1, m2.attempts());
+  // Gave up, then emptied: parked; still none: stays parked.
+  FakeHal h3;
+  SyncMachine m3(h3, kDefaults);
+  m3.begin(false);
+  m3.networksChanged(false);
+  TEST_ASSERT_TRUE(m3.state() == SyncState::NoNetworks);
+  m3.networksChanged(true);
+  TEST_ASSERT_TRUE(m3.state() == SyncState::Idle);
+  TEST_ASSERT_TRUE(m3.windowOpen());
+}
+
 // ---------------------------------------------------------------- JoinWatch
 
 static const uint8_t kApA[6] = {1, 2, 3, 4, 5, 6};
@@ -930,6 +994,8 @@ int main(int, char**) {
   RUN_TEST(test_request_sync_while_running_changes_nothing);
   RUN_TEST(test_request_sync_between_attempts);
   RUN_TEST(test_request_sync_window_hard_limit_and_resync);
+  RUN_TEST(test_emptied_list_parks_the_machine);
+  RUN_TEST(test_networks_changed_other_cases);
   RUN_TEST(test_watch_core_retry_and_own_leave_ignored);
   RUN_TEST(test_watch_only_the_joined_access_point);
   RUN_TEST(test_watch_unpinned_counts_any);

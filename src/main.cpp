@@ -709,11 +709,15 @@ const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "OTHER"};
 #endif
 
 // Applies a changed portal list to the priority list, once no attempt (and
-// no link scan) runs; until then STATUS says "pend".
+// no link scan) runs; until then STATUS says "pend". The schedule follows:
+// none left parks it (no radio for nothing each period), the first one
+// after none starts a sync now.
 void applyNetworks() {
   if (!g_netsDirty || g_sync.radioActive() || g_linkScanning) return;
   LOG("[link] network list changed, from the next attempt on:\n");
   rebuildPriorityList();
+  if (g_prioCount == 0) LOG("[link] no networks left: no sync until one is added\n");
+  g_sync.networksChanged(g_prioCount > 0);
 }
 
 // One scan for the radio's tool: Wi-Fi on at the capped power (as for a
