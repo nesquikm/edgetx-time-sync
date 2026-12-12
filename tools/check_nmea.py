@@ -12,7 +12,9 @@ sees the whole V -> A sequence:
 
 It checks what EdgeTX v2.12 needs: valid uppercase checksums, GGA with fix
 quality 0, GGA before RMC, no gap over 200 ms between bursts (EdgeTX changes
-its GPS baud rate after ~200 ms of silence), RMC status V until NTP has synced,
+its GPS baud rate after ~200 ms with no byte at all; the gap is measured from
+the end of one line to the estimated first byte of the next, i.e. the time
+between line arrivals minus the next line's transmission time at --baud), RMC status V until NTP has synced,
 and, once status is A, a UTC time within a few seconds of this computer's
 clock, never in 2070 and never during the 00:00 / 23:59 UTC minutes. A live
 run fails if no RMC with status A arrives (the ESP32 never reached NTP).
@@ -21,6 +23,11 @@ With --file there are no timing checks and no comparison with this computer's
 clock (the capture may be old); instead successive A times must not go
 backwards, nor jump ahead while status stays A. A capture without any A is
 only a warning, since it may be a deliberate capture of the V phase.
+
+Junk before a "$" on the same line (the ESP32 ROM boot log is sent at 115200
+and reads as garbage at 9600, with no newline before the first sentence) is
+dropped, and the first RMC of a run is not checked for a GGA before it, so a
+run started mid-stream or at power-up is not failed for that.
 """
 import argparse
 import datetime as dt
@@ -53,9 +60,10 @@ class Checker:
     live=False: a saved capture (A times checked against each other only).
     """
 
-    def __init__(self, now=None, live=True, quiet=False):
+    def __init__(self, now=None, live=True, quiet=False, baud=9600):
         self.now = now or (lambda: dt.datetime.now(dt.timezone.utc))
         self.live = live
+        self.baud = baud
         self.quiet = quiet
         self.errors = []      # (kind, message)
         self.warnings = []    # (kind, message)
@@ -86,11 +94,17 @@ class Checker:
         return {k for k, _ in self.warnings}
 
     def feed(self, line: str, t: float):
+        """t: when the line's last byte arrived (time.monotonic(), seconds)."""
         line = line.strip()
-        if not line.startswith("$"):
+        start = line.rfind("$")   # a sentence holds one "$"; anything before it is junk
+        if start < 0:
             return
-        if self.last_t is not None and t - self.last_t > MAX_GAP_S:
-            self.err("gap", f"gap of {1000 * (t - self.last_t):.0f} ms (> 200 ms) before: {line}")
+        # Silence before this line = arrival gap minus the time its own bytes
+        # (plus CR LF, 10 bits each: 8N1) took on the wire.
+        tx = (len(line) + 2) * 10 / self.baud
+        line = line[start:]
+        if self.last_t is not None and t - tx - self.last_t > MAX_GAP_S:
+            self.err("gap", f"{1000 * (t - tx - self.last_t):.0f} ms of silence (> 200 ms) before: {line}")
         self.last_t = t
         if not checksum_ok(line):
             self.err("checksum", f"bad checksum: {line}")
@@ -108,7 +122,7 @@ class Checker:
             if f[6] != "0":
                 self.err("fix_quality", f"GGA fix quality is {f[6]!r}, expected '0': {line}")
         elif kind == "RMC":
-            if self.last_type != "GGA":
+            if self.last_type not in ("GGA", None):   # None: first sentence of the run
                 self.err("order", f"RMC not preceded by GGA: {line}")
             status = f[2]
             if status == "V":
@@ -260,6 +274,32 @@ def self_test():
                    gga("101100.00"), rmc("101100.00", "A", "010325")], live=False)
     expect(c, code, 1, errors={"backwards", "jump"})
 
+    # Boot-log junk glued to the first sentence (no newline before it) is dropped,
+    # including a stray "$" in the junk; a run that starts with RMC is not an order error.
+    c, code = run(["\x8f\xfe$\x00rst:0x1 (POWERON)" + gga("120000.00"), rmc("120000.00", "V"),
+                   gga("120000.20"), rmc("120000.20", "A")])
+    expect(c, code, 0)
+    c, code = run([rmc("120000.00", "V"), gga("120000.20"), rmc("120000.20", "A")])
+    expect(c, code, 0)
+    # ...but a later RMC without its GGA still is.
+    c, code = run([gga("120000.00"), rmc("120000.00", "V"), rmc("120000.20", "A")])
+    expect(c, code, 1, errors={"order"})
+
+    # The gap is silence on the wire: arrival gap minus the line's own transmission
+    # time (40 bytes with CR LF at 9600 baud = 42 ms). 235 ms between arrivals is
+    # 193 ms of silence (fine); 260 ms is 218 ms (too long).
+    def timed(times):
+        c = Checker(now=lambda: fixed, quiet=True)
+        lines = [gga("120000.00"), rmc("120000.00", "V"), gga("120000.20"), rmc("120000.20", "A")]
+        assert len(lines[3]) + 2 == 40, len(lines[3])
+        for ln, t in zip(lines, times):
+            c.feed(ln, t)
+        return c, c.report()
+    c, code = timed([0.0, 0.05, 0.10, 0.335])
+    expect(c, code, 0)
+    c, code = timed([0.0, 0.05, 0.10, 0.36])
+    expect(c, code, 1, errors={"gap"})
+
     # File mode: a capture of the V phase only is a warning, not a failure.
     c, code = run([gga("101010.00"), rmc("101010.00", "V", "010325")], live=False)
     expect(c, code, 0, warnings={"no_active"})
@@ -290,12 +330,14 @@ def main():
         import serial  # pyserial
     except ImportError:
         sys.exit("pyserial is missing: pip install pyserial")
-    c = Checker(live=True)
-    with serial.Serial(a.port, a.baud, timeout=0.05) as s:
+    c = Checker(live=True, baud=a.baud)
+    # Read whatever is waiting (at least 1 byte, or time out after 10 ms), so a
+    # line's timestamp is not delayed waiting for a full block.
+    with serial.Serial(a.port, a.baud, timeout=0.01) as s:
         end = time.monotonic() + a.seconds
         buf = b""
         while time.monotonic() < end:
-            buf += s.read(256)
+            buf += s.read(max(1, s.in_waiting))
             while b"\n" in buf:
                 raw, buf = buf.split(b"\n", 1)
                 c.feed(raw.decode("ascii", errors="replace"), time.monotonic())
