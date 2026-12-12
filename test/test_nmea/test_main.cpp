@@ -118,7 +118,9 @@ static void test_unsynced_1970_never_goes_out_active() {
   TEST_ASSERT_TRUE(decideStatus(true, utcFromUnix(3600 * 12)) == FixStatus::Void);
   char buf[kNmeaMaxSentence];
   buildRmc(buf, sizeof buf, epoch, st);
-  TEST_ASSERT_FALSE(radioAdjustFromRmc(parseLikeEdgeTx(buf)).called);
+  const ParsedNmea p = parseLikeEdgeTx(buf);
+  TEST_ASSERT_TRUE(p.ok);  // ignored for its status, not for a parse error
+  TEST_ASSERT_FALSE(radioAdjustFromRmc(p).called);
 }
 
 static void test_every_sentence_fits_nmea_limit_and_edgetx_buffers() {

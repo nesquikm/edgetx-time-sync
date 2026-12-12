@@ -6,6 +6,24 @@
 // must fit a 15-byte buffer (at most 14 characters plus NUL); RMC time is field 1, status field 2, date field 9;
 // GGA fix quality is field 6. rtcAdjust() gets year = 2000 + yy and skips the
 // minutes 00:00 and 23:59.
+//
+// parseLikeEdgeTx() is deliberately STRICTER than EdgeTX v2.12.6
+// gps_nmea.cpp gpsNewFrameNMEA(), which:
+//  - ends a sentence at a lone '\r' or '\n' (the model wants "\r\n" right
+//    after the two checksum digits);
+//  - checks only characters 0 and 2..4 of the sentence id, not its length
+//    (the model wants exactly 5);
+//  - decodes checksum digits with no range check (the model rejects non-hex);
+//  - silently truncates a field to its 15-byte buffer (the model rejects a
+//    field over 14 characters).
+// radioAdjustFromRmc() also ignores the g_eeGeneral.adjustRTC gate
+// (gps_nmea.cpp: `if (g_eeGeneral.adjustRTC && gps_Msg.fix)`): it models a
+// radio with "Adjust RTC" ON, the setting the README requires.
+// Why that is safe: every difference makes the model reject what EdgeTX would
+// take, so "the model accepts" implies "EdgeTX accepts". A test that expects
+// the radio to ignore a sentence first asserts that the model parsed it
+// (p.ok) and then relies on the status / skip-minute rules, which are mirrored
+// exactly; so strictness can't make such a test pass falsely either.
 #pragma once
 
 #include <stdlib.h>
