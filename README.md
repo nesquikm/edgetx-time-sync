@@ -165,6 +165,27 @@ To test it: set the radio clock deliberately 1 minute wrong, reboot the radio, a
 
 ## Firmware
 
+Ready-made images and the radio's tool: [download a release](#download-a-release). Or build them yourself (below).
+
+### Download a release
+
+[GitHub Releases](../../releases) has every tagged version, built by CI from the tagged commit (never on someone's
+own machine). ⚠️ They are **pre-releases, untested on hardware** (see the project status at the top); please report
+results. The tool and the USB log show such a build's version with its commit, e.g. `0.1.0+1a2b3c4`. Builds of
+every push to `main` are only in the CI run's artifacts; only tagged releases are published.
+
+| File | Use it for |
+|---|---|
+| `merged-<env>.bin` | First install over USB: flash it at **0x0** ([browser flasher](#without-a-toolchain-browser-flasher) or `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin`) |
+| `firmware-<env>.bin` | NMEA builds: [update from the radio](#updating-the-firmware-from-the-radio), copied to `/SCRIPTS/TOOLS/TimeSync/update/` on the SD card, then *SYS → Tools → TimeSync → Update firmware*. Never at 0x0 |
+| `TimeSync-lua-<version>.zip` | The radio's tool: unzip onto the SD card's root (`SCRIPTS/TOOLS/TimeSync/*.lua` and an empty `update/` folder) |
+| `SHA256SUMS` | `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux): every line `OK` |
+
+`<env>`: `xiao_esp32c3` or `supermini_esp32c3` (GPS on AUX1, Lua link on AUX2), `xiao_esp32c3_crsf` or
+`supermini_esp32c3_crsf` (the [CRSF route](docs/crsf-bay.md)). The board must match: a XIAO image never goes onto a
+SuperMini, nor the other way round. A `firmware-*_crsf.bin` can't be installed over the Lua link (the CRSF builds have
+no link, and the NMEA firmware refuses a CRSF image): use its merged image, or `esptool` at **0x10000**.
+
 ### Build and flash with PlatformIO
 
 **XIAO: attach the U.FL antenna before the first USB power-up, flashing included** (the Wi-Fi transmitter must not
