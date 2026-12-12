@@ -110,12 +110,18 @@ bool LineReader::push(uint8_t byte) {
   }
   if (overflow_) return false;
   if (len_ >= kCap) {  // too long: drop it whole, up to the next line end
+    memset(buf_, 0, sizeof buf_);
     overflow_ = true;
     len_ = 0;
     return false;
   }
   buf_[len_++] = static_cast<char>(byte);
   return false;
+}
+
+void LineReader::wipe() {
+  memset(buf_, 0, sizeof buf_);
+  reset();
 }
 
 Parse parseLine(const char* line, size_t len, size_t maxLine, size_t maxFields, Frame& f) {

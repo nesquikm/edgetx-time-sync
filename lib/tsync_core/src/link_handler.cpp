@@ -113,7 +113,9 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
 
 size_t Handler::feed(uint8_t byte) {
   if (!reader_.push(byte)) return 0;
-  return handleLine(reader_.line(), reader_.length());
+  const size_t n = handleLine(reader_.line(), reader_.length());
+  reader_.wipe();  // the reply is built: the line (maybe a password) can go
+  return n;
 }
 
 Handler::Cmd Handler::command(const Frame& f) {
@@ -522,6 +524,7 @@ size_t Handler::doPpwSet(const Frame& f) {
   char pw[kTextCap + 1];
   size_t len = 0;
   if (!decodeText(f.field[0], f.fieldLen[0], reinterpret_cast<uint8_t*>(pw), kTextCap, &len)) {
+    memset(pw, 0, sizeof pw);  // a malformed field may still have decoded partly
     return error(f.id, "ARGS");
   }
   flashBegin();

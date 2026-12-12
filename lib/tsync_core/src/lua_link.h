@@ -36,7 +36,8 @@ bool decodeInt(const char* field, size_t flen, int32_t min, int32_t max, int32_t
 
 // Collects the UART byte stream into lines. LF or CR ends a line; empty lines
 // are skipped; a line longer than the buffer is dropped whole (up to the next
-// LF/CR). The line handed out excludes its terminator.
+// LF/CR; its bytes are zeroed then). The line handed out excludes its
+// terminator.
 class LineReader {
  public:
   LineReader() : len_(0), overflow_(false), complete_(false) {}
@@ -49,6 +50,9 @@ class LineReader {
     overflow_ = false;
     complete_ = false;
   }
+  // reset(), and every byte of the buffer zeroed: a handled line may have
+  // carried a password (ADD, PPWSET).
+  void wipe();
 
  private:
   // The longest line kept, without its LF. A NUL follows it.

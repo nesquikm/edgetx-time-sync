@@ -531,6 +531,22 @@ static void test_line_reader_limits() {
   TEST_ASSERT_EQUAL_STRING("x", r.line());
 }
 
+static void test_line_reader_wipe() {
+  LineReader r;
+  for (char c : std::string("secret")) r.push(static_cast<uint8_t>(c));
+  TEST_ASSERT_TRUE(r.push('\n'));
+  const char* buf = r.line();
+  r.wipe();
+  TEST_ASSERT_EQUAL_UINT32(0, r.length());
+  for (int i = 0; i < 7; ++i) TEST_ASSERT_EQUAL_CHAR(0, buf[i]);
+  // Still a working reader, also when wiped mid-line.
+  r.push('a');
+  r.wipe();
+  r.push('b');
+  TEST_ASSERT_TRUE(r.push('\r'));
+  TEST_ASSERT_EQUAL_STRING("b", r.line());
+}
+
 // --------------------------------------------------------------- the rules --
 
 static std::string req(uint16_t id, const std::string& body) {
@@ -766,6 +782,41 @@ static void test_password_never_echoed() {
   TEST_ASSERT_TRUE(mem.find(pw) == std::string::npos);
   TEST_ASSERT_TRUE(mem.find(ppw) == std::string::npos);
   TEST_ASSERT_TRUE(mem.find(hex(pw)) == std::string::npos);
+  TEST_ASSERT_TRUE(mem.find(hex(ppw)) == std::string::npos);  // the line just handled
+}
+
+static bool handlerHolds(const Handler& h, const std::string& s) {
+  const std::string mem(reinterpret_cast<const char*>(&h), sizeof h);
+  return mem.find(s) != std::string::npos;
+}
+
+// The received line is zeroed once handled, whatever the outcome, and so is
+// a line too long to keep.
+static void test_secret_lines_wiped() {
+  const std::string pw = "password1";
+  {
+    Rig rig;
+    rig.send(req(1, "ADD " + hex("lab") + " " + hex(pw)));
+    TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
+  }
+  {
+    Rig rig;  // refused: ER ARGS (three fields)
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " " + hex(pw) + " 1")), 1, "ER ARGS"));
+    TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
+  }
+  {
+    Rig rig;  // a damaged line: ER CRC
+    std::string l = req(1, "PPWSET " + hex(pw));
+    l[l.size() - 2] = l[l.size() - 2] == '0' ? '1' : '0';
+    TEST_ASSERT_TRUE(replyIs(rig.send(l), 1, "ER CRC"));
+    TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
+  }
+  {
+    Rig rig;  // too long: dropped, no reply
+    const std::string l = req(1, "ADD " + hex("lab") + " " + hex(pw) + " " + std::string(kMaxRequestLine, 'A'));
+    TEST_ASSERT_EQUAL_STRING("", rig.send(l).c_str());
+    TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
+  }
 }
 
 static void test_status_worst_case_fits() {
@@ -1251,6 +1302,7 @@ int main(int, char**) {
   RUN_TEST(test_vectors_every_kind_used);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);
+  RUN_TEST(test_line_reader_wipe);
   RUN_TEST(test_rate_limit);
   RUN_TEST(test_rate_limit_slides);
   RUN_TEST(test_rate_limit_counts_only_frames_let_through);
@@ -1259,6 +1311,7 @@ int main(int, char**) {
   RUN_TEST(test_repeat_is_not_executed_again);
   RUN_TEST(test_portal_answers_portal_only);
   RUN_TEST(test_password_never_echoed);
+  RUN_TEST(test_secret_lines_wiped);
   RUN_TEST(test_status_worst_case_fits);
   RUN_TEST(test_status_field_rules);
   RUN_TEST(test_portal_password_states);
