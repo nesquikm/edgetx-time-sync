@@ -98,6 +98,20 @@ static void test_scanner_length_limits() {
   sc.feed(0xC8);
   sc.feed(0x01);  // impossible length 1
   TEST_ASSERT_TRUE(sc.feed(0x00) == CrsfFrameScanner::Result::None);
+  // Length 2: type + CRC, no payload. A legal frame, CRC over the type only.
+  CrsfFrameScanner empty;
+  const uint8_t type = 0x28;
+  TEST_ASSERT_TRUE(empty.feed(0xC8) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(0x02) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(type) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(crsfCrc8(&type, 1)) == CrsfFrameScanner::Result::FrameOk);
+  TEST_ASSERT_EQUAL_HEX8(0x28, empty.lastType());
+  // And the byte after it starts a new frame search.
+  TEST_ASSERT_TRUE(empty.feed(0xC8) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(0x02) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(type) == CrsfFrameScanner::Result::None);
+  TEST_ASSERT_TRUE(empty.feed(static_cast<uint8_t>(crsfCrc8(&type, 1) ^ 1)) ==
+                   CrsfFrameScanner::Result::FrameBadCrc);
   // Length 63 (a 65-byte frame) is refused even with a good CRC.
   CrsfFrameScanner big;
   uint8_t f[65] = {0xC8, 63};

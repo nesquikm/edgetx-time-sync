@@ -105,6 +105,11 @@ static void test_two_digit_year() {
   TEST_ASSERT_EQUAL_STRING("311009", parseLikeEdgeTx(buf).fields[9].c_str());
   buildRmc(buf, sizeof buf, T(2099, 12, 31, 3, 4, 5), FixStatus::Active);
   TEST_ASSERT_EQUAL_STRING("311299", parseLikeEdgeTx(buf).fields[9].c_str());
+  // The ends of the range the date code handles; both go out as V anyway.
+  buildRmc(buf, sizeof buf, T(1970, 1, 1, 0, 0, 5), FixStatus::Void);
+  TEST_ASSERT_EQUAL_STRING("010170", parseLikeEdgeTx(buf).fields[9].c_str());
+  buildRmc(buf, sizeof buf, T(2100, 1, 1, 3, 4, 5), FixStatus::Void);
+  TEST_ASSERT_EQUAL_STRING("010100", parseLikeEdgeTx(buf).fields[9].c_str());
 }
 
 // The 2070 trap: an unsynced ESP32 clock reads 1970. If that were sent with

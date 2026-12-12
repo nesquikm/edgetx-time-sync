@@ -45,6 +45,8 @@ static void test_leap_rules() {
   TEST_ASSERT_FALSE(isLeapYear(1900));
   TEST_ASSERT_FALSE(isLeapYear(2026));
   TEST_ASSERT_FALSE(isLeapYear(2100));
+  TEST_ASSERT_FALSE(isLeapYear(2200));
+  TEST_ASSERT_TRUE(isLeapYear(2400));
   TEST_ASSERT_EQUAL_UINT8(29, daysInMonth(2024, 2));
   TEST_ASSERT_EQUAL_UINT8(28, daysInMonth(2026, 2));
   TEST_ASSERT_EQUAL_UINT8(28, daysInMonth(2100, 2));
@@ -85,6 +87,9 @@ static void test_exhaustive_days() {
 static void test_millis_clamped() {
   TEST_ASSERT_EQUAL_UINT16(999, utcFromUnix(0, 1500).millis);
   TEST_ASSERT_EQUAL_UINT16(123, utcFromUnix(0, 123).millis);
+  TEST_ASSERT_EQUAL_UINT16(999, utcFromUnix(0, 999).millis);
+  TEST_ASSERT_EQUAL_UINT16(999, utcFromUnix(0, 1000).millis);
+  TEST_ASSERT_EQUAL_UINT16(999, utcFromUnix(0, 65535).millis);
 }
 
 int main(int, char**) {
