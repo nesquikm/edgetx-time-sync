@@ -338,10 +338,11 @@ which starts with the bootloader). The ESP32 checks its first **352 bytes** befo
 
 The descriptor is a 64-byte string the firmware places right after the IDF's app descriptor (section
 `.rodata_custom_desc`); the running firmware reads its own copy for `HELLO`/`UINFO`. `<board>` is `XIAO`,
-`SUPERMINI` or `OTHER`, `<variant>` `NMEA` or `CRSF`, `<version>` 1–32 bytes of `0x21`–`0x7E` except `*` (e.g.
+`SUPERMINI` or `OTHER`, `<variant>` `NMEA`, `CRSF` or `NOLINK` (an NMEA build with `TSYNC_LUA_LINK` 0), `<version>` 1–32 bytes of `0x21`–`0x7E` except `*` (e.g.
 `1.1.0+1a2b3c4`: the version in `config.h`, plus the git commit when the build had one). Single spaces, NUL after
 the version, NULs to the end. The board and variant must equal the running firmware's: a XIAO image never goes onto
-a SuperMini (their LED and flash settings differ), and a CRSF image would leave no Lua link to undo it.
+a SuperMini (their LED and flash settings differ), and a CRSF or NOLINK image would leave no Lua link to undo it
+(nor to confirm it: such a build confirms itself at boot, §7.4).
 
 The **announced hash** is the image's own appended digest: SHA-256 of every byte but the last 32, which are that
 digest. The radio reads it from the end of the file (no hashing in Lua); `tools/lua_link.py` also recomputes it.
@@ -363,7 +364,8 @@ UABORT                        -> OK                 (discard, any time)
   that slot) or `-`; `sess` `IDLE`, `RECV` (receiving) or `READY`
   (verified, waiting for `UAPPLY`).
 - **`UBEGIN <size> <sha256>`**: `size` in bytes (≥ 384, ≤ `max`), `sha256` the announced hash as a text field
-  (64 uppercase hex digits = 32 bytes). Starts a new session (an old one is discarded first). No flash write yet.
+  (64 uppercase hex digits = 32 bytes). `max` is the slot size, but at most 9999 × 156 bytes (`seq` has at most four
+  digits; the default slot, 1310720 bytes, is below that). Starts a new session (an old one is discarded first). No flash write yet.
   Reply: the chunk size, **156**, and the number of chunks, ⌈size / 156⌉. `ER BUSY` while Wi-Fi is in use (a sync
   window is open or a scan runs: retry once `STATUS` shows `wifi` = `OFF` and `state` isn't `IDLE`/`CONNECT`/`NTP`),
   `ER SIZE <max>`, `ER NOOTA` (no inactive OTA slot), `ER FLASH` (the slot couldn't be opened).
@@ -386,7 +388,7 @@ UABORT                        -> OK                 (discard, any time)
   (`esp_ota_set_boot_partition`, which checks the image once more) and replies `OK`; the ESP32 then restarts once
   the reply is out. `ER STORE`: the boot slot couldn't be set (session ended, old firmware stays).
 - **`UABORT`**: ends any session → `OK`. The partly written slot is never made bootable.
-- A session with no `UBEGIN`/`UDATA`/`UEND`/`UAPPLY` for **15 s** ends by itself (the same as `UABORT`).
+- A session with no `UBEGIN`, well-formed `UDATA`, `UEND` or `UAPPLY` for **15 s** ends by itself (the same as `UABORT`).
 - The update commands are repeatable: a re-sent `UBEGIN` restarts at chunk 0, `UDATA` below `next` is ignored,
   `UEND` in `READY` is `OK` again, and a re-sent `UAPPLY` reaches the restarted ESP32, which has no session: to a
   **re-send** of `UAPPLY` (after a timeout, `ER CRC` or `ER FORMAT`), `ER NOSESS` means the first one worked.
@@ -399,20 +401,25 @@ UABORT                        -> OK                 (discard, any time)
 2. `UBEGIN`; then `UDATA` with **at most 4 unanswered**, and never anything after a **sector chunk** before its
    reply. Chunk `k` is a sector chunk if it is the last one or if ⌊156(k+1)/4096⌋ > ⌊156k/4096⌋: the ESP32 writes
    flash while handling it, and its receive FIFO (128 bytes) can't take a 234-byte line while flash is busy.
-3. On `OK <n>`: everything below `n` is done. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered
-   chunk: send again from the oldest not done (`n`), forgetting the others in flight (their late replies are
-   ignored). `ER CRC`/`ER FORMAT` to a `UDATA` counts as a lost reply (wait for `ER GAP` or the timeout): if the
-   damaged line was a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. `UEND`
-   reads the whole slot back: allow it a few seconds. Five restarts in a row without progress: give up (`UABORT`).
-4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO holds 512 bytes and drops what doesn't fit. The tool keeps
-   an estimate (bytes written minus 11 bytes/ms since the last write, counting only d − 1 of the d 10 ms ticks
-   `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the estimate
-   plus the line stays ≤ 480 bytes: in practice up to two `UDATA` lines per `run()` (~50 ms). (The spec's first
+3. On `OK <n>`: everything below `n` is done. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered chunk:
+   send again from the oldest not done (`n`), forgetting the others in flight (their late replies are ignored).
+   `ER CRC`/`ER FORMAT` to a `UDATA` counts as a lost reply (wait for `ER GAP` or the timeout): if the damaged line was
+   a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. `UEND` reads the whole slot
+   back (well under 1 s): the radio tool allows 3 × 1 s, `tools/lua_link.py` 3 × 5 s. Five restarts in a row without
+   progress: give up (`UABORT`).
+4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO is a 512-byte ring that holds 511 and drops what doesn't fit.
+   The tool keeps an estimate (bytes written minus 11 bytes/ms since the last write, counting only d − 1 of the d
+   10 ms ticks `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the
+   estimate plus the line stays ≤ 480 bytes: in practice two, then one `UDATA` line per `run()` (~50 ms), alternating.
+   Only `UDATA` and `UABORT` check the estimate: `UBEGIN`, `UEND`, `UAPPLY`, `HELLO` and `UINFO` go out alone, with
+   nothing else queued (the last chunk is a sector chunk, so the FIFO has drained before `UEND`). (The spec's first
    draft, 11.5 bytes/ms over all d ticks, overflowed the FIFO in a jittered-timing test.)
 5. `UEND`, `UAPPLY` (no reply after 3 tries is not a failure: the first may have worked; the next step decides);
    then, from 1 s after it (so the old firmware can't answer just before it restarts), `HELLO` every second (up to
-   30 s) until the ESP32 answers, and `UINFO`: the version and
-   `boot` = `NEW` say the update took; the old version with `boot` = `RB` means it was rolled back.
+   30 s) until the ESP32 answers, then `UINFO`: **updated** = the new version and `boot` = `NEW`; **rolled back** =
+   `boot` = `RB` and the old version (the new firmware crashed or was reset before it was confirmed; an `RB` from an
+   earlier failed update reads the same, and the old firmware runs either way); anything else = the update didn't
+   take (e.g. every `UAPPLY` was lost): the ESP32 still runs what `UINFO` says.
 6. Cancel = `UABORT`, at any point before `UAPPLY`.
 
 ### 7.4 Trial boot and rollback
@@ -452,8 +459,9 @@ request confirms it anyway).
 
 ### 7.6 Why not faster
 
-The bottleneck is the radio, not the baud rate: EdgeTX's AUX2 transmit FIFO holds 512 bytes and a tool runs about
+The bottleneck is the radio, not the baud rate: EdgeTX's AUX2 transmit FIFO holds 511 bytes and a tool runs about
 every 50 ms, so a script can hand over at most ~10 KB/s whatever the baud rate; at 115200 baud the UART already
-drains 576 bytes per 50 ms. A higher baud rate (`setSerialBaudrate()` plus a matching switch on the ESP32) would win
-~30 % at most, and would need a fallback for a lost switch; not worth it. Binary frames would win ~35 % more but
+drains 576 bytes per 50 ms. A higher baud rate (`setSerialBaudrate()` plus a matching switch on the ESP32) would
+mostly let the tool's cautious FIFO estimate send two lines every tick instead of 1.5: ~30 % at most, for a second
+baud rate that needs a fallback should the switch get lost; not worth it. Binary frames would win ~35 % more but
 give up the line framing's resynchronisation and CRC; base64 inside the usual lines keeps every rule of §2–3.
