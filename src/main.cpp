@@ -25,6 +25,7 @@
 #include "config.h"
 #include "crsf.h"
 #include "civil_time.h"
+#include "link_handler.h"
 #include "network_manager.h"
 #include "network_priority.h"
 #include "nmea.h"
@@ -38,6 +39,12 @@
 // not the framework's, which overflows on a crafted query.
 #ifndef TSYNC_OWN_DNSSERVER
 #error "<DNSServer.h> did not resolve to lib/DNSServer"
+#endif
+
+#if TSYNC_LUA_LINK
+#include <driver/gpio.h>
+#include <esp_log.h>
+#include <esp_rom_sys.h>
 #endif
 
 #if defined(TSYNC_MODE_CRSF)
@@ -67,6 +74,10 @@ volatile bool g_clockSynced = false;   // set once SNTP has set the clock
 volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
 volatile bool g_portalRunning = false;
 volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
+volatile int32_t g_lastSyncUnix = 0;   // when SNTP last set the clock
+volatile uint8_t g_ntpServer = 0;      // 1..3: the server that answered last; 0 = none
+volatile uint32_t g_nmeaPairs = 0;     // sentence pairs queued so far (NMEA task)
+volatile bool g_linkScanning = false;  // Wi-Fi on for a Lua-link scan
 
 // ------------------------------------------------------- saved networks --
 // The portal's list and password live in NVS namespace "tsync_net" (list
@@ -129,10 +140,24 @@ constexpr size_t kBuiltInCount = 0;
 tsync::NetworkRef g_builtInUsable[kBuiltInCount > 0 ? kBuiltInCount : 1];
 size_t g_builtInUsableCount = 0;
 
-// The combined priority list (pointers into g_nets' list and kBuiltIn).
+// The combined priority list: pointers into kBuiltIn and into a COPY of the
+// portal list, so a change made meanwhile (Lua link) can't alter the networks
+// of a running attempt. Rebuilt only while no attempt runs (applyNetworks).
 constexpr size_t kPrioMax = tsync::kPortalMaxNetworks + kBuiltInCount;
+tsync::NetworkList g_portalSnapshot;
 tsync::PriorityNetwork g_prio[kPrioMax > 0 ? kPrioMax : 1];
 size_t g_prioCount = 0;
+bool g_netsDirty = false;  // the portal list changed since the snapshot
+
+// The network of the current join, and the one of the last successful sync.
+struct UsedNetwork {
+  bool valid;
+  bool fromPortal;
+  int32_t rssi;
+  char ssid[tsync::kSsidMaxLen + 1];
+};
+UsedNetwork g_joinNet;
+UsedNetwork g_syncNet;
 
 // One scan's candidates, with the access point to join for each.
 struct JoinTarget {
@@ -202,7 +227,7 @@ void ledUpdate(uint32_t now) {
   bool on = false;
   if (g_portalRunning) {
     on = (now / 500) % 2;
-  } else if (g_sync.radioActive()) {
+  } else if (g_sync.radioActive() || g_linkScanning) {
     on = (now / 125) % 2;
   } else if (g_clockSynced) {
     on = (now % 3000) < 60;
@@ -236,6 +261,7 @@ void nmeaTask(void*) {
     const size_t n = tsync::buildNmeaPair(buf, sizeof buf, static_cast<int64_t>(tv.tv_sec),
                                           static_cast<uint32_t>(tv.tv_usec), g_clockSynced);
     if (n) RadioSerial.write(reinterpret_cast<const uint8_t*>(buf), n);
+    g_nmeaPairs = g_nmeaPairs + 1;  // the pair is in the UART FIFO now (~82 ms on the wire)
     vTaskDelayUntil(&last, pdMS_TO_TICKS(TSYNC_NMEA_PERIOD_MS));
   }
 }
@@ -325,7 +351,14 @@ void crsfTask(void*) {
 #endif
 
 // -------------------------------------------------------------- SNTP glue --
-void onTimeSync(struct timeval*) {
+// Runs in lwIP's thread, so it may read SNTP's state.
+void onTimeSync(struct timeval* tv) {
+  uint8_t server = 0;
+  for (uint8_t i = 0; i < 3 && server == 0; ++i) {
+    if (sntp_getreachability(i) & 1) server = i + 1;  // bit 0: its latest request was answered
+  }
+  g_ntpServer = server;
+  if (tv != nullptr) g_lastSyncUnix = static_cast<int32_t>(tv->tv_sec);
   g_clockSynced = true;
   g_syncCount = g_syncCount + 1;
 }
@@ -470,6 +503,17 @@ void adoptDriverNetwork() {
   if (ssid[0] != 0) clearDriverNetwork();
 }
 
+// The priority list from the current portal list (via a fresh snapshot).
+void rebuildPriorityList() {
+  g_portalSnapshot = g_nets.list();
+  g_netsDirty = false;
+  g_prioCount = tsync::buildPriorityList(g_portalSnapshot, kBuiltIn, kBuiltInCount, g_prio, kPrioMax);
+  for (size_t i = 0; i < g_prioCount; ++i) {
+    LOG("[wifi] network %u: %s (%s)\n", static_cast<unsigned>(i + 1), g_prio[i].ssid,
+        g_prio[i].fromPortal ? "portal" : "secrets.h");
+  }
+}
+
 // Builds the priority list: secrets.h's networks, then the portal's. Leaves
 // the radio in station mode (not transmitting) if there is one.
 void loadNetworks() {
@@ -482,11 +526,7 @@ void loadNetworks() {
           "%s\n", kBuiltIn[i].ssid);
     }
   }
-  g_prioCount = tsync::buildPriorityList(g_nets.list(), kBuiltIn, kBuiltInCount, g_prio, kPrioMax);
-  for (size_t i = 0; i < g_prioCount; ++i) {
-    LOG("[wifi] network %u: %s (%s)\n", static_cast<unsigned>(i + 1), g_prio[i].ssid,
-        g_prio[i].fromPortal ? "portal" : "secrets.h");
-  }
+  rebuildPriorityList();
   if (g_prioCount == 0) wifiOff();
 }
 
@@ -575,8 +615,17 @@ void EspSyncHal::onEvent(SyncEvent e) {
     case SyncEvent::RadioFailed:
       LOG("[wifi] radio not started at the capped TX power: attempt skipped\n");
       break;
-    case SyncEvent::Connected:
-      break;  // logged by startNtp()
+    case SyncEvent::Connected: {  // logged by startNtp()
+      const uint8_t c = g_sync.candidate();
+      g_joinNet.valid = c < g_targetCount;
+      if (g_joinNet.valid) {
+        const tsync::PriorityNetwork& p = g_prio[g_targets[c].network];
+        g_joinNet.fromPortal = p.fromPortal;
+        g_joinNet.rssi = g_targets[c].rssi;
+        strlcpy(g_joinNet.ssid, p.ssid, sizeof g_joinNet.ssid);
+      }
+      break;
+    }
     case SyncEvent::NoneInRange:
       LOG("[wifi] none of the known networks in range\n");
       break;
@@ -590,6 +639,7 @@ void EspSyncHal::onEvent(SyncEvent e) {
       LOG("[wifi] sync window over, Wi-Fi off\n");
       break;
     case SyncEvent::NtpSynced: {
+      g_syncNet = g_joinNet;
       const UtcTime t = nowUtc();
       LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u, Wi-Fi off\n", static_cast<long>(t.year), t.month, t.day,
           t.hour, t.minute, t.second);
@@ -609,6 +659,245 @@ void EspSyncHal::onEvent(SyncEvent e) {
       break;
   }
 }
+
+// --------------------------------------------------------------- Lua link --
+// The optional link to the radio's AUX2 (docs/lua-link.md). Everything runs
+// in the loop() task, which also runs the sync schedule and the portal and
+// owns g_nets: no other task touches the list, so no mutex is needed.
+#if TSYNC_LUA_LINK
+static_assert(TSYNC_LINK_TX_PIN != TSYNC_LINK_RX_PIN && TSYNC_LINK_TX_PIN != TSYNC_TX_PIN &&
+                  TSYNC_LINK_RX_PIN != TSYNC_TX_PIN,
+              "TSYNC_LINK_TX_PIN, TSYNC_LINK_RX_PIN and TSYNC_TX_PIN must differ");
+static_assert(TSYNC_LINK_TX_PIN != TSYNC_LED_PIN && TSYNC_LINK_RX_PIN != TSYNC_LED_PIN &&
+                  TSYNC_LINK_TX_PIN != TSYNC_BOOT_BUTTON_PIN && TSYNC_LINK_RX_PIN != TSYNC_BOOT_BUTTON_PIN,
+              "a Lua-link pin is the LED or BOOT pin");
+// Strapping pins (2, 8, 9), the SPI flash (11-17) and USB (18, 19) are out.
+#define TSYNC_LINK_PIN_OK(p) \
+  ((p) >= 0 && (p) <= 21 && (p) != 2 && (p) != 8 && (p) != 9 && ((p) < 11 || (p) > 19))
+static_assert(TSYNC_LINK_PIN_OK(TSYNC_LINK_TX_PIN) && TSYNC_LINK_PIN_OK(TSYNC_LINK_RX_PIN),
+              "Lua-link pins: not a strapping (2, 8, 9), flash (11-17) or USB (18, 19) pin");
+
+HardwareSerial& LinkSerial = Serial0;  // UART0, routed through the GPIO matrix
+
+#if defined(TSYNC_BOARD_XIAO_ESP32C3)
+const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "XIAO"};
+#elif defined(TSYNC_BOARD_SUPERMINI_ESP32C3)
+const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "SUPERMINI"};
+#else
+const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "OTHER"};
+#endif
+
+// Applies a changed portal list to the priority list, once no attempt (and
+// no link scan) runs; until then STATUS says "pend".
+void applyNetworks() {
+  if (!g_netsDirty || g_sync.radioActive() || g_linkScanning) return;
+  LOG("[link] network list changed, from the next attempt on:\n");
+  rebuildPriorityList();
+}
+
+// One scan for the radio's tool: Wi-Fi on at the capped power (as for a
+// sync), non-blocking, at most kLinkScanMaxMs, then off again.
+constexpr uint32_t kLinkScanMaxMs = 10000;
+tsync::link::ScanResult g_scanResults[tsync::link::kMaxScanResults];
+size_t g_scanCount = 0;
+tsync::link::ScanState g_scanState = tsync::link::ScanState::None;
+uint32_t g_scanStartMs = 0;
+uint32_t g_scanCheckedMs = 0;
+
+// Unique SSIDs (the strongest access point of each), strongest first.
+// Hidden ones are left out, and so are 32-byte SSIDs, which the list can't
+// hold (31 at most).
+void collectScan(int16_t found) {
+  g_scanCount = 0;
+  for (int16_t i = 0; i < found; ++i) {
+    const String s = WiFi.SSID(i);
+    if (s.length() == 0 || s.length() > tsync::kSsidMaxLen) continue;
+    const int32_t rssi = WiFi.RSSI(i);
+    size_t k = 0;
+    while (k < g_scanCount && strcmp(g_scanResults[k].ssid, s.c_str()) != 0) ++k;
+    if (k == g_scanCount) {
+      if (g_scanCount < tsync::link::kMaxScanResults) {
+        ++g_scanCount;
+      } else {
+        size_t weakest = 0;  // full: replace the weakest if this one is stronger
+        for (size_t j = 1; j < g_scanCount; ++j) {
+          if (g_scanResults[j].rssi < g_scanResults[weakest].rssi) weakest = j;
+        }
+        if (g_scanResults[weakest].rssi >= rssi) continue;
+        k = weakest;
+      }
+    } else if (g_scanResults[k].rssi >= rssi) {
+      continue;
+    }
+    tsync::link::ScanResult& r = g_scanResults[k];
+    strlcpy(r.ssid, s.c_str(), sizeof r.ssid);
+    r.rssi = rssi;
+    r.open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+  }
+  for (size_t a = 1; a < g_scanCount; ++a) {  // insertion sort, strongest first
+    const tsync::link::ScanResult x = g_scanResults[a];
+    size_t b = a;
+    for (; b > 0 && g_scanResults[b - 1].rssi < x.rssi; --b) g_scanResults[b] = g_scanResults[b - 1];
+    g_scanResults[b] = x;
+  }
+}
+
+void endLinkScan(bool ok, int16_t found) {
+  if (ok) collectScan(found);
+  WiFi.scanDelete();
+  wifiOff();
+  g_scanState = ok ? tsync::link::ScanState::Done : tsync::link::ScanState::Failed;
+  g_linkScanning = false;
+  if (ok) {
+    LOG("[link] scan: %d access points, %u networks\n", found, static_cast<unsigned>(g_scanCount));
+  } else {
+    LOG("[link] scan failed or timed out, Wi-Fi off\n");
+  }
+}
+
+void pollLinkScan() {
+  if (!g_linkScanning) return;
+  const uint32_t now = millis();
+  if (now - g_scanCheckedMs >= 250) {
+    g_scanCheckedMs = now;
+    if (!txPowerWithinCap()) {
+      LOG("[link] TX power above the cap: scan aborted\n");
+      endLinkScan(false, 0);
+      return;
+    }
+  }
+  const int16_t n = WiFi.scanComplete();
+  if (n >= 0) {
+    endLinkScan(true, n);
+  } else if (n != WIFI_SCAN_RUNNING || now - g_scanStartMs >= kLinkScanMaxMs) {
+    endLinkScan(false, 0);
+  }
+}
+
+class EspLinkHost : public tsync::link::LinkHost {
+ public:
+  uint32_t nowMs() override { return millis(); }
+  bool portalRunning() override { return g_portalRunning; }
+
+  void status(tsync::link::Status& s) override {
+    s.synced = g_clockSynced;
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    s.utc = static_cast<int32_t>(tv.tv_sec);
+    s.last = g_lastSyncUnix;
+    s.state = g_sync.state();
+    s.wifi = g_linkScanning         ? tsync::link::WifiUse::Scan
+             : g_sync.radioActive() ? tsync::link::WifiUse::Sync
+                                    : tsync::link::WifiUse::Off;
+    // The network in use (connected, waiting for NTP), else the last that synced.
+    const UsedNetwork& n = (s.state == SyncState::WaitNtp && g_joinNet.valid) ? g_joinNet : g_syncNet;
+    s.src = n.valid ? (n.fromPortal ? 'P' : 'S') : '-';
+    s.rssi = n.valid ? n.rssi : 0;
+    strlcpy(s.ssid, n.valid ? n.ssid : "", sizeof s.ssid);
+    static const char* const kServers[] = {TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3};
+    const uint8_t srv = g_ntpServer;
+    s.ntp = (srv >= 1 && srv <= 3) ? kServers[srv - 1] : nullptr;
+    s.pending = g_netsDirty;
+  }
+
+  tsync::link::ScanStart startScan() override {
+    if (g_linkScanning) return tsync::link::ScanStart::Running;
+    if (g_sync.windowOpen()) return tsync::link::ScanStart::Busy;
+    g_scanCount = 0;
+    g_scanState = tsync::link::ScanState::Failed;
+    // As for a sync attempt: station on, capped, and only then the scan.
+    if (!WiFi.mode(WIFI_STA)) {
+      wifiOff();
+      return tsync::link::ScanStart::Failed;
+    }
+    WiFi.setAutoReconnect(false);
+    if (!capTxPower(STA_STARTED_BIT) || !txPowerWithinCap()) {
+      LOG("[link] scan refused: the TX power cap failed\n");
+      wifiOff();
+      return tsync::link::ScanStart::Failed;
+    }
+    if (WiFi.scanNetworks(true /* async */, false /* no hidden */) != WIFI_SCAN_RUNNING) {
+      wifiOff();
+      return tsync::link::ScanStart::Failed;
+    }
+    g_linkScanning = true;
+    g_scanState = tsync::link::ScanState::Running;
+    g_scanStartMs = g_scanCheckedMs = millis();
+    LOG("[link] scan started (radio's request)\n");
+    return tsync::link::ScanStart::Started;
+  }
+  tsync::link::ScanState scanState() override { return g_scanState; }
+  size_t scanCount() override { return g_scanCount; }
+  bool scanEntry(size_t i, tsync::link::ScanResult& r) override {
+    if (i >= g_scanCount) return false;
+    r = g_scanResults[i];
+    return true;
+  }
+
+  tsync::link::SyncNow requestSync() override {
+    if (g_linkScanning) return tsync::link::SyncNow::Busy;
+    if (g_sync.radioActive()) return tsync::link::SyncNow::Running;
+    applyNetworks();
+    switch (g_sync.requestSync(g_prioCount > 0)) {
+      case tsync::SyncRequest::Started:
+        LOG("[link] sync now (radio's request)\n");
+        return tsync::link::SyncNow::Started;
+      case tsync::SyncRequest::AlreadyRunning:
+        return tsync::link::SyncNow::Running;
+      case tsync::SyncRequest::NoNetworks:
+        break;
+    }
+    return tsync::link::SyncNow::NoNetworks;
+  }
+
+  void listChanged() override {
+    g_netsDirty = true;
+    applyNetworks();
+  }
+
+  // A flash write stops every task that runs from flash, the NMEA task too,
+  // but the UART keeps sending what is in its FIFO. Starting right after the
+  // NMEA task has queued a pair (~82 ms on the wire) keeps the line busy for
+  // that long into the write (docs/lua-link.md §5).
+  void beforeFlashWrite() override {
+    const uint32_t seen = g_nmeaPairs;
+    const uint32_t t0 = millis();
+    while (g_nmeaPairs == seen && millis() - t0 < TSYNC_NMEA_PERIOD_MS + 20) delay(1);
+  }
+  void flashWriteTook(uint32_t ms) override { LOG("[link] flash write: %lu ms\n", static_cast<unsigned long>(ms)); }
+};
+
+EspLinkHost g_linkHost;
+tsync::link::Handler* g_link = nullptr;  // set up in setup(), once g_builtInUsable is known
+
+// UART0's TX now leads to the radio: keep the IDF console off it. ESP_LOGx
+// (the Wi-Fi driver too) and esp_rom_printf would otherwise come out there.
+// A panic dump still would; the radio's tool ignores it (no valid frame).
+int quietVprintf(const char*, va_list) { return 0; }
+
+// Before RadioSerial.begin(): Serial0 was constructed with TX on GPIO21, and
+// moving it detaches GPIO21, which would cut UART1's NMEA output off if UART1
+// already had it.
+void linkBegin() {
+  esp_log_level_set("*", ESP_LOG_NONE);
+  esp_log_set_vprintf(quietVprintf);
+  esp_rom_install_channel_putc(1, nullptr);
+  LinkSerial.setRxBufferSize(512);
+  LinkSerial.begin(TSYNC_LINK_BAUD, SERIAL_8N1, TSYNC_LINK_RX_PIN, TSYNC_LINK_TX_PIN);
+  // Nothing wired: RX idles high instead of floating (the pad's pull-up
+  // from reset, made explicit).
+  gpio_pullup_en(static_cast<gpio_num_t>(TSYNC_LINK_RX_PIN));
+}
+
+// Reads what has arrived and answers complete requests (bounded per call).
+void linkPoll() {
+  if (g_link == nullptr) return;
+  for (int budget = 512; budget > 0 && LinkSerial.available() > 0; --budget) {
+    const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
+    if (n > 0) LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
+  }
+}
+#endif
 
 // ------------------------------------------------------------ setup portal --
 // The reset-reason mapping lives in lib/tsync_core (tested); make sure its
@@ -1046,6 +1335,9 @@ void runPortal() {
     // Serves the pages; its own save never runs (handleSave replaces it), so
     // it never reports a join itself.
     wm.process();
+#if TSYNC_LUA_LINK
+    linkPoll();  // every request gets ER PORTAL
+#endif
     if (g_pending.pending && joinPending(opened)) {
       saved = true;
       break;
@@ -1094,6 +1386,9 @@ void setup() {
   crsfPinToRx();
   xTaskCreate(crsfTask, "crsf", 3072, nullptr, 3, nullptr);
 #else
+#if TSYNC_LUA_LINK
+  linkBegin();  // first: it moves UART0 off GPIO21 (see there)
+#endif
   RadioSerial.begin(TSYNC_NMEA_BAUD, SERIAL_8N1, -1, TSYNC_TX_PIN);
   xTaskCreate(nmeaTask, "nmea", 3072, nullptr, 3, nullptr);
 #endif
@@ -1125,6 +1420,10 @@ void setup() {
       g_builtInUsable[g_builtInUsableCount++] = kBuiltIn[i];
     }
   }
+#if TSYNC_LUA_LINK
+  static tsync::link::Handler link(g_linkHost, g_nets, g_builtInUsable, g_builtInUsableCount, kLinkInfo);
+  g_link = &link;
+#endif
 
   Preferences prefs;
   prefs.begin("tsync", false);
@@ -1143,6 +1442,9 @@ void setup() {
 #if TSYNC_HAVE_SECRETS || defined(TSYNC_PORTAL_PASSWORD)
   LOG("[tsync] %s\n", kPrivateBuildMarker);
 #endif
+#if TSYNC_LUA_LINK
+  LOG("[tsync] Lua link on UART0: RX %d, TX %d, %d baud\n", TSYNC_LINK_RX_PIN, TSYNC_LINK_TX_PIN, TSYNC_LINK_BAUD);
+#endif
 
   if (req == BootRequest::WipeThenPortal) recoveryWipe();
   if (req != BootRequest::None) runPortal();  // reboots once the portal has run
@@ -1153,6 +1455,15 @@ void setup() {
 }
 
 void loop() {
+#if TSYNC_LUA_LINK
+  linkPoll();
+  pollLinkScan();
+  applyNetworks();
+  // While the link's scan has Wi-Fi, the schedule waits (a scan is only
+  // started while no window is open, so this only delays a periodic re-sync).
+  if (!g_linkScanning) g_sync.step();
+#else
   g_sync.step();
+#endif
   delay(20);
 }

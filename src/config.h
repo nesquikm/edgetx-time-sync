@@ -47,6 +47,42 @@
 #define TSYNC_BOOT_WIPE_HOLD_MS 10000
 #endif
 
+// ------------------------------------------------------ Lua link (AUX2) ----
+// Optional second serial link to the radio's AUX2 header (EdgeTX mode LUA,
+// 115200 8N1), so the radio's TimeSync tool can show the status and edit the
+// networks (docs/lua-link.md). With nothing wired it stays silent: it only
+// ever answers valid requests, and RX has a pull-up. 0 = compiled out. Not
+// available in the CRSF build (the module bay has no second UART).
+#ifndef TSYNC_LUA_LINK
+#if defined(TSYNC_MODE_CRSF)
+#define TSYNC_LUA_LINK 0
+#else
+#define TSYNC_LUA_LINK 1
+#endif
+#endif
+#if TSYNC_LUA_LINK && defined(TSYNC_MODE_CRSF)
+#error "TSYNC_LUA_LINK needs the NMEA build: the CRSF bay route has no AUX2 (docs/lua-link.md)"
+#endif
+// UART0 through the GPIO matrix (docs/electrical.md §3). GPIO20 (XIAO D7) is
+// UART0's own RX pin, with a pull-up from reset. GPIO6 (XIAO D4, MTCK) is the
+// only free pin on both boards with a weak pull-up from reset release, so the
+// radio's RX sees an idle-high line through boot; not a strapping pin, no
+// boot-time glitch beyond ~5 ns, and the built-in USB-JTAG (default eFuses)
+// never drives it.
+#ifndef TSYNC_LINK_RX_PIN
+#define TSYNC_LINK_RX_PIN 20
+#endif
+#ifndef TSYNC_LINK_TX_PIN
+#define TSYNC_LINK_TX_PIN 6
+#endif
+#ifndef TSYNC_LINK_BAUD
+#define TSYNC_LINK_BAUD 115200
+#endif
+// Reported over the Lua link (HELLO). Bump on a release.
+#ifndef TSYNC_FW_VERSION
+#define TSYNC_FW_VERSION "1.0.0"
+#endif
+
 // ----------------------------------------------------------- NMEA output ----
 // EdgeTX starts its GPS port at 9600 baud and auto-detects from there.
 #ifndef TSYNC_NMEA_BAUD
