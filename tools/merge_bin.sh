@@ -14,8 +14,13 @@
 # Works from any directory. The build directory is $PLATFORMIO_BUILD_DIR if
 # set, else .pio/build (a build_dir set in platformio.ini isn't followed).
 #
-# Refuses to build a shareable image with credentials in it, which would sit
-# there in plain text (merged images are the ones people share):
+# These images are for your own boards. Published images come only from CI
+# (RELEASING.md): an image built on your computer embeds its local paths
+# (e.g. your home folder, from the framework's __FILE__ strings) and its local
+# build time, so it warns (on stderr) not to share one publicly.
+#
+# Refuses to build an image with credentials in it, which would sit there in
+# plain text (and an image gets copied around more often than planned):
 #   - if a secrets.h (any case) exists under include/, src/ or lib/: config.h
 #     picks one up from any of those;
 #   - if the built firmware contains the marker that src/main.cpp compiles in
@@ -121,6 +126,8 @@ pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o "$out" 
   --flash_mode dio --flash_size 4MB \
   0x0 "$b/bootloader.bin" 0x8000 "$b/partitions.bin" 0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
 cp "$b/firmware.bin" "$app"
+echo "merge_bin.sh: WARNING: $out and $app are a local build: they embed this computer's paths and local build
+  time. Flash them on your own boards, but don't share them publicly: releases are built by CI (RELEASING.md)." >&2
 if [ "${BASH_REMATCH[2]}" = NOLINK ]; then
   echo "wrote $out (flash it at 0x0) and $app (a build without the Lua link: never installed over it), version $version"
 else
