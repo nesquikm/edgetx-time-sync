@@ -400,8 +400,10 @@ UABORT                        -> OK                 (discard, any time)
    chunk: send again from the oldest not done (`n`), forgetting the others in flight (their late replies are
    ignored). Five such restarts in a row without progress: give up (`UABORT`).
 4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO holds 512 bytes and drops what doesn't fit. The tool keeps
-   an estimate (bytes written minus 11.5 bytes/ms since) and writes a line only while it fits under 480 bytes: in
-   practice two `UDATA` lines per `run()` (~50 ms).
+   an estimate (bytes written minus 11 bytes/ms since the last write, counting only d − 1 of the d 10 ms ticks
+   `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the estimate
+   plus the line stays ≤ 480 bytes: in practice up to two `UDATA` lines per `run()` (~50 ms). (The spec's first
+   draft, 11.5 bytes/ms over all d ticks, overflowed the FIFO in a jittered-timing test.)
 5. `UEND`, `UAPPLY`; then `HELLO` every second (up to 30 s) until the ESP32 answers, and `UINFO`: the version and
    `boot` = `NEW` say the update took; the old version with `boot` = `RB` means it was rolled back.
 6. Cancel = `UABORT`, at any point before `UAPPLY`.
@@ -435,8 +437,10 @@ request confirms it anyway).
   right after a sentence pair is queued (as in §5): a typical erase (~45 ms) and program (~10 ms) fit in the gap; a
   rare slow erase (datasheets allow a few hundred ms) can make EdgeTX re-lock its GPS port (~10 s), with no wrong
   time. Wi-Fi stays off for the whole session (`UBEGIN` needs it off; no sync or scan can start).
-- **Time**: two 156-byte chunks per ~50 ms `run()` ≈ 6 KB/s, plus ~0.15 s per sector write: **~3 minutes** for a
-  ~935 KB image (🟡 modelled, not measured; slower if the radio's GUI loop runs slower).
+- **Time**: up to two 156-byte chunks per ~50 ms `run()`, the conservative FIFO estimate and ~0.15 s per sector
+  write: ~4.5 KB/s, **~3.5–4 minutes** for a ~935 KB image (the Lua tests' model of the radio and the ESP32: 218 s;
+  🟡 not measured; slower if the radio's GUI loop runs slower). Over a USB-UART adapter `tools/lua_link.py` has no
+  512-byte FIFO in the way.
 
 ### 7.6 Why not faster
 
