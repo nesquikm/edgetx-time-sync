@@ -30,6 +30,8 @@
 #   SYNC: the first one starts an attempt (state CONNECT, Wi-Fi SYNC); from then on an attempt is running
 #   no sync attempt runs before that, so changes apply at once (pend stays 0)
 #   PORTAL OPEN: ER BUSY while an attempt runs (so here always: the first SYNC started one).
+#   firmware update (UINFO .. UABORT): variant NMEA, inactive OTA slot of 1310720 bytes, boot state "-", no session;
+#           UBEGIN checks its fields first, then gets ER BUSY while Wi-Fi is in use (here always: the attempt runs)
 
 # ---- CRC-16/CCITT-FALSE
 crc	123456789	29B1
@@ -253,3 +255,16 @@ baddecode	TS1 0052 OK 3 4*3E96\n	UDATA
 baddecode	TS1 0053 OK 1*9CDF\n	UEND
 baddecode	TS1 0054 OK 1*549E\n	UAPPLY
 baddecode	TS1 0055 OK X*ECB1\n	UABORT
+
+# ---- firmware update exchanges (§7), continuing the fixture: a sync attempt runs, so UBEGIN gets ER BUSY
+x	TS1 003E UINFO*3FA9\n	TS1 003E OK 1.0.0 XIAO NMEA 1310720 - IDLE*CFEE\n
+x	TS1 003F UBEGIN 1000 A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF*46AD\n	TS1 003F ER BUSY*FA66\n
+x	TS1 0040 UBEGIN 1000*6EA3\n	TS1 0040 ER ARGS*677E\n
+x	TS1 0041 UBEGIN 1000 A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBE*9125\n	TS1 0041 ER ARGS*8C5D\n
+x	TS1 0042 UBEGIN 01000 A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF*E3A3\n	TS1 0042 ER ARGS*A119\n
+x	TS1 0043 UDATA 0 6QEC*AEBE\n	TS1 0043 ER NOSESS*84D2\n
+x	TS1 0044 UEND*82E5\n	TS1 0044 ER NOSESS*AD6F\n
+x	TS1 0045 UAPPLY*BB87\n	TS1 0045 ER NOSESS*7526\n
+x	TS1 0046 UABORT*1BBE\n	TS1 0046 OK*3DA8\n
+x	TS1 0047 UINFO X*9D35\n	TS1 0047 ER ARGS*D6D5\n
+x	TS1 0048 UINFO*96DA\n	TS1 0048 OK 1.0.0 XIAO NMEA 1310720 - IDLE*89C0\n
