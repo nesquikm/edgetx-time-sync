@@ -86,10 +86,28 @@ Text cText(const Frame& f, size_t i, char* out, size_t cap, size_t* len) {
 // Text fields are at most kMaxField hex digits: this many bytes.
 constexpr size_t kTextCap = kMaxField / 2;
 
+// The CRSF build has no link, so a firmware that runs this is NMEA unless
+// it says otherwise.
+const char* variantOf(const LinkInfo& info) { return info.variant != nullptr ? info.variant : "NMEA"; }
+
+const char* sessionWord(update::State s) {
+  switch (s) {
+    case update::State::Idle:
+      return "IDLE";
+    case update::State::Receiving:
+      return "RECV";
+    case update::State::Ready:
+      return "READY";
+  }
+  return "IDLE";
+}
+
+int32_t clampInt(uint32_t v) { return static_cast<int32_t>(v > 0x7FFFFFFF ? 0x7FFFFFFF : v); }
+
 }  // namespace
 
 Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn, size_t builtInCount,
-                 const LinkInfo& info)
+                 const LinkInfo& info, update::Flash* flash)
     : host_(host),
       nets_(nets),
       builtIn_(builtIn),
@@ -107,13 +125,16 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       cacheCrc_(0),
       cacheMs_(0),
       cacheLen_(0),
-      reply_(cacheReply_) {
+      reply_(cacheReply_),
+      update_(flash, info.board, variantOf(info)) {
   cacheReply_[0] = 0;
   memset(rateMs_, 0, sizeof rateMs_);
 }
 
 void Handler::idle() {
-  if (reader_.partial() && host_.nowMs() - lastByteMs_ >= kLineIdleMs) reader_.wipe();
+  const uint32_t now = host_.nowMs();
+  if (reader_.partial() && now - lastByteMs_ >= kLineIdleMs) reader_.wipe();
+  update_.tick(now);
 }
 
 size_t Handler::feed(uint8_t byte) {
@@ -132,7 +153,8 @@ Handler::Cmd Handler::command(const Frame& f) {
   } kCmds[] = {{"HELLO", Cmd::Hello}, {"STATUS", Cmd::Status}, {"NET", Cmd::Net},       {"SCAN", Cmd::Scan},
                {"SCANR", Cmd::ScanR}, {"ADD", Cmd::Add},       {"FORGET", Cmd::Forget}, {"UP", Cmd::Up},
                {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
-               {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}};
+               {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}, {"UINFO", Cmd::UInfo}, {"UBEGIN", Cmd::UBegin},
+               {"UDATA", Cmd::UData}, {"UEND", Cmd::UEnd},     {"UAPPLY", Cmd::UApply}, {"UABORT", Cmd::UAbort}};
   for (const auto& c : kCmds) {
     if (is(f, c.word)) return c.cmd;
   }
@@ -148,6 +170,24 @@ bool Handler::changes(Cmd c) {
     case Cmd::PpwSet:
     case Cmd::PpwClr:
     case Cmd::Wipe:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool Handler::blockedByUpdate(Cmd c) {
+  switch (c) {
+    case Cmd::Add:
+    case Cmd::Forget:
+    case Cmd::Up:
+    case Cmd::Down:
+    case Cmd::PpwSet:
+    case Cmd::PpwClr:
+    case Cmd::Wipe:
+    case Cmd::Sync:
+    case Cmd::Scan:
+    case Cmd::Portal:
       return true;
     default:
       return false;
@@ -192,16 +232,23 @@ size_t Handler::handleLine(const char* line, size_t len) {
   // Only well-formed frames count: a damaged line costs a CRC check and a
   // short reply, the same as an ER RATE would, so counting it would only let
   // line noise lock the radio out.
+  // A firmware update streams ~40 UDATA a second: they neither count nor
+  // get ER RATE.
   const uint32_t now = host_.nowMs();
-  if (!rateAllow(now)) return error(f.id, "RATE");
-  if (host_.portalRunning()) return error(f.id, "PORTAL");
   const Cmd c = command(f);
-  if (!changes(c)) return run(c, f);
+  if (c != Cmd::UData && !rateAllow(now)) return error(f.id, "RATE");
+  if (host_.portalRunning()) return error(f.id, "PORTAL");
+  host_.requestSeen();  // the link works: a firmware on trial confirms itself
+  if (!changes(c)) {
+    if (blockedByUpdate(c) && update_.active()) return error(f.id, "BUSY");
+    return run(c, f);
+  }
   if (cached_ && f.id == cacheId_ && f.crc == cacheCrc_ && now - cacheMs_ < kReplayMs) {
     reply_ = cacheReply_;
     return cacheLen_;
   }
   if (wrote_ && now - lastWriteMs_ < kWritePacingMs) return error(f.id, "WAIT");
+  if (update_.active()) return error(f.id, "BUSY");  // every changing command is blocked
   const size_t n = run(c, f);
   wrote_ = true;
   lastWriteMs_ = host_.nowMs();
@@ -308,6 +355,21 @@ size_t Handler::run(Cmd c, const Frame& f) {
           break;
       }
       return error(f.id, "NOPORTAL");
+    case Cmd::UInfo:
+      return doUInfo(f);
+    case Cmd::UBegin:
+      return doUBegin(f);
+    case Cmd::UData:
+      return doUData(f);
+    case Cmd::UEnd:
+      return doUEnd(f);
+    case Cmd::UApply:
+      return doUApply(f);
+    case Cmd::UAbort:
+      if (f.fields != 0) return error(f.id, "ARGS");
+      update_.abort();
+      out_.begin(f.id, "OK");
+      return finish(f.id);
     case Cmd::Unknown:
       break;
   }
@@ -334,7 +396,7 @@ size_t Handler::doStatus(const Frame& f) {
   out_.integer(haveNet ? s.rssi : 0);
   out_.text(haveNet ? s.ssid : "");
   out_.field(s.ntp == nullptr || s.ntp[0] == 0 ? "-" : plainHostName(s.ntp) ? s.ntp : "?");
-  out_.integer(static_cast<int32_t>(flashMaxMs_ > 0x7FFFFFFF ? 0x7FFFFFFF : flashMaxMs_));
+  out_.integer(clampInt(flashMaxMs_));
   out_.integer(s.pending ? 1 : 0);
   return finish(f.id);
 }
@@ -416,10 +478,11 @@ void Handler::flashBegin() {
   flashStartMs_ = host_.nowMs();
 }
 
-void Handler::flashEnd() {
-  const uint32_t took = host_.nowMs() - flashStartMs_;
-  if (took > flashMaxMs_) flashMaxMs_ = took;
-  host_.flashWriteTook(took);
+void Handler::flashEnd() { flashTook(host_.nowMs() - flashStartMs_); }
+
+void Handler::flashTook(uint32_t ms) {
+  if (ms > flashMaxMs_) flashMaxMs_ = ms;
+  host_.flashWriteTook(ms);
 }
 
 size_t Handler::netResult(uint16_t id, NetResult r) {
@@ -539,6 +602,126 @@ size_t Handler::doPpwSet(const Frame& f) {
   flashEnd();
   memset(pw, 0, sizeof pw);
   return netResult(f.id, r);
+}
+
+// ------------------------------------------------------- firmware update --
+
+size_t Handler::doUInfo(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  out_.begin(f.id, "OK");
+  out_.field(info_.fw);
+  out_.field(info_.board);
+  out_.field(variantOf(info_));
+  out_.integer(clampInt(update_.capacity()));
+  out_.field(host_.bootState());
+  out_.field(sessionWord(update_.state()));
+  return finish(f.id);
+}
+
+size_t Handler::doUBegin(const Frame& f) {
+  int32_t size = 0;
+  uint8_t sha[Sha256::kDigestLen];
+  size_t shaLen = 0;
+  if (f.fields != 2 || !decodeInt(f.field[0], f.fieldLen[0], 0, INT32_MAX, &size) ||
+      !decodeText(f.field[1], f.fieldLen[1], sha, sizeof sha, &shaLen) || shaLen != sizeof sha) {
+    return error(f.id, "ARGS");
+  }
+  if (host_.wifiInUse()) return error(f.id, "BUSY");
+  switch (update_.begin(static_cast<uint32_t>(size), sha, host_.nowMs())) {
+    case update::Result::Ok:
+      out_.begin(f.id, "OK");
+      out_.integer(static_cast<int32_t>(update::kChunk));
+      out_.integer(static_cast<int32_t>(update_.chunks()));
+      return finish(f.id);
+    case update::Result::Size:
+      return errorNum(f.id, "SIZE", update_.capacity());
+    case update::Result::NoOta:
+      return error(f.id, "NOOTA");
+    case update::Result::FlashFail:
+      return error(f.id, "FLASH");
+    default:
+      break;
+  }
+  return error(f.id, "INTERNAL");
+}
+
+size_t Handler::errorNum(uint16_t id, const char* code, uint32_t v) {
+  out_.begin(id, "ER");
+  out_.field(code);
+  out_.integer(clampInt(v));
+  return finish(id);
+}
+
+size_t Handler::doUData(const Frame& f) {
+  int32_t seq = 0;
+  if (f.fields != 2 || !decodeInt(f.field[0], f.fieldLen[0], 0, INT32_MAX, &seq)) return error(f.id, "ARGS");
+  if (!update_.active()) return error(f.id, "NOSESS");
+  uint8_t chunk[update::kChunk];
+  size_t n = 0;
+  if (!decodeBase64(f.field[1], f.fieldLen[1], chunk, sizeof chunk, &n)) return error(f.id, "ARGS");
+  // A sector chunk erases and programs 4 KB before the reply: timed like
+  // any other flash write the link causes (STATUS flash).
+  const uint32_t start = host_.nowMs();
+  const update::Result r = update_.data(static_cast<uint32_t>(seq), chunk, n, start);
+  if (update_.flushed()) flashTook(host_.nowMs() - start);
+  switch (r) {
+    case update::Result::Ok:
+      out_.begin(f.id, "OK");
+      out_.integer(clampInt(update_.next()));
+      return finish(f.id);
+    case update::Result::Gap:
+      return errorNum(f.id, "GAP", update_.next());
+    case update::Result::NoSession:
+      return error(f.id, "NOSESS");
+    case update::Result::Args:
+      return error(f.id, "ARGS");
+    case update::Result::Image:
+      return error(f.id, "IMAGE", image::checkWord(update_.imageError()));
+    case update::Result::FlashFail:
+      return error(f.id, "FLASH");
+    default:
+      break;
+  }
+  return error(f.id, "INTERNAL");
+}
+
+size_t Handler::doUEnd(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  switch (update_.end(host_.nowMs())) {
+    case update::Result::Ok:
+      out_.begin(f.id, "OK");
+      return finish(f.id);
+    case update::Result::Gap:
+      return errorNum(f.id, "GAP", update_.next());
+    case update::Result::NoSession:
+      return error(f.id, "NOSESS");
+    case update::Result::Hash:
+      return error(f.id, "HASH");
+    case update::Result::Verify:
+      return error(f.id, "VERIFY");
+    default:
+      break;
+  }
+  return error(f.id, "INTERNAL");
+}
+
+size_t Handler::doUApply(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  switch (update_.apply(host_.nowMs())) {
+    case update::Result::Ok:
+      host_.restartAfterReply();
+      out_.begin(f.id, "OK");
+      return finish(f.id);
+    case update::Result::NoSession:
+      return error(f.id, "NOSESS");
+    case update::Result::NotReady:
+      return error(f.id, "STATE");
+    case update::Result::Store:
+      return error(f.id, "STORE");
+    default:
+      break;
+  }
+  return error(f.id, "INTERNAL");
 }
 
 }  // namespace link

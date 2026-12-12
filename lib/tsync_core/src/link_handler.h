@@ -9,11 +9,12 @@
 //
 // Rules applied to every request, in this order: frame errors (CRC, VERSION,
 // FORMAT), the rate limit (at most 10 requests let through in any 1 s span, a
-// sliding window; damaged lines and requests answered ER RATE don't count),
-// the portal (ER PORTAL), a repeat of the last changing request (same id and
-// CRC within 5 s: its reply again, not executed again), flash pacing (a
-// changing request within 500 ms of the previous one: ER WAIT), then the
-// command.
+// sliding window; damaged lines, requests answered ER RATE and UDATA don't
+// count), the portal (ER PORTAL), a repeat of the last changing request (same
+// id and CRC within 5 s: its reply again, not executed again), flash pacing (a
+// changing request within 500 ms of the previous one: ER WAIT), a firmware
+// update in progress (ER BUSY for the commands it excludes, docs/lua-link.md
+// §3 step 10), then the command.
 #pragma once
 
 #include <stddef.h>
@@ -22,6 +23,7 @@
 #include "lua_link.h"
 #include "network_manager.h"
 #include "network_priority.h"
+#include "update_session.h"
 #include "wifi_sync.h"
 
 namespace tsync {
@@ -89,18 +91,32 @@ class LinkHost {
   // NMEA task's next sentence pair here), and the time it took.
   virtual void beforeFlashWrite() {}
   virtual void flashWriteTook(uint32_t) {}
+
+  // Firmware update (docs/lua-link.md §7).
+  // Wi-Fi is in use (a sync window is open or a scan runs): UBEGIN gets
+  // ER BUSY.
+  virtual bool wifiInUse() = 0;
+  // A request got past the frame checks, the rate limit and the portal
+  // check: the firmware confirms itself if it is on trial (§7.4).
+  virtual void requestSeen() {}
+  // UINFO's boot field: "NEW", "RB" or "-".
+  virtual const char* bootState() { return "-"; }
+  // UAPPLY succeeded: restart once this reply is on the wire.
+  virtual void restartAfterReply() {}
 };
 
 struct LinkInfo {
-  const char* fw;     // a field: 1..kMaxField bytes of 0x21..0x7E, no '*'
-  const char* board;  // XIAO, SUPERMINI, OTHER
+  const char* fw;       // a field: 1..kMaxField bytes of 0x21..0x7E, no '*'
+  const char* board;    // XIAO, SUPERMINI, OTHER
+  const char* variant;  // NMEA (the CRSF build has no link)
 };
 
 class Handler {
  public:
   // builtIn: the usable secrets.h networks (valid, non-empty SSIDs), in order.
+  // flash: the inactive OTA slot for UBEGIN..UAPPLY; nullptr = no updates.
   Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn, size_t builtInCount,
-          const LinkInfo& info);
+          const LinkInfo& info, update::Flash* flash = nullptr);
 
   // One received byte. Returns the length of the reply to send (in reply()),
   // or 0 when there is nothing to send.
@@ -114,12 +130,40 @@ class Handler {
   const char* reply() const { return reply_; }
   // The longest flash-writing command so far (STATUS "flash"), ms.
   uint32_t longestFlashMs() const { return flashMaxMs_; }
+  // A firmware update session is open (UBEGIN .. its end): the firmware
+  // keeps Wi-Fi off and the sync schedule still meanwhile.
+  bool updating() const { return update_.active(); }
 
  private:
-  enum class Cmd : uint8_t { Unknown, Hello, Status, Net, Scan, ScanR, Add, Forget, Up, Down, Sync, PpwSet, PpwClr, Wipe, Portal };
+  enum class Cmd : uint8_t {
+    Unknown,
+    Hello,
+    Status,
+    Net,
+    Scan,
+    ScanR,
+    Add,
+    Forget,
+    Up,
+    Down,
+    Sync,
+    PpwSet,
+    PpwClr,
+    Wipe,
+    Portal,
+    UInfo,
+    UBegin,
+    UData,
+    UEnd,
+    UApply,
+    UAbort
+  };
   static Cmd command(const Frame& f);
   static bool changes(Cmd c);
+  // Refused with ER BUSY while a firmware update session is open.
+  static bool blockedByUpdate(Cmd c);
   size_t error(uint16_t id, const char* code, const char* detail = nullptr);
+  size_t errorNum(uint16_t id, const char* code, uint32_t v);
   size_t finish(uint16_t id);
   size_t run(Cmd c, const Frame& f);
   bool rateAllow(uint32_t now);
@@ -129,6 +173,12 @@ class Handler {
   size_t doAdd(const Frame& f);
   size_t doMove(Cmd c, const Frame& f);
   size_t doPpwSet(const Frame& f);
+  size_t doUInfo(const Frame& f);
+  size_t doUBegin(const Frame& f);
+  size_t doUData(const Frame& f);
+  size_t doUEnd(const Frame& f);
+  size_t doUApply(const Frame& f);
+  void flashTook(uint32_t ms);
   size_t netResult(uint16_t id, NetResult r);
   // A mutating NetworkManager call, timed and paced.
   void flashBegin();
@@ -168,6 +218,7 @@ class Handler {
   char cacheReply_[kMaxReplyLine + 1];
   size_t cacheLen_;
   const char* reply_;
+  update::Session update_;
 };
 
 }  // namespace link

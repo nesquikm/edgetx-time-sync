@@ -16,6 +16,8 @@
 
 #include "link_handler.h"
 #include "lua_link.h"
+#include "sha256.h"
+#include "update_session.h"
 
 using namespace tsync;
 using namespace tsync::link;
@@ -164,20 +166,63 @@ class FakeHost : public LinkHost {
     return PortalOpen::Opening;
   }
   void listChanged() override { ++listChanges; }
+  bool wifiInUse() override { return syncRunning || scanBusy || scan == ScanState::Running; }
+  int seen = 0;
+  const char* boot = "-";
+  int restarts = 0;
+  void requestSeen() override { ++seen; }
+  const char* bootState() override { return boot; }
+  void restartAfterReply() override { ++restarts; }
   void beforeFlashWrite() override { ++flashCalls; }
   void flashWriteTook(uint32_t ms) override { tookLog.push_back(ms); }
 };
 
+// The inactive OTA slot: stores what is written; can fail; may move the
+// fake clock per write (a sector erase + program).
+class FakeFlash : public update::Flash {
+ public:
+  uint32_t cap = 1310720;
+  FakeHost* host = nullptr;
+  uint32_t writeMs = 0;
+  bool failBegin = false, failWrite = false, failFinish = false, failActivate = false;
+  int begins = 0, writes = 0, finishes = 0, activates = 0, aborts = 0;
+  std::vector<uint8_t> data;
+  uint32_t capacity() override { return cap; }
+  bool begin(uint32_t) override {
+    ++begins;
+    data.clear();
+    return !failBegin;
+  }
+  bool write(const uint8_t* d, size_t n) override {
+    ++writes;
+    if (host != nullptr) host->now += writeMs;
+    if (failWrite) return false;
+    data.insert(data.end(), d, d + n);
+    return true;
+  }
+  bool finish() override {
+    ++finishes;
+    return !failFinish;
+  }
+  bool activate() override {
+    ++activates;
+    return !failActivate;
+  }
+  void abort() override { ++aborts; }
+};
+
 const NetworkRef kBuiltIn[] = {{"home", "homepassword"}, {"hotspot", nullptr}};
-const LinkInfo kInfo = {"1.0.0", "XIAO"};
+const LinkInfo kInfo = {"1.0.0", "XIAO", "NMEA"};
 
 struct Rig {
   MemStore store;
   FakeHost host;
   NetworkManager nets;
+  FakeFlash flash;
   Handler h;
   explicit Rig(const char* compiledPw = nullptr)
-      : nets(store, compiledPw), h(host, nets, kBuiltIn, 2, kInfo) {
+      : nets(store, compiledPw), h(host, nets, kBuiltIn, 2, kInfo, &flash) {
+    flash.host = &host;
     NetworkList l;
     l.save("cafe", "");
     l.save("home", "homepassword");
@@ -341,8 +386,12 @@ static void test_vectors_frame() {
     TEST_ASSERT_EQUAL_CHAR('\n', line.back());
     const uint16_t id = static_cast<uint16_t>(strtol(r[2].c_str(), nullptr, 16));
     const std::vector<std::string> tok = split(r[3]);
+    // A request is parsed by the request rules (UDATA's long data field
+    // makes a line up to 234 bytes), a reply by the reply rules.
+    const bool reply = tok[0] == "OK" || tok[0] == "ER";
     Frame f;
-    TEST_ASSERT_TRUE_MESSAGE(parseLine(line.data(), line.size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok,
+    TEST_ASSERT_TRUE_MESSAGE(parseLine(line.data(), line.size() - 1, reply ? kMaxReplyLine : kMaxRequestLine,
+                                       reply ? kMaxReplyFields : kMaxRequestFields, f) == Parse::Ok,
                              line.c_str());
     TEST_ASSERT_EQUAL_HEX16(id, f.id);
     TEST_ASSERT_EQUAL_STRING(tok[0].c_str(), std::string(f.word, f.wordLen).c_str());
@@ -350,11 +399,28 @@ static void test_vectors_frame() {
     for (size_t i = 1; i < tok.size(); ++i) {
       TEST_ASSERT_EQUAL_STRING(tok[i].c_str(), std::string(f.field[i - 1], f.fieldLen[i - 1]).c_str());
     }
+    // Encoding: the id and tokens, then the CRC.
+    char head[16];
+    snprintf(head, sizeof head, "TS1 %04X ", id);
+    const std::string body = head + r[3];
+    char tail[8];
+    snprintf(tail, sizeof tail, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+    TEST_ASSERT_EQUAL_STRING(line.c_str(), (body + tail).c_str());
+    // The reply builder writes the same line when it is within the reply
+    // rules (it never writes the longer UDATA line).
     ReplyBuilder b;
     b.begin(id, tok[0].c_str());
-    for (size_t i = 1; i < tok.size(); ++i) b.field(tok[i].c_str());
+    bool fits = line.size() <= kMaxReplyLine;
+    for (size_t i = 1; i < tok.size(); ++i) {
+      b.field(tok[i].c_str());
+      fits = fits && tok[i].size() <= kMaxField;
+    }
     const size_t n = b.finish();
-    TEST_ASSERT_EQUAL_STRING(line.c_str(), std::string(b.data(), n).c_str());
+    if (fits) {
+      TEST_ASSERT_EQUAL_STRING(line.c_str(), std::string(b.data(), n).c_str());
+    } else {
+      TEST_ASSERT_EQUAL_UINT32(0, n);
+    }
   }
 }
 
@@ -399,12 +465,16 @@ static void test_vectors_exchanges() {
 
 // The reply shapes of docs/lua-link.md §4, as the clients check them: a
 // reply line (with its LF) to cmd that a client accepts. Each shape is a
-// list of field forms: i = integer, f = flag, t = text, a = any field, or a
-// literal word list "W:A|B|C".
+// list of field forms: i = integer, n = integer >= 0, f = flag, t = text,
+// a = any field, or a literal word list "W:A|B|C".
 static bool fieldFits(const std::string& form, const std::string& v) {
   if (form == "i") {
     int32_t x = 0;
     return decodeInt(v.data(), v.size(), INT32_MIN, INT32_MAX, &x);
+  }
+  if (form == "n") {
+    int32_t x = 0;
+    return decodeInt(v.data(), v.size(), 0, INT32_MAX, &x);
   }
   if (form == "f") return v == "0" || v == "1";
   if (form == "t") {
@@ -435,6 +505,12 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       {"PPWCLR", {{}}},
       {"WIPE", {{}}},
       {"PORTAL", {{}}},
+      {"UINFO", {{"a", "W:XIAO|SUPERMINI|OTHER", "W:NMEA|CRSF", "n", "W:NEW|RB|-", "W:IDLE|RECV|READY"}}},
+      {"UBEGIN", {{"n", "n"}}},
+      {"UDATA", {{"n"}}},
+      {"UEND", {{}}},
+      {"UAPPLY", {{}}},
+      {"UABORT", {{}}},
   };
   if (line.empty() || line.back() != '\n') return false;
   Frame f;
@@ -1216,7 +1292,9 @@ static void test_fuzz() {
   };
   const std::vector<std::string> base = {req(1, "HELLO"), req(2, "NET 1"), req(3, "ADD " + hex("x") + " -"),
                                          req(4, "UP 1 " + hex("home")), req(5, "SCANR 0"), req(6, "WIPE ERASE"),
-                                         req(7, "PPWSET " + hex("abcdefgh"))};
+                                         req(7, "PPWSET " + hex("abcdefgh")), req(8, "UINFO"),
+                                         req(9, "UBEGIN 1000 " + std::string(64, 'A')), req(10, "UDATA 0 AAAA"),
+                                         req(11, "UEND"), req(12, "UAPPLY"), req(13, "UABORT")};
   int replies = 0;
   for (int iter = 0; iter < 20000; ++iter) {
     std::string l;
@@ -1376,6 +1454,108 @@ static void test_flash_longest_kept_and_clamped() {
   TEST_ASSERT_TRUE_MESSAGE(s.find(" 2147483647 0*") != std::string::npos, s.c_str());
 }
 
+// RFC 4648 §10 and the strict rules: canonical only, padding only at the
+// end, the length a multiple of 4, nothing past cap.
+static void test_base64() {
+  const char* const kVec[][2] = {{"", ""},         {"f", "Zg=="},         {"fo", "Zm8="},     {"foo", "Zm9v"},
+                                 {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"}};
+  for (const auto& v : kVec) {
+    uint8_t out[16];
+    size_t len = 99;
+    TEST_ASSERT_TRUE_MESSAGE(decodeBase64(v[1], strlen(v[1]), out, sizeof out, &len), v[1]);
+    TEST_ASSERT_EQUAL_UINT32(strlen(v[0]), len);
+    if (len > 0) TEST_ASSERT_EQUAL_MEMORY(v[0], out, len);
+    // Exactly enough room is enough; one byte less isn't.
+    TEST_ASSERT_TRUE(decodeBase64(v[1], strlen(v[1]), out, strlen(v[0]), &len));
+    if (len > 0) {
+      len = 99;
+      TEST_ASSERT_FALSE(decodeBase64(v[1], strlen(v[1]), out, strlen(v[0]) - 1, &len));
+      TEST_ASSERT_EQUAL_UINT32(0, len);
+    }
+  }
+  const char* const kBad[] = {"Zg",       "Zg=",      "Zm9vY",    "Zm9vYg=",  "Zm9vYg===", "Z===",     "====",
+                              "=Zm9",     "Zm=v",     "Zg==Zg==", "Zm8=Zm9v", "Zm9-",      "Zm9_",     "Zm9 ",
+                              "Zm9.",     "Zh==",     "Zm9=",     "Zm-=",     "Zg=a",      "AB=\x00", "Zm9vYh=="};
+  for (const char* b : kBad) {
+    uint8_t out[16];
+    size_t len = 99;
+    TEST_ASSERT_FALSE_MESSAGE(decodeBase64(b, strlen(b), out, sizeof out, &len), b);
+    TEST_ASSERT_EQUAL_UINT32(0, len);
+  }
+  // A NUL inside the field is not a digit.
+  uint8_t out[160];
+  size_t len = 0;
+  TEST_ASSERT_FALSE(decodeBase64("Zm\0v", 4, out, sizeof out, &len));
+  // Every byte value, at every position of a group: encoded here, decoded there.
+  static const char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (int pos = 0; pos < 3; ++pos) {
+    for (int v = 0; v < 256; ++v) {
+      for (int n = pos + 1; n <= 3; ++n) {
+        uint8_t in[3] = {0x5A, 0xA5, 0x3C};
+        in[pos] = static_cast<uint8_t>(v);
+        const uint32_t g = (static_cast<uint32_t>(in[0]) << 16) | (n > 1 ? in[1] << 8 : 0) | (n > 2 ? in[2] : 0);
+        char e[5] = {kAlpha[(g >> 18) & 63], kAlpha[(g >> 12) & 63], n > 1 ? kAlpha[(g >> 6) & 63] : '=',
+                     n > 2 ? kAlpha[g & 63] : '=', 0};
+        TEST_ASSERT_TRUE_MESSAGE(decodeBase64(e, 4, out, 3, &len), e);
+        TEST_ASSERT_EQUAL_UINT32(n, len);
+        TEST_ASSERT_EQUAL_MEMORY(in, out, n);
+      }
+    }
+  }
+  // Non-canonical: any non-zero unused bit is refused, every canonical form taken.
+  for (int a = 0; a < 64; ++a) {
+    for (int b = 0; b < 64; ++b) {
+      const char e2[5] = {kAlpha[a], kAlpha[b], '=', '=', 0};
+      TEST_ASSERT_EQUAL((b & 15) == 0, decodeBase64(e2, 4, out, 3, &len));
+      const char e3[5] = {kAlpha[a], kAlpha[a ^ b], kAlpha[b], '=', 0};
+      TEST_ASSERT_EQUAL((b & 3) == 0, decodeBase64(e3, 4, out, 3, &len));
+    }
+  }
+  // A whole chunk: 156 bytes = 208 characters, no padding.
+  std::string chunk;
+  for (int i = 0; i < 52; ++i) chunk += "AAEC";
+  TEST_ASSERT_TRUE(decodeBase64(chunk.data(), chunk.size(), out, 156, &len));
+  TEST_ASSERT_EQUAL_UINT32(156, len);
+  TEST_ASSERT_EQUAL_HEX8(0x02, out[155]);
+  TEST_ASSERT_FALSE(decodeBase64(chunk.data(), chunk.size(), out, 155, &len));
+}
+
+// Only UDATA's data field (field 1 of a request whose word is exactly
+// UDATA) may be longer than 128 bytes: up to 208.
+static void test_parse_udata_field() {
+  auto line = [](const std::string& body) {
+    char tail[8];
+    const std::string b = "TS1 0001 " + body;
+    snprintf(tail, sizeof tail, "*%04X", crc16(reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+    return b + tail;
+  };
+  auto parse = [](const std::string& l, size_t maxLine, size_t maxFields) {
+    Frame f;
+    return parseLine(l.data(), l.size(), maxLine, maxFields, f);
+  };
+  const std::string f128(128, 'A'), f129(129, 'A'), f208(208, 'A'), f209(209, 'A');
+  const size_t L = kMaxRequestLine, F = kMaxRequestFields;
+  TEST_ASSERT_TRUE(parse(line("UDATA 9999 " + f208), L, F) == Parse::Ok);
+  TEST_ASSERT_TRUE(parse(line("UDATA 0 " + f129), L, F) == Parse::Ok);
+  TEST_ASSERT_TRUE(parse(line("UDATA 9999 " + f209), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UDATA " + f129 + " 0"), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UDATA 0 " + f128 + " " + f129), 400, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UDATA 0 1 " + f129), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UDATAX 0 " + f129), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UDAT 0 " + f129), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("XDATA 0 " + f129), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("UBEGIN 0 " + f129), L, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("ADD " + f128 + " " + f128), 400, F) == Parse::Ok);
+  TEST_ASSERT_TRUE(parse(line("ADD " + f128 + " " + f129), 400, F) == Parse::BadFormat);
+  TEST_ASSERT_TRUE(parse(line("OK 0 " + f129), 400, kMaxReplyFields) == Parse::BadFormat);
+  // The longest UDATA line, 234 bytes with its LF, fits a request.
+  const std::string longest = line("UDATA 9999 " + f208);
+  TEST_ASSERT_EQUAL_UINT32(233, longest.size());
+  Frame f;
+  TEST_ASSERT_TRUE(parseLine(longest.data(), longest.size(), L, F, f) == Parse::Ok);
+  TEST_ASSERT_EQUAL_UINT32(208, f.fieldLen[1]);
+}
+
 static void test_decode_int_ranges() {
   int32_t v = 0;
   TEST_ASSERT_TRUE(decodeInt("65535", 5, 0, 65535, &v));
@@ -1384,6 +1564,401 @@ static void test_decode_int_ranges() {
   TEST_ASSERT_FALSE(decodeInt("12345678901", 11, INT32_MIN, INT32_MAX, &v));
   TEST_ASSERT_FALSE(decodeInt("-", 1, INT32_MIN, INT32_MAX, &v));
   TEST_ASSERT_FALSE(decodeInt("9999999999", 10, INT32_MIN, INT32_MAX, &v));
+}
+
+// ------------------------------------------------------- firmware update --
+
+static std::string b64(const uint8_t* d, size_t n) {
+  static const char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string o;
+  for (size_t i = 0; i < n; i += 3) {
+    const uint32_t g = (static_cast<uint32_t>(d[i]) << 16) | (i + 1 < n ? d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+    o += kA[(g >> 18) & 63];
+    o += kA[(g >> 12) & 63];
+    o += i + 1 < n ? kA[(g >> 6) & 63] : '=';
+    o += i + 2 < n ? kA[g & 63] : '=';
+  }
+  return o;
+}
+
+// An app image of size bytes with a valid head (§7.1) and its SHA-256 appended.
+static std::vector<uint8_t> appImage(uint32_t size, const char* desc = "TSYNC-IMAGE 1 XIAO NMEA 1.1.0") {
+  std::vector<uint8_t> b(size);
+  for (uint32_t i = 0; i < size; ++i) b[i] = static_cast<uint8_t>(i * 13 + (i >> 9));
+  memset(b.data(), 0, image::kHeadLen);
+  const uint8_t head[] = {0xE9, 5};
+  memcpy(b.data(), head, 2);
+  b[12] = 5;
+  b[23] = 1;
+  const uint8_t seg[] = {0x20, 0x00, 0x0B, 0x3C, 0xA8, 0xC3, 0x02, 0x00, 0x32, 0x54, 0xCD, 0xAB};
+  memcpy(&b[24], seg, sizeof seg);
+  memcpy(&b[image::kDescOffset], desc, strlen(desc));
+  Sha256 h;
+  h.update(b.data(), size - 32);
+  h.finish(&b[size - 32]);
+  return b;
+}
+
+static std::string shaHex(const std::vector<uint8_t>& img) {
+  char out[65];
+  encodeText(img.data() + img.size() - 32, 32, out, sizeof out);
+  return out;
+}
+
+static std::string udata(const std::vector<uint8_t>& img, uint32_t seq) {
+  const size_t off = update::kChunk * seq;
+  const size_t n = img.size() - off < update::kChunk ? img.size() - off : update::kChunk;
+  return "UDATA " + std::to_string(seq) + " " + b64(img.data() + off, n);
+}
+
+static void test_uinfo() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UINFO")), 1, "OK 1.0.0 XIAO NMEA 1310720 - IDLE"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UINFO 1")), 2, "ER ARGS"));
+  rig.host.boot = "NEW";
+  rig.flash.cap = 0xFFFFFFFF;  // clamped to int32
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UINFO")), 3, "OK 1.0.0 XIAO NMEA 2147483647 NEW IDLE"));
+  rig.host.boot = "RB";
+  rig.flash.cap = 0;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UINFO")), 4, "OK 1.0.0 XIAO NMEA 0 RB IDLE"));
+  rig.host.boot = "bad field";  // a host bug: never a bad line
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "UINFO")), 5, "ER INTERNAL"));
+  // No flash at all, and a LinkInfo without a variant (NMEA: CRSF has no link).
+  MemStore s;
+  FakeHost host;
+  NetworkManager n(s, nullptr);
+  n.load();
+  const LinkInfo old = {"0.9", "SUPERMINI", nullptr};
+  Handler h(host, n, nullptr, 0, old);
+  TEST_ASSERT_TRUE(replyIs(feedAll(h, req(6, "UINFO")), 6, "OK 0.9 SUPERMINI NMEA 0 - IDLE"));
+  TEST_ASSERT_TRUE(replyIs(feedAll(h, req(7, "UBEGIN 1000 " + std::string(64, 'A'))), 7, "ER NOOTA"));
+  TEST_ASSERT_FALSE(h.updating());
+  // The longest UINFO fits a reply.
+  const std::string fw(kMaxField, '~');
+  const LinkInfo big = {fw.c_str(), "SUPERMINI", "NMEA"};
+  FakeFlash fl;
+  fl.cap = 0x7FFFFFFF;
+  host.boot = "NEW";
+  Handler h2(host, n, nullptr, 0, big, &fl);
+  const std::string sha = std::string(64, 'A');
+  host.now += 2000;
+  TEST_ASSERT_TRUE(replyIs(feedAll(h2, req(8, "UBEGIN 1000 " + sha)), 8, "OK 156 7"));
+  const std::string r = feedAll(h2, req(0xFFFF, "UINFO"));
+  TEST_ASSERT_TRUE(replyIs(r, 0xFFFF, "OK " + fw + " SUPERMINI NMEA 2147483647 NEW RECV"));
+  TEST_ASSERT_TRUE(r.size() <= kMaxReplyLine);
+}
+
+static void test_ubegin() {
+  Rig rig;
+  const std::string sha(64, 'A');
+  const char* bad[] = {"UBEGIN", "UBEGIN 1000", "UBEGIN 1000 AAAA", "UBEGIN 01000 AA", "UBEGIN -1 AA",
+                       "UBEGIN 2147483648 AA", "UBEGIN X AA", "UBEGIN 1000 -"};
+  for (const char* b : bad) {
+    std::string l = b;
+    if (l.size() > 7 && l.substr(l.size() - 3) == " AA") l = l.substr(0, l.size() - 2) + sha;
+    TEST_ASSERT_TRUE_MESSAGE(replyIs(rig.send(req(1, l)), 1, "ER ARGS"), b);
+    rig.host.now += 1000;
+  }
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UBEGIN 1000 " + std::string(62, 'A'))), 2, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN 1000 " + std::string(66, 'A'))), 3, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UBEGIN 1000 " + std::string(64, 'a'))), 4, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "UBEGIN 1000 " + sha + " 1")), 5, "ER ARGS"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "UBEGIN 383 " + sha)), 6, "ER SIZE 1310720"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UBEGIN 1310721 " + sha)), 7, "ER SIZE 1310720"));
+  TEST_ASSERT_EQUAL_INT(0, rig.flash.begins);
+  // Wi-Fi in use (a sync window or a scan): BUSY, nothing started.
+  rig.host.syncRunning = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "UBEGIN 1000 " + sha)), 8, "ER BUSY"));
+  rig.host.syncRunning = false;
+  rig.host.scan = ScanState::Running;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(9, "UBEGIN 1000 " + sha)), 9, "ER BUSY"));
+  rig.host.scan = ScanState::None;
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_EQUAL_INT(0, rig.flash.begins);
+  rig.host.now += 1000;
+  rig.flash.failBegin = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, "UBEGIN 1000 " + sha)), 10, "ER FLASH"));
+  TEST_ASSERT_FALSE(rig.h.updating());
+  rig.flash.failBegin = false;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "UBEGIN 1310720 " + sha)), 11, "OK 156 8403"));
+  TEST_ASSERT_TRUE(rig.h.updating());
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(12, "UBEGIN 384 " + sha)), 12, "OK 156 3"));
+  // The same line again (a lost reply): executed again, not a cached reply.
+  const int b = rig.flash.begins;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(12, "UBEGIN 384 " + sha)), 12, "OK 156 3"));
+  TEST_ASSERT_EQUAL_INT(b + 1, rig.flash.begins);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(13, "UINFO")), 13, "OK 1.0.0 XIAO NMEA 1310720 - RECV"));
+}
+
+static void test_udata_errors() {
+  Rig rig;
+  const auto img = appImage(1000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, udata(img, 0))), 1, "ER NOSESS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UBEGIN 1000 " + shaHex(img))), 2, "OK 156 7"));
+  const char* bad[] = {"UDATA", "UDATA 0", "UDATA -1 AAAA", "UDATA 01 AAAA", "UDATA X AAAA", "UDATA 0 AAA",
+                       "UDATA 0 AA=A", "UDATA 0 AB==", "UDATA 0 AAAA AAAA", "UDATA 7 AAAA", "UDATA 0 AAAA",
+                       "UDATA 2147483648 AAAA"};
+  for (const char* b : bad) TEST_ASSERT_TRUE_MESSAGE(replyIs(rig.send(req(3, b)), 3, "ER ARGS"), b);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, udata(img, 1))), 4, "ER GAP 0"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, udata(img, 0))), 5, "OK 1"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, udata(img, 0))), 5, "OK 1"));  // a repeat
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, udata(img, 6))), 6, "ER GAP 1"));
+  // The last chunk is short: a full-length one there is wrong.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UDATA 1 " + b64(img.data(), 155))), 7, "ER ARGS"));
+  TEST_ASSERT_TRUE(rig.h.updating());
+  // A wrong board: IMAGE BOARD at chunk 2, nothing written, session over.
+  const auto other = appImage(1000, "TSYNC-IMAGE 1 SUPERMINI NMEA 1.1.0");
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "UBEGIN 1000 " + shaHex(other))), 8, "OK 156 7"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(9, udata(other, 0))), 9, "OK 1"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, udata(other, 1))), 10, "OK 2"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, udata(other, 2))), 11, "ER IMAGE BOARD"));
+  TEST_ASSERT_EQUAL_INT(0, rig.flash.writes);
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(12, udata(other, 3))), 12, "ER NOSESS"));
+  const auto crsf = appImage(1000, "TSYNC-IMAGE 1 XIAO CRSF 1.1.0");
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(13, "UBEGIN 1000 " + shaHex(crsf))), 13, "OK 156 7"));
+  for (uint32_t k = 0; k < 2; ++k) rig.send(req(14, udata(crsf, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(15, udata(crsf, 2))), 15, "ER IMAGE VARIANT"));
+  // A failed sector write: FLASH, session over.
+  rig.host.now += 2000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(16, "UBEGIN 1000 " + shaHex(img))), 16, "OK 156 7"));
+  rig.flash.failWrite = true;
+  for (uint32_t k = 0; k < 6; ++k) rig.send(req(17, udata(img, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(18, udata(img, 6))), 18, "ER FLASH"));
+  TEST_ASSERT_FALSE(rig.h.updating());
+}
+
+static void test_uend_uapply() {
+  Rig rig;
+  const auto img = appImage(1000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UEND")), 1, "ER NOSESS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UAPPLY")), 2, "ER NOSESS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN 1000 " + shaHex(img))), 3, "OK 156 7"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UEND 1")), 4, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "UAPPLY 1")), 5, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "UEND")), 6, "ER GAP 0"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UAPPLY")), 7, "ER STATE"));
+  for (uint32_t k = 0; k < 3; ++k) rig.send(req(8, udata(img, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(9, "UEND")), 9, "ER GAP 3"));
+  for (uint32_t k = 3; k < 7; ++k) rig.send(req(10, udata(img, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "UEND")), 11, "OK"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(12, "UEND")), 12, "OK"));
+  rig.host.now += 1000;  // ten requests (not UDATA) so far
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(13, "UINFO")), 13, "OK 1.0.0 XIAO NMEA 1310720 - READY"));
+  TEST_ASSERT_EQUAL_INT(1, rig.flash.finishes);
+  TEST_ASSERT_EQUAL_INT(0, rig.host.restarts);
+  rig.flash.failActivate = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(14, "UAPPLY")), 14, "ER STORE"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.restarts);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(15, "UAPPLY")), 15, "ER NOSESS"));
+  // Hash and verify failures.
+  rig.host.now += 2000;
+  std::string wrong = shaHex(img);
+  wrong[0] = wrong[0] == '0' ? '1' : '0';
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(16, "UBEGIN 1000 " + wrong)), 16, "OK 156 7"));
+  for (uint32_t k = 0; k < 7; ++k) rig.send(req(17, udata(img, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(18, "UEND")), 18, "ER HASH"));
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(19, "UBEGIN 1000 " + shaHex(img))), 19, "OK 156 7"));
+  for (uint32_t k = 0; k < 7; ++k) rig.send(req(20, udata(img, k)));
+  rig.flash.failFinish = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(21, "UEND")), 21, "ER VERIFY"));
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_EQUAL_INT(0, rig.host.restarts);
+}
+
+static void test_uabort() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UABORT")), 1, "OK"));
+  TEST_ASSERT_EQUAL_INT(0, rig.flash.aborts);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UABORT X")), 2, "ER ARGS"));
+  const auto img = appImage(5000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN 5000 " + shaHex(img))), 3, "OK 156 33"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UABORT X")), 4, "ER ARGS"));
+  TEST_ASSERT_TRUE(rig.h.updating());
+  for (uint32_t k = 0; k < 30; ++k) rig.send(req(5, udata(img, k)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "UABORT")), 6, "OK"));
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_EQUAL_INT(1, rig.flash.aborts);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UABORT")), 7, "OK"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, udata(img, 30))), 8, "ER NOSESS"));
+  TEST_ASSERT_EQUAL_INT(0, rig.flash.activates);
+}
+
+// The whole update through feed(), byte by byte, as the radio sends it.
+static void test_full_update() {
+  for (uint32_t size : {384u, 4097u, 159744u, 200001u}) {
+    Rig rig;
+    rig.flash.writeMs = 37;  // erase + program, per sector
+    const auto img = appImage(size);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "HELLO")), 1, "OK 1 1.0.0 XIAO 5"));
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UINFO")), 2, "OK 1.0.0 XIAO NMEA 1310720 - IDLE"));
+    const uint32_t count = update::Session::chunkCount(size);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN " + std::to_string(size) + " " + shaHex(img))), 3,
+                             "OK 156 " + std::to_string(count)));
+    uint16_t id = 4;
+    for (uint32_t k = 0; k < count; ++k, ++id) {
+      const std::string l = req(id, udata(img, k));
+      TEST_ASSERT_TRUE(l.size() <= kMaxRequestLine);
+      TEST_ASSERT_TRUE(replyIs(rig.send(l), id, "OK " + std::to_string(k + 1)));
+      rig.host.now += 25;  // ~40 a second: never rate-limited
+    }
+    TEST_ASSERT_EQUAL_UINT32(size, rig.flash.data.size());
+    TEST_ASSERT_EQUAL_MEMORY(img.data(), rig.flash.data.data(), size);
+    // Each chunk that wrote flash was timed; the longest is in STATUS.
+    TEST_ASSERT_TRUE(rig.host.tookLog.size() >= 1);
+    TEST_ASSERT_EQUAL_UINT32(rig.flash.writes > static_cast<int>(rig.host.tookLog.size()) ? 74 : 37,
+                             rig.h.longestFlashMs());
+    for (uint32_t ms : rig.host.tookLog) TEST_ASSERT_TRUE(ms == 37 || ms == 74);
+    TEST_ASSERT_EQUAL_INT(0, rig.host.flashCalls);  // the NMEA alignment is the Flash's own job
+    TEST_ASSERT_EQUAL_INT(0, rig.host.restarts);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(id, "UEND")), id, "OK"));
+    ++id;
+    TEST_ASSERT_EQUAL_INT(0, rig.host.restarts);
+    TEST_ASSERT_EQUAL_INT(0, rig.flash.activates);
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(id, "UAPPLY")), id, "OK"));
+    TEST_ASSERT_EQUAL_INT(1, rig.host.restarts);
+    TEST_ASSERT_EQUAL_INT(1, rig.flash.activates);
+    TEST_ASSERT_FALSE(rig.h.updating());
+    // A re-sent UAPPLY (it would reach the restarted ESP32): NOSESS.
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(id, "UAPPLY")), id, "ER NOSESS"));
+    TEST_ASSERT_EQUAL_INT(1, rig.host.restarts);
+  }
+}
+
+// UDATA neither counts towards the rate limit nor gets ER RATE; everything
+// else still does.
+static void test_udata_rate_exempt() {
+  Rig rig;
+  const auto img = appImage(10000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UBEGIN 10000 " + shaHex(img))), 1, "OK 156 65"));
+  for (uint32_t k = 0; k < 50; ++k) {
+    TEST_ASSERT_TRUE(replyIs(rig.send(req(static_cast<uint16_t>(2 + k), udata(img, k))), 2 + k,
+                             "OK " + std::to_string(k + 1)));
+  }
+  for (int i = 0; i < 9; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(100, "UINFO")), 100,
+                                                       "OK 1.0.0 XIAO NMEA 1310720 - RECV"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(101, "UINFO")), 101, "ER RATE"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(102, "UEND")), 102, "ER RATE"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(103, "HELLO")), 103, "ER RATE"));
+  // UDATA still goes through while everything else is limited.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(104, udata(img, 50))), 104, "OK 51"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(105, udata(img, 52))), 105, "ER GAP 51"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(106, "UDATA 0 A")), 106, "ER ARGS"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(107, "UEND")), 107, "ER GAP 51"));
+}
+
+// While a session is open, the commands that would use Wi-Fi, write flash or
+// open the portal get ER BUSY; reads and the update itself go on.
+static void test_busy_during_update() {
+  Rig rig;
+  const auto img = appImage(1000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UBEGIN 1000 " + shaHex(img))), 1, "OK 156 7"));
+  const std::vector<std::string> blocked = {"ADD " + hex("lab") + " -", "FORGET 0 " + hex("cafe"),
+                                            "UP 2 " + hex("work"), "DOWN 0 " + hex("cafe"), "PPWSET " + hex("abcdefgh"),
+                                            "PPWCLR", "WIPE ERASE", "SYNC", "SCAN", "PORTAL OPEN"};
+  uint16_t id = 10;
+  for (const auto& b : blocked) {
+    rig.host.now += 1000;
+    TEST_ASSERT_TRUE_MESSAGE(replyIs(rig.send(req(id, b)), id, "ER BUSY"), b.c_str());
+    ++id;
+  }
+  TEST_ASSERT_EQUAL_INT(0, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(0, rig.host.listChanges);
+  TEST_ASSERT_FALSE(rig.host.syncRunning);
+  TEST_ASSERT_TRUE(rig.host.scan == ScanState::None);
+  TEST_ASSERT_EQUAL_INT(0, rig.host.portalOpens);
+  TEST_ASSERT_EQUAL_UINT32(3, rig.nets.list().size());
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(30, "HELLO")), 30, "OK 1 1.0.0 XIAO 5"));
+  TEST_ASSERT_TRUE(rig.send(req(31, "STATUS")).find(" OK 1 ") != std::string::npos);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(32, "NET 0")), 32, "OK 0 5 S 0 0 1 " + hex("home")));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(33, "SCANR 0")), 33, "ER NOSCAN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(34, "UINFO")), 34, "OK 1.0.0 XIAO NMEA 1310720 - RECV"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(35, "FOO")), 35, "ER UNKNOWN"));
+  // A refused change was not executed: the same line after the session runs.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(36, "UABORT")), 36, "OK"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, blocked[0])), 10, "OK ADDED 3"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(18, "SCAN")), 18, "OK RUN"));
+}
+
+// The update commands are neither paced nor replayed, and a change just
+// before UBEGIN doesn't hold it up.
+static void test_update_not_paced() {
+  Rig rig;
+  const auto img = appImage(1000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " -")), 1, "OK ADDED 3"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UBEGIN 1000 " + shaHex(img))), 2, "OK 156 7"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, udata(img, 0))), 3, "OK 1"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UABORT")), 4, "OK"));
+  // A repeat of the cached change is still answered from the cache (it was
+  // executed before the session), even during one.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "UBEGIN 1000 " + shaHex(img))), 5, "OK 156 7"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " -")), 1, "OK ADDED 3"));
+  TEST_ASSERT_EQUAL_INT(1, rig.store.writes);
+  // A new change during the session: BUSY, and the pacing clock untouched.
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "FORGET 3 " + hex("lab"))), 6, "ER BUSY"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UABORT")), 7, "OK"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "FORGET 3 " + hex("lab"))), 6, "OK"));
+}
+
+// requestSeen() (a firmware on trial confirms itself) for every request that
+// gets past the frame checks, the rate limit and the portal; never for noise
+// or a refused line.
+static void test_request_seen() {
+  Rig rig;
+  rig.send("noise\n");
+  rig.send(badCrc(1));
+  rig.send("TS1 0002  HELLO*" + std::string("0000") + "\n");
+  std::string v2 = "TS2 0003 HELLO";
+  char tail[8];
+  snprintf(tail, sizeof tail, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(v2.data()), v2.size()));
+  TEST_ASSERT_TRUE(replyIs(rig.send(v2 + tail), 3, "ER VERSION 1"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "HELLO  X")), 4, "ER FORMAT"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.seen);
+  rig.host.portal = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "HELLO")), 5, "ER PORTAL"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.seen);
+  rig.host.portal = false;
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "HELLO")), 6, "OK 1 1.0.0 XIAO 5"));
+  TEST_ASSERT_EQUAL_INT(1, rig.host.seen);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "FOO")), 7, "ER UNKNOWN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "NET 01")), 8, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(9, "UDATA 0 AAAA")), 9, "ER NOSESS"));
+  TEST_ASSERT_EQUAL_INT(4, rig.host.seen);
+  for (int i = 0; i < 10; ++i) rig.send(req(10, "HELLO"));
+  TEST_ASSERT_EQUAL_INT(11, rig.host.seen);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "HELLO")), 11, "ER RATE"));
+  TEST_ASSERT_EQUAL_INT(11, rig.host.seen);
+}
+
+// idle() ends a session after 15 s without an update request.
+static void test_session_times_out() {
+  Rig rig;
+  const auto img = appImage(1000);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UBEGIN 1000 " + shaHex(img))), 1, "OK 156 7"));
+  rig.host.now += update::kIdleMs - 1;
+  rig.h.idle();
+  TEST_ASSERT_TRUE(rig.h.updating());
+  // Other requests don't keep it alive.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "HELLO")), 2, "OK 1 1.0.0 XIAO 5"));
+  rig.host.now += 1;
+  rig.h.idle();
+  TEST_ASSERT_FALSE(rig.h.updating());
+  TEST_ASSERT_EQUAL_INT(1, rig.flash.aborts);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, udata(img, 0))), 3, "ER NOSESS"));
+  // UDATA does keep it alive.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UBEGIN 1000 " + shaHex(img))), 4, "OK 156 7"));
+  rig.host.now += update::kIdleMs - 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, udata(img, 0))), 5, "OK 1"));
+  rig.host.now += update::kIdleMs - 1;
+  rig.h.idle();
+  TEST_ASSERT_TRUE(rig.h.updating());
 }
 
 int main(int, char**) {
@@ -1429,6 +2004,19 @@ int main(int, char**) {
   RUN_TEST(test_reply_builder_never_writes_a_bad_line);
   RUN_TEST(test_encode_text_caps);
   RUN_TEST(test_decode_int_ranges);
+  RUN_TEST(test_base64);
+  RUN_TEST(test_parse_udata_field);
+  RUN_TEST(test_uinfo);
+  RUN_TEST(test_ubegin);
+  RUN_TEST(test_udata_errors);
+  RUN_TEST(test_uend_uapply);
+  RUN_TEST(test_uabort);
+  RUN_TEST(test_full_update);
+  RUN_TEST(test_udata_rate_exempt);
+  RUN_TEST(test_busy_during_update);
+  RUN_TEST(test_update_not_paced);
+  RUN_TEST(test_request_seen);
+  RUN_TEST(test_session_times_out);
   RUN_TEST(test_parse_bounds);
   RUN_TEST(test_flash_longest_kept_and_clamped);
   return UNITY_END();
