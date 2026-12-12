@@ -1,6 +1,7 @@
 -- TNS|TimeSync|TNE
 -- TimeSync: manage the ESP32 time-sync board over the Lua link on AUX2 (docs/lua-link.md §6).
--- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua. EdgeTX 2.12.6+, colour screen (800x480).
+-- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua + update.lua. EdgeTX 2.12.6+, colour screen
+-- (800x480).
 -- Set AUX2 = LUA in SYS -> Hardware first.
 --
 -- EdgeTX 2.12.6 facts this file relies on (file:line in the v2.12.6 tree):
@@ -30,6 +31,10 @@
 --    refresh a textEdit (lua_lvgl_widget.h:811-833), so values are functions.
 --  * Lua 5.3 with LUA_32BITS: integer maths only ('//', '%'); no string metatable (string.sub(s),
 --    never s:sub()); no os/utf8/coroutine/debug.
+--  * Firmware update (docs/lua-link.md §7, update.lua): io.open/read/seek/close, fstat and dir are
+--    handed to update.lua (lua/api_filesystem.cpp: dir() returns nothing for a missing folder).
+--    While a transfer runs it owns the serial port: nothing else is sent, and its page asks
+--    inline (no modal: a modal would pause run() and the transfer) before cancelling.
 --
 -- EdgeTX 3.0 notes (from v3.0.0-rc1; nothing here needs them, the script runs unchanged there):
 --  * lvgl.textEdit gains placeholder= and an enter= callback, and the keyboard's Enter key works;
@@ -39,12 +44,14 @@
 --  * Serial internals (512-byte AUX RX ring, 256-byte serialRead) are unchanged.
 
 local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
+local UPDATE_PATH = "/SCRIPTS/TOOLS/TimeSync/update.lua"
 local W = 760 -- content width inside a page (LCD 800 wide)
 local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while shown
 local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
 local SCAN_GIVEUP = 1500 -- ticks: a scan takes at most ~10 s
 
 local link, client, fatal
+local upd, upd_err -- update.lua, loaded when the Update page is first opened
 
 -- UI and protocol state. Passwords are NOT kept in here: see pw / ppw1 / ppw2 below.
 local S = {
@@ -53,6 +60,7 @@ local S = {
   portal_open = false,
   nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0, loading = nil, loading_n = 0,
   scan = nil, add = nil, gen = 0, saving = false,
+  upd = nil, xfer = nil, ask_cancel = false,
 }
 -- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
 -- when the screen is left. Never shown in a label (only their length is).
@@ -85,6 +93,15 @@ local ERRORS = {
   UNAVAIL = "The ESP32's saved settings are unreadable: nothing can be changed (Wipe recovers).",
   INTERNAL = "The ESP32 hit an internal error (a firmware bug).",
   NOPORTAL = "The setup portal can't run (unusable stored setup password, or a firmware self-check failed): Wipe, or hold BOOT, to recover.",
+  NOOTA = "The ESP32 has no update slot: flash it over USB.",
+  SIZE = "The firmware file is too big for the ESP32's update slot.",
+  NOSESS = "The ESP32 has no update in progress (it ended after 15 s without data).",
+  GAP = "The ESP32 missed a piece of the firmware.",
+  IMAGE = "The ESP32 refused the firmware file.",
+  FLASH = "Writing the ESP32's flash failed: its old firmware stays.",
+  HASH = "The firmware file is damaged (SHA-256 mismatch): copy it again.",
+  VERIFY = "The ESP32's check of the new firmware failed: its old firmware stays.",
+  STATE = "The ESP32 isn't ready to activate the new firmware.",
   TIMEOUT = "No answer from the ESP32.",
   BADREPLY = "The ESP32's answer made no sense to this tool (firmware and tool versions differ?).",
 }
@@ -312,6 +329,7 @@ local function build_status()
   local row2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
   row2:button({ text = "Open setup portal", w = 250, press = function() do_portal() return 0 end })
   row2:button({ text = "Wipe", w = 170, press = function() do_wipe() return 0 end })
+  row2:button({ text = "Update firmware", w = 240, press = function() go("update") return 0 end })
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -677,8 +695,230 @@ local function build_ppw()
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- Firmware update (spec §7): UINFO, the files in the update folder, confirm, transfer, result.
 
-local BUILD = { status = build_status, nets = build_nets, scan = build_scan, add = build_add, ppw = build_ppw }
+local ENVS = { XIAO = "xiao_esp32c3", SUPERMINI = "supermini_esp32c3" }
+
+local function the_fs()
+  return { open = io.open, read = io.read, seek = io.seek, close = io.close, fstat = fstat, dir = dir }
+end
+
+local function load_upd()
+  if upd or upd_err then return upd end
+  local chunk, err = loadScript(UPDATE_PATH)
+  if chunk then upd = chunk() else upd_err = tostring(err) end
+  return upd
+end
+
+local function read_folder()
+  local u = S.upd
+  u.files, u.found = upd.list(the_fs(), u.info)
+  u.state, S.dirty = "list", true
+end
+
+local function ask_uinfo()
+  local gen = S.gen
+  S.upd = { state = "asking" }
+  send("UINFO", {}, function(res)
+    if gen ~= S.gen or S.screen ~= "update" then return end
+    local u = S.upd
+    if res.ok == "1" then
+      u.info = res
+      if int(res.max) == 0 then u.state, S.dirty = "noslot", true return end
+      read_folder()
+    elseif res.err == "UNKNOWN" then
+      u.state, S.dirty = "old", true
+    elseif res.err == "TIMEOUT" then
+      u.state, S.dirty = "noanswer", true
+    else
+      u.state, u.msg, S.dirty = "error", err_text(res), true
+    end
+  end)
+end
+
+local function xfer_active() return S.xfer ~= nil and S.xfer.busy() end
+
+local function start_update(v)
+  local info = S.upd and S.upd.info
+  if not info or xfer_active() then return end
+  client.cancel_all() -- nothing else may use the line now
+  S.xfer = upd.new_transfer({
+    link = link, fs = the_fs(), file = v, old = info.fw, id = client.id,
+    port = { read = function() return serialRead() end, write = function(s) serialWrite(s) end, time = getTime },
+  })
+  S.ask_cancel = false
+  go("updating")
+end
+
+local function confirm_update(v)
+  local info = S.upd.info
+  local mins = upd.minutes(v.size)
+  local q
+  if v.version == info.fw then
+    q = v.version .. " is already installed. Reinstall?"
+  else
+    q = "Install " .. v.version .. " (now " .. info.fw .. ")?"
+  end
+  lvgl.confirm({
+    title = "Update firmware",
+    message = q .. " About " .. mins .. (mins == 1 and " minute" or " minutes") .. ". Keep the radio on and this tool " ..
+      "open until it shows the new version.",
+    confirm = function() start_update(v) end,
+  })
+end
+
+local function build_update()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Update firmware",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  if not upd then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = "Can't load " .. UPDATE_PATH .. ": " .. tostring(upd_err) })
+    return
+  end
+  local u = S.upd
+  local info = u.info
+  if info then
+    pg:label({ w = W, text = "Running: " .. info.fw .. " (" .. info.board .. ", " .. info.variant .. ")" })
+    if info.boot == "RB" then
+      pg:label({ w = W, color = COLOR_THEME_WARNING,
+        text = "The last update was rolled back: that firmware didn't start or its link didn't answer." })
+    end
+  end
+  local st = u.state
+  if st == "asking" then
+    pg:label({ w = W, text = "Asking the ESP32..." })
+  elseif st == "noanswer" then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = ERRORS.TIMEOUT .. " Check the Status page's hints." })
+  elseif st == "old" then
+    pg:label({ w = W, color = COLOR_THEME_WARNING,
+      text = "This firmware is too old to update from the radio: flash it over USB once." })
+  elseif st == "noslot" then
+    pg:label({ w = W, color = COLOR_THEME_WARNING,
+      text = "This ESP32 has no OTA slot (its partition table): flash it over USB." })
+  elseif st == "error" then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = u.msg or "" })
+  elseif st == "list" then
+    local env = ENVS[info.board]
+    local want = "firmware-" .. (env or "<env>") .. ".bin"
+    if not u.files then
+      pg:label({ w = W, color = COLOR_THEME_WARNING, text = "The folder " .. upd.FOLDER ..
+        " is missing on the SD card: create it and copy " .. want .. " into it." })
+    elseif #u.files == 0 then
+      pg:label({ w = W, color = COLOR_THEME_WARNING, text = "No .bin file in " .. upd.FOLDER ..
+        ": copy " .. want .. " into it." })
+    else
+      pg:label({ w = W, text = "Files in " .. upd.FOLDER .. " (this ESP32 takes " .. want .. "):" })
+      for _, v in ipairs(u.files) do
+        if v.ok then
+          pg:button({ text = v.name .. ": " .. v.version, w = W,
+            press = function() confirm_update(v) return 0 end })
+        else
+          pg:label({ w = W, color = COLOR_THEME_DISABLED, text = v.name .. ": " .. v.why })
+        end
+      end
+      if u.found > #u.files then
+        pg:label({ w = W, color = COLOR_THEME_DISABLED,
+          text = string.format("(%d more files not shown)", u.found - #u.files) })
+      end
+    end
+  end
+  msg_label(pg)
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Reload", w = 160, press = function() ask_uinfo() S.dirty = true return 0 end })
+  row:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+end
+
+local PHASE_TEXT = {
+  begin = "Starting...", data = "Sending the firmware...", ["end"] = "The ESP32 checks the new firmware...",
+  apply = "Activating the new firmware...", reboot = "The ESP32 restarts...",
+  info = "Asking the new firmware...", aborting = "Stopping...",
+}
+local BAR = 600
+
+local function can_cancel()
+  local x = S.xfer
+  return x ~= nil and x.busy() and not x.applying and x.phase ~= "aborting"
+end
+
+local function progress_text()
+  local x = S.xfer
+  if not x then return "" end
+  local done, total, rate, eta = x.progress(getTime())
+  local s = string.format("%d of %d KB (%d%%)", done // 1024, total // 1024, done * 100 // total)
+  if rate and x.phase == "data" then
+    s = s .. string.format(", %d.%d KB/s", rate // 1024, rate % 1024 * 10 // 1024)
+    if eta then s = s .. string.format(", about %d:%02d left", eta // 60, eta % 60) end
+  end
+  return s
+end
+
+local function build_updating()
+  local x = S.xfer
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Updating the ESP32 firmware",
+    back = function()
+      if xfer_active() then S.ask_cancel = can_cancel() else go("status") end
+    end,
+    flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, font = MIDSIZE, text = "Installing " .. tostring(x.new) .. " (now " .. tostring(x.old) .. ")" })
+  pg:label({ w = W, visible = xfer_active, text = function()
+    return S.xfer.note or PHASE_TEXT[S.xfer.phase] or ""
+  end })
+  local bar = pg:box({ w = BAR + 4, h = 28, visible = xfer_active })
+  bar:rectangle({ x = 0, y = 0, w = BAR + 4, h = 28, thickness = 2, color = COLOR_THEME_SECONDARY1 })
+  bar:rectangle({ x = 2, y = 2, w = 1, h = 24, filled = true, color = COLOR_THEME_ACTIVE, size = function()
+    local done, total = S.xfer.progress(getTime())
+    return math.max(1, done * BAR // total), 24
+  end })
+  pg:label({ w = W, visible = xfer_active, text = progress_text })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return xfer_active() and not S.xfer.applying end,
+    text = "Keep the radio on and this tool open. If the tool is closed (EXIT held long), the ESP32 " ..
+      "discards the partial update by itself after 15 s and keeps its old firmware." })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return xfer_active() and S.xfer.applying end,
+    text = "Keep this tool open until it shows the new version: the ESP32 keeps the new firmware " ..
+      "only once it answers here (otherwise it goes back to the old one within 5 minutes)." })
+  pg:button({ text = "Cancel", w = 200, visible = function() return can_cancel() and not S.ask_cancel end,
+    press = function() S.ask_cancel = can_cancel() return 0 end })
+  local ask = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
+    visible = function() return S.ask_cancel and can_cancel() end })
+  ask:label({ w = W, color = COLOR_THEME_WARNING,
+    text = "Cancel the update? The ESP32 discards what it got and keeps its old firmware." })
+  local r = ask:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  r:button({ text = "Yes, cancel", w = 200, press = function()
+    S.ask_cancel = false
+    if S.xfer then S.xfer.cancel() end
+    return 0
+  end })
+  r:button({ text = "No, go on", w = 200, press = function() S.ask_cancel = false return 0 end })
+  pg:label({ w = W, font = MIDSIZE, visible = function() return not xfer_active() end, text = function()
+    local res = S.xfer and S.xfer.result
+    return res and res.text or ""
+  end, color = function()
+    local res = S.xfer and S.xfer.result
+    return (res and res.kind == "updated") and COLOR_THEME_PRIMARY1 or COLOR_THEME_WARNING
+  end })
+  pg:button({ text = "Done", w = 200, visible = function() return not xfer_active() end,
+    press = function() go("status") return 0 end })
+end
+
+-- One step of the transfer from run(). Once it has ended, the line is the client's again, with
+-- the ids where the transfer left them.
+local function xfer_step()
+  local x = S.xfer
+  x.step()
+  if not x.busy() then
+    x.handed = true
+    client.id = x.next_id()
+    S.hello, S.status, S.last_poll = nil, nil, nil -- the firmware may have changed: HELLO again
+  end
+end
+
+-- ---------------------------------------------------------------------------------------------
+
+local BUILD = { status = build_status, nets = build_nets, scan = build_scan, add = build_add, ppw = build_ppw,
+  update = build_update, updating = build_updating }
 
 local function build()
   lvgl.clear()
@@ -688,6 +928,10 @@ local function build()
     if S.screen == "nets" then S.nets, S.nets_n = {}, 0 load_nets() end
     if S.screen == "scan" then start_scan() S.dirty = false end
     if S.screen == "add" and not S.add then S.add = { ssid = "", fixed = false, open = false } end
+    if S.screen == "update" then
+      S.upd = { state = "asking" }
+      if load_upd() then ask_uinfo() end
+    end
   end
   BUILD[S.screen]()
 end
@@ -721,10 +965,14 @@ local function run(event, touch)
     end
     return S.quit and 1 or 0
   end
-  client.poll()
-  local now = getTime()
-  if S.screen == "status" or S.screen == "ppw" then poll_status(now) end
-  if S.screen == "scan" then poll_scan(now) end
+  if S.xfer and not S.xfer.handed then
+    xfer_step() -- it owns the line: no other request meanwhile
+  else
+    client.poll()
+    local now = getTime()
+    if S.screen == "status" or S.screen == "ppw" then poll_status(now) end
+    if S.screen == "scan" then poll_scan(now) end
+  end
   if S.quit then return 1 end
   if S.dirty or S.screen ~= S.shown then build() end
   return 0

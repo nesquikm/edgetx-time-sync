@@ -7,6 +7,8 @@ local MAIN = C.main_path
 local LINK = C.link_path
 local main_src = C.read_file(MAIN)
 local link_src = C.read_file(LINK)
+local update_src = C.read_file(C.update_path)
+local UPD = C.load_update() -- for the folder name
 local L = C.load_link() -- for the fake ESP32 (its own copy)
 C.drop_string_metatable()
 local check, eq, count = C.check, C.eq, C.count
@@ -19,8 +21,12 @@ local function has(s, needle) return type(s) == "string" and string.find(s, need
 do
   local p = string.find(main_src, "-- TNS|TimeSync|TNE", 1, true)
   check(p ~= nil and p < 1024, "TNS|TimeSync|TNE header within the first 1024 bytes")
-  for _, full in ipairs({ main_src, link_src }) do
+  for i, full in ipairs({ main_src, link_src, update_src }) do
     local src = string.gsub(full, "%-%-[^\n]*", "") -- code only (comments may mention s:sub)
+    if i == 1 then -- main.lua hands EdgeTX's io.open/read/seek/close to update.lua; nothing else of io
+      src = string.gsub(src, "io%.open", "") src = string.gsub(src, "io%.read", "")
+      src = string.gsub(src, "io%.seek", "") src = string.gsub(src, "io%.close", "")
+    end
     -- no method calls on strings (no string metatable on the radio): crude but useful scan
     check(not string.find(src, "%)%s*:%s*%a+%(") and not string.find(src, "\"%s*:%a+%("),
       "no s:method() calls on string literals/results")
@@ -46,6 +52,7 @@ local function fake_esp32()
     scan = { { ssid = "cafe", rssi = -50, open = "1" }, { ssid = "home", rssi = -61, open = "0" },
       { ssid = "Caf\xC3\xA9 *", rssi = -80, open = "1" } },
     scan_state = "none", log = {}, force = {}, bad_requests = 0, drop = 0, portal_mode = false,
+    fw = "1.0.0", max = 1310720, boot = "-", sess = nil, busy_n = 0, aborts = 0, activated = nil,
   }
   local function list()
     local t = {}
@@ -70,7 +77,46 @@ local function fake_esp32()
     if E.portal_mode then return { "ER", "PORTAL" } end
     local forced = E.force[cmd]
     if forced and #forced > 0 then return { "ER", table.remove(forced, 1) } end
-    if cmd == "HELLO" then return { "OK", "1", "1.0.0", "XIAO", "5" } end
+    if cmd == "HELLO" then return { "OK", "1", E.fw, "XIAO", "5" } end
+    -- firmware update (spec §7.2), replies at once
+    local s = E.sess
+    if cmd == "UINFO" then
+      return { "OK", E.fw, "XIAO", "NMEA", tostring(E.max), E.boot, s and (s.ready and "READY" or "RECV") or "IDLE" }
+    end
+    if cmd == "UBEGIN" then
+      if E.busy_n > 0 then E.busy_n = E.busy_n - 1 return { "ER", "BUSY" } end
+      local size, hash = L.dec_int(f[1] or ""), L.dec_text(f[2] or "")
+      if not size or not hash or #hash ~= 32 then return { "ER", "ARGS" } end
+      if size > E.max then return { "ER", "SIZE", tostring(E.max) } end
+      E.sess = { size = size, hash = hash, next = 0, count = (size + 155) // 156, data = {} }
+      return { "OK", "156", tostring(E.sess.count) }
+    end
+    if cmd == "UDATA" then
+      if not s then return { "ER", "NOSESS" } end
+      local seq, data = L.dec_int(f[1] or ""), C.unb64(f[2] or "")
+      if not seq or not data then return { "ER", "ARGS" } end
+      if seq < s.next then return { "OK", tostring(s.next) } end
+      if seq > s.next then return { "ER", "GAP", tostring(s.next) } end
+      s.data[#s.data + 1] = data
+      s.next = s.next + 1
+      return { "OK", tostring(s.next) }
+    end
+    if cmd == "UEND" then
+      if not s then return { "ER", "NOSESS" } end
+      local img = table.concat(s.data)
+      if s.next < s.count then return { "ER", "GAP", tostring(s.next) } end
+      if string.sub(img, -32) ~= s.hash then E.sess = nil return { "ER", "HASH" } end
+      s.ready, E.received = true, img
+      return { "OK" }
+    end
+    if cmd == "UAPPLY" then
+      if not s then return { "ER", "NOSESS" } end
+      if not s.ready then return { "ER", "STATE" } end
+      local d = UPD.parse_desc(string.sub(E.received, 289, 352))
+      E.activated, E.fw, E.boot, E.sess = d.version, d.version, "NEW", nil -- restarts at once
+      return { "OK" }
+    end
+    if cmd == "UABORT" then E.sess, E.aborts = nil, E.aborts + 1 return { "OK" } end
     if cmd == "STATUS" then
       return { "OK", E.synced, tostring(E.utc), tostring(E.last), E.state, E.wifi, E.ppw, "S", "-61",
         L.enc_text("home"), "pool.ntp.org", "0", E.pend }
@@ -163,6 +209,7 @@ local KEYS = {
     "nextButton", "align", "scrollBar", "scrollDir", "scrolled", "scrollTo" }),
   confirm = keys(BASE_KEYS, WIN_KEYS, { "title", "message", "confirm", "cancel" }),
   menu = keys(BASE_KEYS, WIN_KEYS, { "title", "values", "get", "set" }),
+  rectangle = keys(BASE_KEYS, WIN_KEYS, { "filled", "thickness", "rounded", "scrollBar", "scrollDir", "scrolled", "scrollTo", "align" }),
   message = keys(BASE_KEYS, WIN_KEYS, { "title", "message", "details" }),
 }
 local INT_KEYS = { x = true, y = true, w = true, h = true, length = true, flexPad = true, font = true, flexFlow = true }
@@ -192,6 +239,8 @@ local function new_world(opts)
     -- within the poll() that sent the request
     delay = false, later = "",
   }
+  W.F = C.new_fs(opts.files or {}, opts.folder_missing, UPD.FOLDER)
+  W.fs = W.F.fs
   local function fail(msg) error("mock EdgeTX: " .. msg, 3) end
 
   -- serial
@@ -297,7 +346,7 @@ local function new_world(opts)
     for _, x in ipairs(W.all) do if not MODAL[x.kind] then x.alive = false end end
     W.roots = {}
   end
-  for _, k in ipairs({ "label", "box", "button", "toggle", "textEdit", "page", "confirm", "menu", "message" }) do
+  for _, k in ipairs({ "label", "box", "button", "toggle", "textEdit", "page", "confirm", "menu", "message", "rectangle" }) do
     lv[k] = ctor(k)
   end
   lv.FLOW_ROW, lv.FLOW_COLUMN = 0, 1
@@ -310,11 +359,18 @@ local function new_world(opts)
     serialRead = serialRead,
     serialWrite = serialWrite,
     getTime = function() return W.now end,
+    io = { open = W.fs.open, read = W.fs.read, seek = W.fs.seek, close = W.fs.close },
+    fstat = W.fs.fstat,
+    dir = W.fs.dir,
     getDateTime = function()
       return { year = 2025, mon = 12, day = 6, hour = 6, min = 46, sec = 40, hour12 = 6, suffix = "am" }
     end,
     loadScript = function(path, mode)
       if mode ~= nil then fail("loadScript mode not expected") end
+      if path == "/SCRIPTS/TOOLS/TimeSync/update.lua" then
+        if opts.no_update then return nil, "loadScript(\"" .. path .. "\", \"bt\") error: File not found" end
+        return load(update_src, "@update.lua", "t", W.env)
+      end
       if path ~= "/SCRIPTS/TOOLS/TimeSync/link.lua" then return nil, "loadScript(\"" .. tostring(path) .. "\") error: File not found" end
       if opts.no_link then return nil, "loadScript(\"" .. path .. "\", \"bt\") error: File not found" end
       return load(link_src, "@link.lua", "t", W.env)
@@ -334,9 +390,12 @@ local function new_world(opts)
     local v = o.p[k]
     if type(v) == "function" then
       W.mode = "param"
-      local ok, r = pcall(v)
+      local ok, r, r2 = pcall(v)
       W.mode = "idle"
       if not ok then error(r, 0) end
+      if k == "size" and (math.type(r) ~= "integer" or math.type(r2) ~= "integer") then
+        error("mock EdgeTX: size() must return two integers", 0)
+      end
       v = r
     end
     o.cur[k] = v
@@ -349,7 +408,7 @@ local function new_world(opts)
         local vis = o.p.visible == nil or eval(o, "visible")
         o.cur.visible = vis and true or false
         if vis then
-          for _, k in ipairs({ "text", "title", "subtitle", "value", "color", "active", "get" }) do
+          for _, k in ipairs({ "text", "title", "subtitle", "value", "color", "active", "get", "size" }) do
             if o.p[k] ~= nil then eval(o, k) end
           end
           refresh(o.children)
@@ -526,7 +585,8 @@ check(has(W.screen_text(), "Sync started"), "sync: result shown")
 -- every ER code gets a human message
 local CODES = { "CRC", "FORMAT", "VERSION", "UNKNOWN", "ARGS", "RATE", "WAIT", "BUSY", "PORTAL", "RANGE",
   "NOSCAN", "SCAN", "NONETS", "SSID", "PASS", "FULL", "NOSUCH", "EDGE", "PPWLEN", "PPWCHARS", "FIXED",
-  "STORE", "UNAVAIL", "INTERNAL", "NOPORTAL" }
+  "STORE", "UNAVAIL", "INTERNAL", "NOPORTAL", "NOOTA", "SIZE", "NOSESS", "GAP", "IMAGE", "FLASH", "HASH",
+  "VERIFY", "STATE" }
 for _, code in ipairs(CODES) do
   local n = (code == "CRC" or code == "FORMAT") and 3 or ((code == "RATE" or code == "WAIT") and 6 or 1)
   local f = {}
@@ -923,6 +983,202 @@ do
   check(not pcall(function() return ("x"):upper() end), "no string metatable")
   check(not pcall(function() return W.env.lvgl.rect end), "lvgl.rect not in 2.12.6")
   count("ui: sandbox")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 12. firmware update (spec §7): the Update page, confirm, transfer, result
+
+local FOLDER = UPD.FOLDER
+local NEWIMG = C.make_image({ size = 5000, version = "2.0.0", seed = 77 })
+local function upd_world(o)
+  o = o or {}
+  local files = o.files or {
+    [FOLDER .. "firmware-xiao_esp32c3.bin"] = NEWIMG,
+    [FOLDER .. "firmware-supermini_esp32c3.bin"] = C.make_image({ size = 5000, board = "SUPERMINI" }),
+    [FOLDER .. "merged-xiao_esp32c3.bin"] = C.make_image({ size = 5000, patch = { [24] = C.le32(0x3FCD5820) } }),
+    [FOLDER .. "same.bin"] = C.make_image({ size = 4000, version = "1.0.0" }),
+    [FOLDER .. "z-big.bin"] = C.make_image({ size = UPD.EST_RATE * 60 + 1, version = "3.0.0" }),
+  }
+  local U = new_world({ files = files, folder_missing = o.folder_missing, no_update = o.no_update })
+  U.init()
+  U.tick(45)
+  return U
+end
+
+local function log_since(Wd, n0, pat)
+  local c = 0
+  for i = n0 + 1, #Wd.esp.log do if string.find(Wd.esp.log[i], pat) then c = c + 1 end end
+  return c
+end
+
+do -- the page: UINFO, the list with verdicts, mismatches greyed and not selectable
+  local U = upd_world()
+  check(U.find("button", "Update firmware"), "update: button on the Status page")
+  U.press("Update firmware")
+  U.tick(3)
+  eq(U.roots[1].cur.subtitle, "Update firmware", "update: page")
+  eq(U.sent("^UINFO"), 1, "update: UINFO asked")
+  local s = U.screen_text()
+  check(has(s, "Running: 1.0.0 (XIAO, NMEA)"), "update: running firmware shown")
+  check(has(s, "this ESP32 takes firmware-xiao_esp32c3.bin"), "update: which file to use")
+  local b = U.find("button", "firmware-xiao_esp32c3.bin: 2.0.0")
+  check(b ~= nil, "update: the good file is a button with its version")
+  local sm = U.find("label", "firmware-supermini_esp32c3.bin: for SUPERMINI, this ESP32 is a XIAO")
+  check(sm and sm.cur.color == 11, "update: the SuperMini image greyed with the reason")
+  check(U.find("button", "firmware-supermini") == nil, "update: a mismatch is not selectable")
+  check(U.find("label", "merged-xiao_esp32c3.bin: not a TimeSync app image (merged-*.bin"), "update: merged explained")
+  eq(U.F.open_handles, 0, "update: files closed after listing")
+  -- the confirm: old -> new, duration, keep on; cancel sends nothing
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0")
+  check(U.modal() and U.modal().kind == "confirm", "update: confirm")
+  eq(U.modal().p.message, "Install 2.0.0 (now 1.0.0)? About 1 minute. Keep the radio on and this tool open " ..
+    "until it shows the new version.", "update: confirm text")
+  U.close_modal("cancel")
+  U.tick(5)
+  eq(U.sent("^UBEGIN"), 0, "update: nothing sent after cancel")
+  -- reinstall of the running version
+  U.press("same.bin: 1.0.0")
+  check(has(U.modal().p.message, "1.0.0 is already installed. Reinstall? About 1 minute."), "update: reinstall asked")
+  U.close_modal("cancel")
+  U.press("z-big.bin: 3.0.0")
+  check(has(U.modal().p.message, "Install 3.0.0 (now 1.0.0)? About 2 minutes."), "update: minutes, plural")
+  U.close_modal("cancel")
+  -- go: progress page, nothing else sent meanwhile
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0")
+  U.close_modal("confirm")
+  local n0 = #U.esp.log
+  U.tick(1)
+  eq(U.roots[1].cur.subtitle, "Updating the ESP32 firmware", "update: progress page")
+  check(has(U.screen_text(), "Installing 2.0.0 (now 1.0.0)"), "update: what is installed")
+  check(has(U.screen_text(), "EXIT held long") and has(U.screen_text(), "after 15 s"), "update: what closing the tool does")
+  U.tick(4)
+  local s2 = U.screen_text()
+  check(has(s2, " of 4 KB ("), "update: progress in KB and %")
+  local fill
+  for _, o in ipairs(U.shown("rectangle")) do if o.p.filled then fill = o end end
+  check(fill ~= nil, "update: a progress bar")
+  check(U.find("button", "Cancel") ~= nil, "update: Cancel shown while sending")
+  U.tick(60)
+  check(has(U.screen_text(), "Updated: 1.0.0 -> 2.0.0"), "update: result shown")
+  eq(U.esp.received, NEWIMG, "update: the ESP32 got the file byte for byte")
+  eq(U.esp.activated, "2.0.0", "update: activated")
+  eq(log_since(U, n0, "^STATUS"), 0, "update: no STATUS while updating")
+  eq(log_since(U, n0, "^UDATA"), (5000 + 155) // 156, "update: every chunk once")
+  check(U.find("button", "Cancel") == nil, "update: no Cancel after the end")
+  eq(U.esp.bad_requests, 0, "update: every line valid")
+  eq(U.F.open_handles, 0, "update: file closed")
+  -- ids go on after the transfer: the client's next request has a fresh id
+  local last_id = tonumber(string.sub(U.tx[#U.tx], 5, 8), 16)
+  U.press("Done")
+  U.tick(50)
+  eq(U.roots[1].cur.subtitle, "ESP32 firmware 2.0.0 (XIAO)", "update: HELLO again: the new version on Status")
+  local after = tonumber(string.sub(U.tx[#U.tx], 5, 8), 16)
+  check(after ~= last_id, "update: the client goes on with new ids")
+  check(U.all_runs_zero(), "update: run() returned 0")
+  count("ui: update")
+end
+
+do -- cancel: inline question (no modal: the transfer goes on), UABORT, nothing activated
+  local U = upd_world({ files = { [FOLDER .. "firmware-xiao_esp32c3.bin"] = C.make_image({ size = 60000, version = "2.0.0" }) } })
+  U.press("Update firmware") U.tick(3)
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0") U.close_modal("confirm")
+  U.tick(4)
+  U.press("Cancel")
+  U.tick(1)
+  check(U.modal() == nil, "cancel: asked inline, not in a modal")
+  check(has(U.screen_text(), "Cancel the update?"), "cancel: question shown")
+  local sent = U.sent("^UDATA")
+  U.tick(3)
+  check(U.sent("^UDATA") > sent, "cancel: the transfer goes on while asking")
+  U.press("No, go on") U.tick(1)
+  check(not has(U.screen_text(), "Cancel the update?"), "cancel: question gone after 'No'")
+  -- the back button asks too
+  U.back() U.tick(1)
+  eq(U.roots[1].cur.subtitle, "Updating the ESP32 firmware", "cancel: back doesn't leave while updating")
+  check(has(U.screen_text(), "Cancel the update?"), "cancel: back asks to cancel")
+  U.press("Yes, cancel")
+  U.tick(5)
+  eq(U.sent("^UABORT"), 1, "cancel: UABORT sent")
+  eq(U.esp.sess, nil, "cancel: session discarded")
+  eq(U.esp.activated, nil, "cancel: nothing activated")
+  check(has(U.screen_text(), "Cancelled"), "cancel: result shown")
+  local udata = U.sent("^UDATA")
+  U.tick(20)
+  eq(U.sent("^UDATA"), udata, "cancel: no more data")
+  U.back() U.tick(2)
+  eq(U.roots[1].cur.title, "TimeSync", "cancel: back leaves once over")
+  check(U.roots[1].cur.subtitle ~= "Updating the ESP32 firmware", "cancel: left the progress page")
+  eq(U.F.open_handles, 0, "cancel: file closed")
+  count("ui: update")
+end
+
+do -- BUSY: retried, said on screen
+  local U = upd_world()
+  U.esp.busy_n = 2
+  U.press("Update firmware") U.tick(3)
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0") U.close_modal("confirm")
+  U.tick(5)
+  check(has(U.screen_text(), "Wi-Fi is busy (a sync is running); retrying..."), "busy: shown")
+  U.tick(150)
+  check(has(U.screen_text(), "Updated: 1.0.0 -> 2.0.0"), "busy: then updated")
+  eq(U.sent("^UBEGIN"), 3, "busy: UBEGIN retried")
+  count("ui: update")
+end
+
+do -- an error from the ESP32 ends it with the reason
+  local U = upd_world()
+  U.esp.max = 4500 -- UINFO says 4500 now: the 5000-byte file is refused before UBEGIN
+  U.press("Update firmware") U.tick(3)
+  check(U.find("label", "firmware-xiao_esp32c3.bin: too big: max 4500 bytes"), "too big: refused in the list")
+  check(U.find("button", "firmware-xiao") == nil, "too big: not selectable")
+  U.esp.max = 1310720
+  U.press("Reload") U.tick(3)
+  U.press("firmware-xiao_esp32c3.bin: 2.0.0") U.close_modal("confirm")
+  U.esp.force.UEND = { "HASH" }
+  U.tick(80)
+  check(has(U.screen_text(), "The file is damaged"), "ER HASH: explained")
+  eq(U.esp.activated, nil, "ER HASH: nothing activated")
+  eq(U.sent("^UAPPLY"), 0, "ER HASH: no UAPPLY")
+  count("ui: update")
+end
+
+do -- too old, no slot, no answer, empty and missing folder, missing update.lua
+  local U = upd_world()
+  U.esp.force.UINFO = { "UNKNOWN" }
+  U.press("Update firmware") U.tick(3)
+  check(has(U.screen_text(), "This firmware is too old to update from the radio: flash it over USB once."), "too old")
+  U.esp.max = 0
+  U.press("Reload") U.tick(3)
+  check(has(U.screen_text(), "no OTA slot"), "no slot")
+  U.esp.max = 1310720
+  U.esp.online = false
+  U.press("Reload") U.tick(70)
+  check(has(U.screen_text(), "No answer from the ESP32"), "no answer")
+  U.esp.online = true
+  U.press("Reload") U.tick(3)
+  check(U.find("button", "firmware-xiao_esp32c3.bin: 2.0.0"), "reload: list again")
+  U.esp.force.UINFO = { "PORTAL" }
+  U.press("Reload") U.tick(3)
+  check(has(U.screen_text(), "setup portal is open"), "portal open: explained")
+  local E = upd_world({ files = { [FOLDER .. "readme.txt"] = "x" } })
+  E.press("Update firmware") E.tick(3)
+  check(has(E.screen_text(), "No .bin file in /SCRIPTS/TOOLS/TimeSync/update/: copy firmware-xiao_esp32c3.bin into it."),
+    "empty folder: path shown")
+  local M2 = upd_world({ folder_missing = true })
+  M2.press("Update firmware") M2.tick(3)
+  check(has(M2.screen_text(), "The folder /SCRIPTS/TOOLS/TimeSync/update/ is missing on the SD card"),
+    "missing folder: path shown")
+  local N2 = upd_world({ no_update = true })
+  N2.press("Update firmware") N2.tick(3)
+  check(has(N2.screen_text(), "Can't load /SCRIPTS/TOOLS/TimeSync/update.lua"), "missing update.lua: explained")
+  N2.back() N2.tick(3)
+  check(has(N2.screen_text(), "Clock: synced"), "missing update.lua: the rest works")
+  -- a rolled-back update is mentioned
+  local R2 = upd_world()
+  R2.esp.boot = "RB"
+  R2.press("Update firmware") R2.tick(3)
+  check(has(R2.screen_text(), "The last update was rolled back"), "boot RB: mentioned")
+  count("ui: update")
 end
 
 C.report("test_main")

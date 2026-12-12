@@ -17,41 +17,7 @@ local check, eq, count = C.check, C.eq, C.count
 
 local function has(s, needle) return type(s) == "string" and string.find(s, needle, 1, true) ~= nil end
 
--- ---------------------------------------------------------------------------------------------
--- a strict base64 decoder (canonical: '=' padding, unused bits zero), as the ESP32's
-
-local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local B64V = {}
-for i = 1, 64 do B64V[string.byte(B64, i)] = i - 1 end
-
-local function unb64(s)
-  local n = #s
-  if n % 4 ~= 0 then return nil end
-  local out = {}
-  for i = 1, n, 4 do
-    local c = { string.byte(s, i, i + 3) }
-    local pad = 0
-    if c[4] == 61 then pad = 1 if c[3] == 61 then pad = 2 end end
-    if pad > 0 and i + 3 ~= n then return nil end
-    local v = 0
-    for j = 1, 4 - pad do
-      local d = B64V[c[j]]
-      if not d then return nil end
-      v = (v << 6) | d
-    end
-    v = v << (6 * pad)
-    if pad == 2 then
-      if v & 0xFFFF ~= 0 then return nil end
-      out[#out + 1] = string.char(v >> 16)
-    elseif pad == 1 then
-      if v & 0xFF ~= 0 then return nil end
-      out[#out + 1] = string.char(v >> 16, (v >> 8) & 255)
-    else
-      out[#out + 1] = string.char(v >> 16, (v >> 8) & 255, v & 255)
-    end
-  end
-  return table.concat(out)
-end
+local unb64 = C.unb64
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. base64
@@ -117,44 +83,7 @@ do
   count("sector chunks")
 end
 
--- ---------------------------------------------------------------------------------------------
--- images
-
-local function le32(v) return string.char(v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255) end
-
-local function desc(board, variant, version)
-  local s = "TSYNC-IMAGE 1 " .. board .. " " .. variant .. " " .. version
-  return s .. string.rep("\0", 64 - #s)
-end
-
--- A synthetic app image: a valid head (§7.1), pseudo-random body, its last 32 bytes the "hash".
--- o: size, board, variant, version, seed, and overrides of the head: patch = {[offset] = bytes}
-local function make_image(o)
-  o = o or {}
-  local size = o.size or 20000
-  local head = { "\xE9", string.char(o.segs or 4), string.rep("\0", 10), "\x05\x00", string.rep("\0", 9), "\x01",
-    le32(0x3C000020), le32(0x2000), "\x32\x54\xCD\xAB", string.rep("\0", 252) }
-  local h = table.concat(head)
-  assert(#h == 288, "head layout " .. #h)
-  h = h .. (o.desc or desc(o.board or "XIAO", o.variant or "NMEA", o.version or "2.0.0+abc1234"))
-  for off, bytes in pairs(o.patch or {}) do
-    h = string.sub(h, 1, off) .. bytes .. string.sub(h, off + #bytes + 1)
-  end
-  local parts, seed = { h }, o.seed or 7
-  local left = size - #h
-  while left > 0 do
-    local n = math.min(4096, left)
-    local t = {}
-    for i = 1, n do
-      seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
-      t[i] = (seed >> 16) & 255
-    end
-    parts[#parts + 1] = string.char(table.unpack(t))
-    left = left - n
-  end
-  local img = table.concat(parts)
-  return string.sub(img, 1, size)
-end
+local le32, desc, make_image = C.le32, C.desc, C.make_image
 
 local INFO = { ok = "1", fw = "1.0.0", board = "XIAO", variant = "NMEA", max = "1310720", boot = "-", sess = "IDLE" }
 
@@ -231,63 +160,7 @@ do
   count("head")
 end
 
--- ---------------------------------------------------------------------------------------------
--- mocked EdgeTX file system (io.open/read/seek/close, fstat, dir: 2.12.6 semantics)
-
-local function new_fs(files, folder_missing)
-  local F = { files = files or {}, open_handles = 0, opens = 0, reads = 0, max_read = 0, bytes_read = 0,
-    seeks = 0, errors = {} }
-  local function err(m) F.errors[#F.errors + 1] = m error("mock io: " .. m, 3) end
-  F.fs = {
-    open = function(path, mode)
-      if mode ~= "r" and mode ~= "rb" then err("io.open mode " .. tostring(mode)) end
-      local content = F.files[path]
-      if not content then return nil, path .. ": No such file or directory" end
-      F.opens, F.open_handles = F.opens + 1, F.open_handles + 1
-      return { path = path, content = content, pos = 0, open = true }
-    end,
-    read = function(h, n)
-      if type(h) ~= "table" or not h.open then err("io.read on a closed or bad handle") end
-      if math.type(n) ~= "integer" or n <= 0 then err("io.read(f, n) without a positive n returns \"\" in EdgeTX") end
-      F.reads = F.reads + 1
-      if n > F.max_read then F.max_read = n end
-      local s = string.sub(h.content, h.pos + 1, h.pos + n)
-      h.pos = h.pos + #s
-      F.bytes_read = F.bytes_read + #s
-      return s
-    end,
-    seek = function(h, off)
-      if type(h) ~= "table" or not h.open then err("io.seek on a closed handle") end
-      if math.type(off) ~= "integer" then err("io.seek offset") end
-      F.seeks = F.seeks + 1
-      if off < 0 or off > #h.content then return 1 end
-      h.pos = off
-      return 0
-    end,
-    close = function(h)
-      if type(h) ~= "table" or not h.open then err("io.close twice") end
-      h.open = false
-      F.open_handles = F.open_handles - 1
-    end,
-    fstat = function(path)
-      local c = F.files[path]
-      if not c then return nil end
-      return { size = #c, attrib = 32, time = { year = 2026 } }
-    end,
-    dir = function(path)
-      if path ~= U.FOLDER then err("dir(" .. tostring(path) .. ")") end
-      if folder_missing then return nil end -- EdgeTX returns nothing when f_opendir fails
-      local names = { ".", ".." }
-      for p in pairs(F.files) do
-        if string.sub(p, 1, #U.FOLDER) == U.FOLDER then names[#names + 1] = string.sub(p, #U.FOLDER + 1) end
-      end
-      table.sort(names, function(a, b) return a > b end) -- FAT order is not sorted
-      local i = 0
-      return function() i = i + 1 return names[i] end
-    end,
-  }
-  return F
-end
+local function new_fs(files, missing) return C.new_fs(files, missing, U.FOLDER) end
 
 -- ---------------------------------------------------------------------------------------------
 -- 4. listing
