@@ -31,7 +31,7 @@ M.BUSY_GIVEUP = 18000 -- ticks (3 minutes) of ER BUSY, then give up
 M.HELLO_EVERY = 100   -- ticks between HELLOs after UAPPLY
 M.REBOOT_WAIT = 3000  -- ticks (30 s) to wait for the restarted ESP32
 M.MAX_FILES = 20      -- files listed (each costs two small reads)
-M.EST_RATE = 4300     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.4 KB/s)
+M.EST_RATE = 4000     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.1 KB/s)
 
 -- ---------------------------------------------------------------------------------------------
 -- base64 (RFC 4648: A-Z a-z 0-9 + /, '=' padding, no line breaks, unused bits zero)
@@ -81,7 +81,7 @@ local function u16(s, o) return byte(s, o + 1) | (byte(s, o + 2) << 8) end
 local function u32(s, o) return u16(s, o) | (u16(s, o + 2) << 16) end
 
 local BOARDS = { XIAO = true, SUPERMINI = true, OTHER = true }
-local VARIANTS = { NMEA = true, CRSF = true }
+local VARIANTS = { NMEA = true, CRSF = true, NOLINK = true } -- NOLINK: built without the Lua link
 
 -- The 64-byte descriptor: "TSYNC-IMAGE 1 <board> <variant> <version>", then NULs to the end.
 -- Returns {board=, variant=, version=} or nil.
@@ -118,6 +118,7 @@ function M.check_head(head, size, info)
   local d = M.parse_desc(sub(head, M.DESC_AT + 1, M.DESC_AT + 64))
   if not d then return bad("not a TimeSync image (no TimeSync descriptor)") end
   if d.variant ~= info.variant then
+    if d.variant == "NOLINK" then return bad("built without the Lua link: you'd lose this tool's access") end
     if d.variant == "CRSF" then return bad("CRSF build (it has no Lua link: flash it over USB)") end
     return bad(d.variant .. " build, this ESP32 runs " .. info.variant)
   end
@@ -423,6 +424,7 @@ function M.new_transfer(o)
       c.request("UAPPLY", {}, on_uapply)
     elseif res.err == "GAP" and L.dec_int(res.detail or "") then
       t.phase = "data"
+      asm = L.assembler() -- a fragment left from the data phase would spoil the next reply
       restart(L.dec_int(res.detail))
     elseif res.err == "HASH" then
       fail("The file is damaged (its SHA-256 doesn't match): copy it to the SD card again.")
@@ -471,12 +473,14 @@ function M.new_transfer(o)
       return
     end
     t.info = res
-    if res.boot == "RB" then
-      finish("rolledback", "The new firmware didn't start; the ESP32 is back on " .. res.fw .. " (rolled back).")
-    elseif res.fw == t.new and (res.boot == "NEW" or t.old ~= t.new) then
+    -- spec §7.3 rule 5: one rule for every client
+    if res.fw == t.new and res.boot == "NEW" then
       finish("updated", "Updated: " .. tostring(t.old) .. " -> " .. res.fw)
+    elseif res.boot == "RB" and res.fw == t.old then
+      finish("rolledback", "The new firmware didn't start: the ESP32 runs its old firmware " .. res.fw ..
+        " again (rolled back).")
     else
-      finish("stale", "The ESP32 still runs " .. res.fw .. ": the new firmware wasn't activated.")
+      finish("stale", "The ESP32 still runs " .. res.fw .. ": the update didn't take.")
     end
   end
 

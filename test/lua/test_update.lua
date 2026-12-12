@@ -1,10 +1,11 @@
 -- test/lua/test_update.lua: update.lua (docs/lua-link.md §7) on a host Lua: base64, the image
 -- checks of §7.1, the file listing with a mocked EdgeTX io/fstat/dir, and the sender of §7.3
 -- against a fake ESP32 over a strict model of the radio's serial port:
---   * TX FIFO 512 bytes, drained by the UART at 115200 baud (11.52 bytes/ms); bytes that don't
+--   * TX FIFO 511 usable bytes (a 512-byte ring that keeps one slot free), drained by the UART at 115200 baud (11.52 bytes/ms); bytes that don't
 --     fit are DROPPED (counted: normal operation must never drop one);
 --   * the ESP32's 128-byte RX FIFO overflows while it writes flash (bytes lost, as with the IDF
---     driver), so a line sent after a sector chunk before its reply would be damaged;
+--     driver), so a line sent after a sector chunk before its reply would be damaged; before each
+--     sector write it first waits for the NMEA task (0..120 ms, deterministic, mean ~55 ms);
 --   * RX: a 512-byte ring (laps are counted: must never happen);
 --   * run() about every 50 ms (optionally jittered, at any phase of the 10 ms getTime() tick).
 -- Run via test/lua/run.sh.
@@ -149,6 +150,8 @@ do
   check(has(why({ desc = string.rep("\0", 64) }), "no TimeSync descriptor"), "head: no descriptor")
   eq(why({ board = "SUPERMINI" }), "for SUPERMINI, this ESP32 is a XIAO", "head: wrong board")
   check(has(why({ variant = "CRSF" }), "CRSF build"), "head: CRSF build")
+  eq(why({ variant = "NOLINK" }), "built without the Lua link: you'd lose this tool's access", "head: NOLINK build")
+  check(U.parse_desc(desc("XIAO", "NOLINK", "1.0")) ~= nil, "desc: NOLINK variant parses")
   check(has(why({}, { board = "XIAO", variant = "CRSF", max = "1310720" }), "NMEA build, this ESP32 runs CRSF"),
     "head: NMEA image onto a CRSF one")
   eq(why({ size = 20000 }, { board = "XIAO", variant = "NMEA", max = "19999" }), "too big: max 19999 bytes", "head: too big")
@@ -258,7 +261,8 @@ local function new_sim(o)
   }
   -- ---- the fake ESP32
   local E = {
-    fw = o.fw or "1.0.0", board = o.board or "XIAO", variant = "NMEA", max = o.max or 1310720, boot = "-",
+    fw = o.fw or "1.0.0", board = o.board or "XIAO", variant = "NMEA", max = o.max or 1310720, boot = o.boot or "-",
+    flash_from = 0, nmea_seed = 4242, nmea_total = 0,
     sess = nil, log = {}, line = "", hw = 0, busy_until = 0, offline_until = 0, overflows = 0,
     activated = nil, aborts = 0, flash_ms = o.flash_ms or 55, uend_ms = o.uend_ms or 900,
     boot_ms = o.boot_ms or 1500, busy_n = o.busy_n or 0, deferred = {}, damaged = 0,
@@ -346,7 +350,14 @@ local function new_sim(o)
       end
       if s.bytes // 4096 > before // 4096 or s.next == s.count then
         if E.flash_err_at == seq then E.sess = nil return reply({ "ER", "FLASH" }) end
-        E.busy_until = S.ms + E.flash_ms -- erase + program: the RX FIFO overflows meanwhile
+        -- first the wait for the NMEA task to queue a sentence pair (§5; the UART is still served),
+        -- then erase + program: the RX FIFO overflows meanwhile
+        E.nmea_seed = (E.nmea_seed * 1103515245 + 12345) & 0x7FFFFFFF
+        local r = E.nmea_seed >> 8
+        local wait = (r % 8 == 0) and (101 + r % 20) or (r % 91)
+        E.nmea_total = E.nmea_total + wait
+        E.flash_from = S.ms + wait
+        E.busy_until = E.flash_from + E.flash_ms
         E.sectors = (E.sectors or 0) + 1
       end
       return reply({ "OK", tostring(s.next) })
@@ -392,7 +403,7 @@ local function new_sim(o)
   -- bytes from the radio, as the ESP32's UART driver sees them
   local function esp_rx(bytes)
     if S.ms < E.offline_until or E.reboot_at then return end
-    if S.ms < E.busy_until then
+    if S.ms >= E.flash_from and S.ms < E.busy_until then
       -- flash busy: the 128-byte HW FIFO fills, then the IDF driver loses bytes
       local room = 128 - E.hw
       if #bytes > room then
@@ -479,7 +490,7 @@ local function new_sim(o)
       assert(type(s) == "string")
       S.written[#S.written + 1] = s
       S.written_at[#S.written] = S.ms
-      local room = 512 - S.txq_bytes
+      local room = 511 - S.txq_bytes -- _fifo_full: (widx + 1) & (len - 1) == ridx
       if #s > room then
         S.dropped = S.dropped + #s - room
         s = string.sub(s, 1, room)
@@ -586,12 +597,17 @@ do
   end
   eq(badlen, 0, "happy: udata_len = the real line length, every chunk")
   eq(r.F.max_read, 352, "happy: largest read 352 bytes")
+  check(r.E.nmea_total // r.E.sectors >= 45 and r.E.nmea_total // r.E.sectors <= 65,
+    "happy: NMEA wait mean ~55 ms (" .. r.E.nmea_total // r.E.sectors .. " ms over " .. r.E.sectors .. " sectors)")
+  check(r.S.tx_max <= 511, "happy: the mock ring holds 511")
   local data_ms = r.phases["end"] - (r.phases.data or 0)
   local rate = #BIG * 1000 // data_ms
   C.counts["modelled 935 KB: total s"] = r.ms // 1000
   C.counts["modelled 935 KB: data B/s"] = rate
-  print(string.format("  modelled transfer of a 935 KB image: data %d.%d s (%d B/s), total %d.%d s incl. UEND/restart",
-    data_ms // 1000, data_ms % 1000 // 100, rate, r.ms // 1000, r.ms % 1000 // 100))
+  print(string.format("  modelled transfer of a 935 KB image: data %d.%d s (%d B/s), total %d.%d s incl. UEND/restart;" ..
+    " %d sector writes, NMEA wait mean %d ms",
+    data_ms // 1000, data_ms % 1000 // 100, rate, r.ms // 1000, r.ms % 1000 // 100, r.E.sectors,
+    r.E.nmea_total // r.E.sectors))
   check(rate >= U.EST_RATE, "happy: the estimate for 'about N minutes' is not optimistic (" .. rate .. " B/s)")
   check(r.ms < 6 * 60 * 1000, "happy: under 6 minutes")
   -- progress reporting
@@ -858,7 +874,14 @@ do
   local r = run_transfer({ rollback = true }, MID)
   common_checks(r, "rollback")
   eq(r.t.result and r.t.result.kind, "rolledback", "rollback: detected")
-  eq(r.t.result.text, "The new firmware didn't start; the ESP32 is back on 1.0.0 (rolled back).", "rollback: text")
+  eq(r.t.result.text, "The new firmware didn't start: the ESP32 runs its old firmware 1.0.0 again (rolled back).",
+    "rollback: text")
+  -- a stale RB from an earlier failed update, and every UAPPLY lost: the old firmware runs, and says RB
+  local rs = run_transfer({ boot = "RB", lose_req = function(cmd) return cmd == "UAPPLY" end }, MID)
+  common_checks(rs, "stale RB")
+  eq(rs.E.activated, nil, "stale RB: never activated")
+  eq(rs.t.result and rs.t.result.kind, "rolledback", "stale RB + old firmware: reported as rolled back")
+  check(has(rs.t.result.text, "runs its old firmware 1.0.0"), "stale RB: says the old firmware runs")
 
   local r2 = run_transfer({ no_boot = true }, MID)
   common_checks(r2, "no boot")
@@ -897,16 +920,25 @@ do -- engine-level: UINFO answers that tell "not activated"
   end
   local r = finish_with({ "OK", "1.0.0", "XIAO", "NMEA", "1310720", "-", "IDLE" }, "1.0.0", "2.0.0")
   eq(r.kind, "stale", "stale: old version, boot -")
-  eq(r.text, "The ESP32 still runs 1.0.0: the new firmware wasn't activated.", "stale: text")
+  eq(r.text, "The ESP32 still runs 1.0.0: the update didn't take.", "stale: text")
   r = finish_with({ "OK", "1.0.0", "XIAO", "NMEA", "1310720", "-", "IDLE" }, "1.0.0", "1.0.0")
   eq(r.kind, "stale", "stale: same version, boot - (no fresh install)")
   r = finish_with({ "OK", "2.0.0", "XIAO", "NMEA", "1310720", "-", "IDLE" }, "1.0.0", "2.0.0")
-  eq(r.kind, "updated", "new version with boot -: updated")
+  eq(r.kind, "stale", "new version with boot -: not judged updated (one rule: NEW needed)")
+  r = finish_with({ "OK", "2.0.0", "XIAO", "NMEA", "1310720", "NEW", "IDLE" }, "1.0.0", "2.0.0")
+  eq(r.kind, "updated", "new version with boot NEW: updated")
+  r = finish_with({ "OK", "1.0.0", "XIAO", "NMEA", "1310720", "NEW", "IDLE" }, "1.0.0", "2.0.0")
+  eq(r.kind, "stale", "old version with boot NEW: stale")
+  r = finish_with({ "OK", "1.0.0", "XIAO", "NMEA", "1310720", "RB", "IDLE" }, "1.0.0", "2.0.0")
+  eq(r.kind, "rolledback", "RB with the old version: rolled back")
   r = finish_with({ "ER", "UNKNOWN" }, "1.0.0", "2.0.0")
   eq(r.kind, "noanswer", "UINFO refused after the restart")
   check(has(r.text, "UNKNOWN"), "UINFO refused: code shown")
   r = finish_with({ "OK", "2.0.0", "XIAO", "NMEA", "1310720", "RB", "IDLE" }, "1.0.0", "2.0.0")
-  eq(r.kind, "rolledback", "RB wins")
+  eq(r.kind, "stale", "RB with the new version: neither rule, stale")
+  r = finish_with({ "OK", "0.9.0", "XIAO", "NMEA", "1310720", "RB", "IDLE" }, "1.0.0", "2.0.0")
+  eq(r.kind, "stale", "RB with a third version: stale")
+  eq(r.text, "The ESP32 still runs 0.9.0: the update didn't take.", "RB with a third version: text")
   count("transfer: after restart")
 end
 
@@ -1182,6 +1214,28 @@ do -- ER CRC to a repeat while a sector chunk is in flight: nothing written unti
   Q.step(5)
   eq(Q.t.stats.restarts, 1, "sector case, no reply: the timeout restarts")
   eq(L.parse(Q.written[m + 1], "request").fields[1], "24", "sector case, no reply: from the oldest not done")
+  count("engine")
+end
+
+do -- after UEND's ER GAP the data reader starts clean (no stale fragment before the next reply)
+  local P = scripted(300) -- 2 chunks
+  P.replies[#P.replies + 1] = L.encode_frame(0x101, { "OK", "1" })
+  P.replies[#P.replies + 1] = L.encode_frame(0x102, { "OK", "2" })
+  P.replies[#P.replies + 1] = "TS1 01" -- a fragment, no LF
+  P.step()
+  eq(P.t.phase, "end", "fragment: all chunks done -> UEND")
+  local uend = P.last()
+  eq(uend and uend.word, "UEND", "fragment: UEND sent")
+  P.reply(uend.id, "ER", "GAP", "1")
+  P.step()
+  eq(P.t.phase, "data", "fragment: back to data")
+  eq(P.t.stats.restarts, 1, "fragment: one restart (the GAP)")
+  local again = P.last()
+  eq(again and again.fields[1], "1", "fragment: chunk 1 again")
+  P.reply(again.id, "OK", "2")
+  P.step()
+  eq(P.t.phase, "end", "fragment: the reply was read (the fragment was dropped)")
+  eq(P.t.stats.restarts, 1, "fragment: no timeout restart")
   count("engine")
 end
 
