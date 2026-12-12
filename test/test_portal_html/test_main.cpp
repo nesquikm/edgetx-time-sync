@@ -1,0 +1,317 @@
+// The setup portal's own pages (portal_html.h): htmlEscape against markup and
+// XSS payloads, the strict parsing of the network page's POST actions, and
+// that every rendered page escapes SSIDs and shows only what it should.
+#include <unity.h>
+
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+#include "portal_html.h"
+
+using namespace tsync;
+
+void setUp() {}
+void tearDown() {}
+
+static bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
+
+static size_t count(const std::string& s, const char* sub) {
+  size_t n = 0;
+  for (size_t p = s.find(sub); p != std::string::npos; p = s.find(sub, p + 1)) ++n;
+  return n;
+}
+
+// The network rows: each "<div class='n'>...</div>".
+static std::vector<std::string> rows(const std::string& page) {
+  std::vector<std::string> r;
+  const std::string open = "<div class='n'>";
+  for (size_t p = page.find(open); p != std::string::npos; p = page.find(open, p + 1)) {
+    const size_t e = page.find("</div>", p);
+    TEST_ASSERT_TRUE(e != std::string::npos);
+    r.push_back(page.substr(p, e - p));
+  }
+  return r;
+}
+
+static NetAction act(const char* a, const char* i) {
+  return parseNetAction(a, a ? strlen(a) : 0, i, i ? strlen(i) : 0);
+}
+
+static bool invalid(const NetAction& n) { return n.kind == NetAction::Kind::Invalid; }
+
+// --- htmlEscape ---
+
+static void test_escape_each_special() {
+  TEST_ASSERT_EQUAL_STRING("&amp;", htmlEscape("&").c_str());
+  TEST_ASSERT_EQUAL_STRING("&lt;", htmlEscape("<").c_str());
+  TEST_ASSERT_EQUAL_STRING("&gt;", htmlEscape(">").c_str());
+  TEST_ASSERT_EQUAL_STRING("&quot;", htmlEscape("\"").c_str());
+  TEST_ASSERT_EQUAL_STRING("&#39;", htmlEscape("'").c_str());
+  TEST_ASSERT_EQUAL_STRING("plain SSID_1-2.3", htmlEscape("plain SSID_1-2.3").c_str());
+  TEST_ASSERT_EQUAL_STRING("", htmlEscape("").c_str());
+}
+
+static void test_escape_xss_payloads() {
+  TEST_ASSERT_EQUAL_STRING("&lt;script&gt;alert(1)&lt;/script&gt;", htmlEscape("<script>alert(1)</script>").c_str());
+  TEST_ASSERT_EQUAL_STRING("&#39;&gt;&lt;img src=x onerror=alert(1)&gt;",
+                           htmlEscape("'><img src=x onerror=alert(1)>").c_str());
+  TEST_ASSERT_EQUAL_STRING("&quot; onmouseover=&quot;x", htmlEscape("\" onmouseover=\"x").c_str());
+}
+
+static void test_escape_double_escapes() {
+  // Entities in the input are text, not markup: & is escaped again.
+  TEST_ASSERT_EQUAL_STRING("&amp;lt;", htmlEscape("&lt;").c_str());
+  TEST_ASSERT_EQUAL_STRING("&amp;amp;", htmlEscape("&amp;").c_str());
+  TEST_ASSERT_EQUAL_STRING("&amp;#39;", htmlEscape("&#39;").c_str());
+}
+
+static void test_escape_nul_and_null() {
+  const char s[] = {'a', 0, '<', 0, 'b'};
+  TEST_ASSERT_EQUAL_STRING("a&lt;b", htmlEscape(s, sizeof s).c_str());
+  TEST_ASSERT_EQUAL_UINT32(6, htmlEscape(s, sizeof s).size());
+  TEST_ASSERT_EQUAL_STRING("", htmlEscape(nullptr).c_str());
+  TEST_ASSERT_EQUAL_STRING("", htmlEscape(nullptr, 5).c_str());
+  // len limits what is read.
+  TEST_ASSERT_EQUAL_STRING("ab", htmlEscape("abc", 2).c_str());
+}
+
+static void test_escape_high_bytes_kept() {
+  // UTF-8 SSIDs pass through unchanged.
+  TEST_ASSERT_EQUAL_STRING("caf\xc3\xa9 &amp; bar", htmlEscape("caf\xc3\xa9 & bar").c_str());
+}
+
+// --- parseNetAction ---
+
+static void test_action_words() {
+  NetAction a = act("up", "3");
+  TEST_ASSERT_TRUE(a.kind == NetAction::Kind::Up);
+  TEST_ASSERT_EQUAL_UINT32(3, a.index);
+  a = act("down", "0");
+  TEST_ASSERT_TRUE(a.kind == NetAction::Kind::Down);
+  TEST_ASSERT_EQUAL_UINT32(0, a.index);
+  a = act("forget", "4");
+  TEST_ASSERT_TRUE(a.kind == NetAction::Kind::Forget);
+  TEST_ASSERT_EQUAL_UINT32(4, a.index);
+  TEST_ASSERT_TRUE(act("forgetall", nullptr).kind == NetAction::Kind::ForgetAll);
+}
+
+static void test_action_words_exact_only() {
+  for (const char* w : {"Up", "UP", "DOWN", "Forget", "ForgetAll", "upp", "u", "up ", " up", "do", "downn", "forge",
+                        "forgetal", "forgetalll", "forget all", "", "x"}) {
+    TEST_ASSERT_TRUE_MESSAGE(invalid(act(w, "1")), w);
+  }
+  TEST_ASSERT_TRUE(invalid(act(nullptr, "1")));
+  TEST_ASSERT_TRUE(invalid(parseNetAction(nullptr, 2, "1", 1)));
+}
+
+static void test_action_embedded_nul() {
+  TEST_ASSERT_TRUE(invalid(parseNetAction("up\0", 3, "1", 1)));
+  TEST_ASSERT_TRUE(invalid(parseNetAction("forget\0all", 10, "1", 1)));
+  // alen shorter than the text: "upx" read as 2 bytes is "up".
+  TEST_ASSERT_TRUE(parseNetAction("upx", 2, "1", 1).kind == NetAction::Kind::Up);
+}
+
+static void test_forgetall_ignores_index() {
+  for (const char* i : {"", "0", "1", "99", "100", "-1", "abc", "01"}) {
+    TEST_ASSERT_TRUE_MESSAGE(act("forgetall", i).kind == NetAction::Kind::ForgetAll, i);
+  }
+  TEST_ASSERT_TRUE(act("forgetall", nullptr).kind == NetAction::Kind::ForgetAll);
+}
+
+static void test_index_valid_range() {
+  for (size_t v = 0; v <= 99; ++v) {
+    const std::string s = std::to_string(v);
+    const NetAction a = act("forget", s.c_str());
+    TEST_ASSERT_TRUE_MESSAGE(a.kind == NetAction::Kind::Forget, s.c_str());
+    TEST_ASSERT_EQUAL_UINT32(v, a.index);
+  }
+}
+
+static void test_index_rejected() {
+  for (const char* i : {"00", "01", "09", "100", "999", "-1", "+1", " 1", "1 ", "a", "1a", "", "0x1", "1.0"}) {
+    TEST_ASSERT_TRUE_MESSAGE(invalid(act("up", i)), i);
+    TEST_ASSERT_TRUE_MESSAGE(invalid(act("down", i)), i);
+    TEST_ASSERT_TRUE_MESSAGE(invalid(act("forget", i)), i);
+  }
+  TEST_ASSERT_TRUE(invalid(act("up", nullptr)));
+  TEST_ASSERT_TRUE(invalid(parseNetAction("up", 2, nullptr, 1)));
+}
+
+static void test_index_embedded_nul() {
+  TEST_ASSERT_TRUE(invalid(parseNetAction("up", 2, "1\0", 2)));
+  TEST_ASSERT_TRUE(invalid(parseNetAction("up", 2, "\0" "1", 2)));
+  TEST_ASSERT_TRUE(invalid(parseNetAction("up", 2, "\0", 1)));
+}
+
+static void test_invalid_index_is_zeroed() {
+  const NetAction a = act("forget", "abc");
+  TEST_ASSERT_TRUE(invalid(a));
+  TEST_ASSERT_EQUAL_UINT32(0, a.index);
+}
+
+// --- renderNetworksBody ---
+
+static const char kHostile1[] = "'><script>alert(1)</script>";  // 27 bytes
+static const char kHostile2[] = "\" onmouseover=\"x";
+
+static void assertNoHostileRaw(const std::string& p) {
+  TEST_ASSERT_FALSE(has(p, "<script"));
+  TEST_ASSERT_FALSE(has(p, "</script"));
+  TEST_ASSERT_FALSE(has(p, kHostile1));
+  TEST_ASSERT_FALSE(has(p, kHostile2));
+  TEST_ASSERT_FALSE(has(p, "\" onmouseover"));
+  TEST_ASSERT_FALSE(has(p, "<img"));
+  TEST_ASSERT_FALSE(has(p, "onerror=alert(1)>"));
+}
+
+static void test_networks_body_escapes_hostile_ssids() {
+  NetworkList l;
+  TEST_ASSERT_TRUE(l.save(kHostile1, "") == NetworkList::SaveResult::Added);
+  TEST_ASSERT_TRUE(l.save(kHostile2, "password") == NetworkList::SaveResult::Added);
+  const NetworkRef b[] = {{"<img src=x onerror=alert(1)>", "password"}, {"a&b", nullptr}};
+  const std::string p = renderNetworksBody(l, b, 2, true);
+  assertNoHostileRaw(p);
+  const char* e1 = "&#39;&gt;&lt;script&gt;alert(1)&lt;/script&gt;";
+  const char* e2 = "&quot; onmouseover=&quot;x";
+  // In the visible text and in the hidden 's' field of each row.
+  TEST_ASSERT_EQUAL_UINT32(2, count(p, e1));
+  TEST_ASSERT_EQUAL_UINT32(2, count(p, e2));
+  TEST_ASSERT_TRUE(has(p, (std::string("name='s' value='") + e1 + "'").c_str()));
+  TEST_ASSERT_TRUE(has(p, (std::string("name='s' value='") + e2 + "'").c_str()));
+  TEST_ASSERT_TRUE(has(p, "<li>&lt;img src=x onerror=alert(1)&gt;</li>"));
+  TEST_ASSERT_TRUE(has(p, "<li>a&amp;b</li>"));
+  // Every ' and " left in the page is our own: the same page with harmless
+  // names has exactly as many.
+  NetworkList plain;
+  plain.save("one", "");
+  plain.save("two", "password");
+  const NetworkRef pb[] = {{"three", "password"}, {"four", nullptr}};
+  const std::string q = renderNetworksBody(plain, pb, 2, true);
+  TEST_ASSERT_EQUAL_UINT32(count(q, "\""), count(p, "\""));
+  TEST_ASSERT_EQUAL_UINT32(count(q, "'"), count(p, "'"));
+  TEST_ASSERT_EQUAL_UINT32(count(q, "<"), count(p, "<"));
+  TEST_ASSERT_EQUAL_UINT32(count(q, ">"), count(p, ">"));
+}
+
+static void test_networks_body_not_editable() {
+  NetworkList l;
+  l.save("secret-home", "password");
+  l.save(kHostile1, "");
+  const NetworkRef b[] = {{"builtin-net", "password"}};
+  const std::string p = renderNetworksBody(l, b, 1, false);
+  TEST_ASSERT_FALSE(has(p, "secret-home"));
+  TEST_ASSERT_FALSE(has(p, "builtin-net"));
+  TEST_ASSERT_FALSE(has(p, "script"));
+  TEST_ASSERT_FALSE(has(p, "<form"));
+  TEST_ASSERT_FALSE(has(p, "<button"));
+  TEST_ASSERT_FALSE(has(p, "<input"));
+  TEST_ASSERT_TRUE(has(p, "2 saved in the portal, 1 built in"));
+}
+
+static void test_networks_body_up_down_edges() {
+  NetworkList l;
+  l.save("first", "");
+  l.save("second", "");
+  l.save("third", "");
+  const std::string p = renderNetworksBody(l, nullptr, 0, true);
+  const std::vector<std::string> r = rows(p);
+  TEST_ASSERT_EQUAL_UINT32(3, r.size());
+  TEST_ASSERT_TRUE(has(r[0], "first"));
+  TEST_ASSERT_TRUE(has(r[2], "third"));
+  TEST_ASSERT_FALSE(has(r[0], "value='up'"));
+  TEST_ASSERT_TRUE(has(r[0], "value='down'"));
+  TEST_ASSERT_TRUE(has(r[1], "value='up'"));
+  TEST_ASSERT_TRUE(has(r[1], "value='down'"));
+  TEST_ASSERT_TRUE(has(r[2], "value='up'"));
+  TEST_ASSERT_FALSE(has(r[2], "value='down'"));
+  for (size_t i = 0; i < r.size(); ++i) {
+    TEST_ASSERT_TRUE(has(r[i], "value='forget'"));
+    const std::string idx = "name='i' value='" + std::to_string(i) + "'";
+    TEST_ASSERT_TRUE(has(r[i], idx.c_str()));
+  }
+}
+
+static void test_networks_body_single_row() {
+  NetworkList l;
+  l.save("only", "");
+  const std::vector<std::string> r = rows(renderNetworksBody(l, nullptr, 0, true));
+  TEST_ASSERT_EQUAL_UINT32(1, r.size());
+  TEST_ASSERT_FALSE(has(r[0], "value='up'"));
+  TEST_ASSERT_FALSE(has(r[0], "value='down'"));
+  TEST_ASSERT_TRUE(has(r[0], "value='forget'"));
+}
+
+static void test_networks_body_forgetall_only_when_nonempty() {
+  NetworkList l;
+  const std::string empty = renderNetworksBody(l, nullptr, 0, true);
+  TEST_ASSERT_FALSE(has(empty, "forgetall"));
+  TEST_ASSERT_TRUE(has(empty, "(none saved in the portal)"));
+  TEST_ASSERT_TRUE(has(empty, "(none)"));
+  TEST_ASSERT_EQUAL_UINT32(0, rows(empty).size());
+  l.save("x", "");
+  const std::string one = renderNetworksBody(l, nullptr, 0, true);
+  TEST_ASSERT_EQUAL_UINT32(1, count(one, "value='forgetall'"));
+  TEST_ASSERT_FALSE(has(one, "(none saved in the portal)"));
+}
+
+static void test_networks_body_posts_to_our_route() {
+  NetworkList l;
+  l.save("x", "");
+  const std::string p = renderNetworksBody(l, nullptr, 0, true);
+  TEST_ASSERT_EQUAL_UINT32(2, count(p, "action='/tsync/networks'"));
+  TEST_ASSERT_EQUAL_UINT32(2, count(p, "method='POST'"));
+}
+
+static void test_networks_body_builtin_order() {
+  NetworkList l;
+  const NetworkRef b[] = {{"zeta", nullptr}, {"alpha", nullptr}};
+  const std::string p = renderNetworksBody(l, b, 2, true);
+  TEST_ASSERT_TRUE(p.find("<li>zeta</li>") < p.find("<li>alpha</li>"));
+}
+
+// --- result and joining pages ---
+
+static void test_result_body_escapes() {
+  const std::string p = renderResultBody("Saved <script>alert('x')</script> & \"done\"");
+  TEST_ASSERT_FALSE(has(p, "<script"));
+  TEST_ASSERT_TRUE(has(p, "<p>Saved &lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;done&quot;</p>"));
+  TEST_ASSERT_TRUE(has(p, "action='/tsync/networks'"));
+  TEST_ASSERT_TRUE(has(renderResultBody(nullptr), "<p></p>"));
+}
+
+static void test_joining_body_escapes() {
+  const std::string p = renderJoiningBody(kHostile1);
+  assertNoHostileRaw(p);
+  TEST_ASSERT_TRUE(has(p, "<b>&#39;&gt;&lt;script&gt;alert(1)&lt;/script&gt;</b>"));
+  TEST_ASSERT_TRUE(has(renderJoiningBody(kHostile2), "<b>&quot; onmouseover=&quot;x</b>"));
+  TEST_ASSERT_TRUE(has(renderJoiningBody(nullptr), "<b></b>"));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_escape_each_special);
+  RUN_TEST(test_escape_xss_payloads);
+  RUN_TEST(test_escape_double_escapes);
+  RUN_TEST(test_escape_nul_and_null);
+  RUN_TEST(test_escape_high_bytes_kept);
+  RUN_TEST(test_action_words);
+  RUN_TEST(test_action_words_exact_only);
+  RUN_TEST(test_action_embedded_nul);
+  RUN_TEST(test_forgetall_ignores_index);
+  RUN_TEST(test_index_valid_range);
+  RUN_TEST(test_index_rejected);
+  RUN_TEST(test_index_embedded_nul);
+  RUN_TEST(test_invalid_index_is_zeroed);
+  RUN_TEST(test_networks_body_escapes_hostile_ssids);
+  RUN_TEST(test_networks_body_not_editable);
+  RUN_TEST(test_networks_body_up_down_edges);
+  RUN_TEST(test_networks_body_single_row);
+  RUN_TEST(test_networks_body_forgetall_only_when_nonempty);
+  RUN_TEST(test_networks_body_posts_to_our_route);
+  RUN_TEST(test_networks_body_builtin_order);
+  RUN_TEST(test_result_body_escapes);
+  RUN_TEST(test_joining_body_escapes);
+  return UNITY_END();
+}

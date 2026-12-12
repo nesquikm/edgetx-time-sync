@@ -1,0 +1,147 @@
+#include "portal_html.h"
+
+#include <stdio.h>
+#include <string.h>
+
+namespace tsync {
+
+const char kFirstSetupFieldsHtml[] =
+    "<p><b>First setup:</b> choose a password for this setup access point. From now on it will only open with "
+    "that password (8-63 printable ASCII characters). Forgot it? Hold BOOT for 10 s on the bench (README).</p>"
+    "<label for='tpa'>Setup password</label>"
+    "<input id='tpa' name='tpa' type='password' minlength='8' maxlength='63' autocomplete='new-password'><br/>"
+    "<label for='tpb'>Setup password again</label>"
+    "<input id='tpb' name='tpb' type='password' minlength='8' maxlength='63' autocomplete='new-password'><br/>";
+
+std::string htmlEscape(const char* s, size_t len) {
+  std::string out;
+  if (s == nullptr) return out;
+  out.reserve(len + 16);
+  for (size_t i = 0; i < len; ++i) {
+    switch (s[i]) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&#39;";
+        break;
+      case '\0':
+        break;
+      default:
+        out += s[i];
+    }
+  }
+  return out;
+}
+
+std::string htmlEscape(const char* s) { return htmlEscape(s, s != nullptr ? strlen(s) : 0); }
+
+namespace {
+
+bool equals(const char* s, size_t len, const char* lit) {
+  return s != nullptr && len == strlen(lit) && memcmp(s, lit, len) == 0;
+}
+
+std::string number(size_t n) {
+  char b[24];
+  snprintf(b, sizeof b, "%u", static_cast<unsigned>(n));
+  return b;
+}
+
+const char kStyle[] =
+    "<style>.n{border:1px solid #ccc;border-radius:.3rem;padding:.5rem;margin:.5rem 0}"
+    ".n form{display:flex;gap:.3rem}.n button{flex:1;width:auto}</style>";
+
+}  // namespace
+
+NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen) {
+  NetAction r = {NetAction::Kind::Invalid, 0};
+  NetAction::Kind k;
+  if (equals(a, alen, "up")) {
+    k = NetAction::Kind::Up;
+  } else if (equals(a, alen, "down")) {
+    k = NetAction::Kind::Down;
+  } else if (equals(a, alen, "forget")) {
+    k = NetAction::Kind::Forget;
+  } else if (equals(a, alen, "forgetall")) {
+    r.kind = NetAction::Kind::ForgetAll;
+    return r;
+  } else {
+    return r;
+  }
+  if (i == nullptr || ilen < 1 || ilen > 2 || (ilen == 2 && i[0] == '0')) return r;
+  size_t v = 0;
+  for (size_t j = 0; j < ilen; ++j) {
+    if (i[j] < '0' || i[j] > '9') return r;
+    v = v * 10 + static_cast<size_t>(i[j] - '0');
+  }
+  r.kind = k;
+  r.index = v;
+  return r;
+}
+
+std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtIn, size_t builtInCount,
+                               bool editable) {
+  std::string p = kStyle;
+  p += "<h3>Saved networks</h3>";
+  if (!editable) {
+    p += "<p>" + number(list.size()) + " saved in the portal, " + number(builtInCount) +
+         " built in. They can be listed and changed once this access point has a password: save a network "
+         "first (Configure WiFi).</p>";
+    return p;
+  }
+  p += "<p>Tried top to bottom: the first one in range that works is used. A new network goes to the "
+       "bottom.</p>";
+  if (list.size() == 0) p += "<p>(none saved in the portal)</p>";
+  for (size_t i = 0; i < list.size(); ++i) {
+    const std::string name = htmlEscape(list.at(i).ssid);
+    p += "<div class='n'>" + number(i + 1) + ". " + name;
+    p += "<form method='POST' action='";
+    p += kRouteNetworks;
+    p += "'><input type='hidden' name='i' value='" + number(i) + "'><input type='hidden' name='s' value='" + name +
+         "'>";
+    if (i > 0) p += "<button name='a' value='up'>Up</button>";
+    if (i + 1 < list.size()) p += "<button name='a' value='down'>Down</button>";
+    p += "<button name='a' value='forget' class='D'>Forget</button></form></div>";
+  }
+  if (list.size() > 0) {
+    p += "<form method='POST' action='";
+    p += kRouteNetworks;
+    p += "'><button name='a' value='forgetall' class='D'>Forget all saved networks</button></form>";
+  }
+  p += "<h3>Built in</h3>";
+  if (builtInCount == 0) {
+    p += "<p>(none)</p>";
+  } else {
+    p += "<p>From secrets.h, tried after the networks above, in this order; they can't be changed here:</p><ol>";
+    for (size_t i = 0; i < builtInCount; ++i) p += "<li>" + htmlEscape(builtIn[i].ssid) + "</li>";
+    p += "</ol>";
+  }
+  return p;
+}
+
+std::string renderResultBody(const char* message) {
+  std::string p = "<p>" + htmlEscape(message) + "</p>";
+  p += "<form action='";
+  p += kRouteNetworks;
+  p += "' method='get'><button>Saved networks</button></form><br/>"
+       "<form action='/' method='get'><button>Back</button></form>";
+  return p;
+}
+
+std::string renderJoiningBody(const char* ssid) {
+  return "<p>Trying to join <b>" + htmlEscape(ssid) +
+         "</b> (up to 20 s). If that works, it is saved and the ESP32 restarts: this access point disappears. If "
+         "not, nothing is saved and the access point comes back: reconnect to it and try again.</p>";
+}
+
+}  // namespace tsync

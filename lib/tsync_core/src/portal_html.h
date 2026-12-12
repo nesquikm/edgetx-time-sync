@@ -1,0 +1,50 @@
+// The setup portal's own pages (the network list with Up/Down/Forget, and
+// the result of a save), and the parsing of their requests. Everything an
+// SSID or any other outside string goes through htmlEscape(): SSIDs may hold
+// < > & " ' and anything else.
+#pragma once
+
+#include <stddef.h>
+#include <string>
+
+#include "network_manager.h"
+#include "network_priority.h"
+
+namespace tsync {
+
+// Our routes. Never one of portal_guard's blocked routes (static_assert in
+// main.cpp); "/wifisave" replaces WiFiManager's own save handler.
+constexpr const char kRouteNetworks[] = "/tsync/networks";  // GET: list, POST: an action
+constexpr const char kRouteSave[] = "/wifisave";
+
+// & < > " ' become entities; NUL bytes are dropped.
+std::string htmlEscape(const char* s, size_t len);
+std::string htmlEscape(const char* s);
+
+struct NetAction {
+  enum class Kind : uint8_t { Up, Down, Forget, ForgetAll, Invalid };
+  Kind kind;
+  size_t index;  // for Up, Down, Forget
+};
+
+// a = "up" | "down" | "forget" | "forgetall" exactly; i = a decimal index
+// without sign, spaces or leading zeros, 0..99 (ignored for forgetall).
+// Anything else: Invalid. The SSID check is NetworkManager's.
+NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen);
+
+// The body of the network page. builtIn: the usable secrets.h networks in
+// file order. editable = false (open first-setup access point): no buttons,
+// and no network names at all, only counts.
+std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtIn, size_t builtInCount,
+                               bool editable);
+
+// A message (escaped) and a link back to the network page.
+std::string renderResultBody(const char* message);
+
+// Sent before the join starts (the phone may then lose the access point).
+std::string renderJoiningBody(const char* ssid);
+
+// The extra fields on WiFiManager's Wi-Fi form for first setup.
+extern const char kFirstSetupFieldsHtml[];
+
+}  // namespace tsync
