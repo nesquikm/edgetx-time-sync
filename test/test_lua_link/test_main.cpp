@@ -954,6 +954,68 @@ static void test_encode_text_caps() {
   TEST_ASSERT_EQUAL_HEX8(0xAB, back[0]);
 }
 
+// Parser bounds the vectors don't pin down byte for byte.
+static void test_parse_bounds() {
+  Frame f;
+  // DEL (0x7F) is not a field byte, nor is a space inside one (that splits it).
+  std::string body = "TS1 0001 OK a\x7F";
+  char tail[8];
+  snprintf(tail, sizeof tail, "*%04X", crc16(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+  std::string l = body + tail;
+  TEST_ASSERT_TRUE(parseLine(l.data(), l.size(), kMaxReplyLine, kMaxReplyFields, f) == Parse::BadFormat);
+  // maxLine counts the LF: a line of maxLine - 1 bytes is fine, maxLine bytes is noise.
+  ReplyBuilder b;
+  b.begin(1, "OK");
+  b.field(std::string(128, 'a').c_str());
+  b.field(std::string(53, 'b').c_str());
+  const size_t n = b.finish();
+  TEST_ASSERT_EQUAL_UINT32(kMaxReplyLine, n);
+  TEST_ASSERT_TRUE(parseLine(b.data(), n - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+  TEST_ASSERT_TRUE(parseLine(b.data(), n - 1, kMaxReplyLine - 1, kMaxReplyFields, f) == Parse::Ignore);
+  // Requests: 4 fields at most.
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "HELLO 1 2 3 4")), 1, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "HELLO 1 2 3 4 5")), 2, "ER FORMAT"));
+}
+
+// The longest flash write is kept (a faster one doesn't lower it), and
+// clamped to int32 in STATUS.
+static void test_flash_longest_kept_and_clamped() {
+  struct ClockStore : public MemStore {
+    FakeHost* h = nullptr;
+    uint32_t cost = 0;
+    bool saveList(const uint8_t* b, size_t n) override {
+      h->now += cost;
+      return MemStore::saveList(b, n);
+    }
+  } st;
+  FakeHost host;
+  st.h = &host;
+  NetworkManager nets(st, nullptr);
+  nets.load();
+  Handler h(host, nets, nullptr, 0, kInfo);
+  auto send = [&](const std::string& l) {
+    std::string out;
+    for (unsigned char c : l) {
+      const size_t k = h.feed(c);
+      if (k) out.assign(h.reply(), k);
+    }
+    return out;
+  };
+  st.cost = 90;
+  TEST_ASSERT_TRUE(replyIs(send(req(1, "ADD " + hex("a") + " -")), 1, "OK ADDED 0"));
+  host.now += 1000;
+  st.cost = 5;
+  TEST_ASSERT_TRUE(replyIs(send(req(2, "ADD " + hex("b") + " -")), 2, "OK ADDED 1"));
+  TEST_ASSERT_EQUAL_UINT32(90, h.longestFlashMs());
+  host.now += 1000;
+  st.cost = 0x80000005u;
+  TEST_ASSERT_TRUE(replyIs(send(req(3, "ADD " + hex("c") + " -")), 3, "OK ADDED 2"));
+  TEST_ASSERT_EQUAL_UINT32(0x80000005u, h.longestFlashMs());
+  const std::string s = send(req(4, "STATUS"));
+  TEST_ASSERT_TRUE_MESSAGE(s.find(" 2147483647 0*") != std::string::npos, s.c_str());
+}
+
 static void test_decode_int_ranges() {
   int32_t v = 0;
   TEST_ASSERT_TRUE(decodeInt("65535", 5, 0, 65535, &v));
@@ -996,5 +1058,7 @@ int main(int, char**) {
   RUN_TEST(test_reply_builder_never_writes_a_bad_line);
   RUN_TEST(test_encode_text_caps);
   RUN_TEST(test_decode_int_ranges);
+  RUN_TEST(test_parse_bounds);
+  RUN_TEST(test_flash_longest_kept_and_clamped);
   return UNITY_END();
 }
