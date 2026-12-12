@@ -286,16 +286,17 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
    ESP32 on an insulating surface (not on the board). Power the radio on, switch *Port power* ON and watch: the
    SuperMini's LED flickers, then blinks fast; nothing gets warm; after about 2 minutes the radio clock is corrected
    (set it 1 minute wrong first to see it). While Wi-Fi is on (SuperMini: the LED blinks fast; XIAO, which has no
-   LED: within the first ~30 s after *Port power* ON), measure the ESP32's 5V against GND at the solder joint on the
-   wire side, or with a clip lead, never with a bare probe tip on the pad (on the XIAO the 5V pad sits next to GND):
-   it should stay at about **4.5 V or more** (**≥ ~4.2 V** with the Schottky fitted, one diode drop below the
-   header); lower is an early warning of brownouts. Anything odd: *Port power* OFF and investigate before going
-   further.
+   LED: in the first ~3–10 s after *Port power* ON; Wi-Fi is usually off after that), measure the ESP32's 5V against
+   GND at the solder joint on the wire side, or with a clip lead, never with a bare probe tip on the pad (on the XIAO
+   the 5V pad sits next to GND): it should stay at about **4.5 V or more** (**≥ ~4.2 V** with the Schottky fitted,
+   one diode drop below the header); lower is an early warning of brownouts. A meter shows only the average: use its
+   MIN-hold if it has one, or a scope. The real test is no brownout resets over a few power-ups. Anything odd:
+   *Port power* OFF and investigate before going further.
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−
      pads** on the underside: they are live (up to ~4.2 V from the on-board charger) whenever the board is powered,
-     and a battery must never be connected there
-     ([electrical §1.4](docs/electrical.md#14-power-supply-regulator-current));
+     and a battery must never be connected there: its charge current (about 370 mA) plus Wi-Fi peaks would exceed the
+     board's 500 mA fuse ([electrical §1.4](docs/electrical.md#14-power-supply-regulator-current));
    - stick it down with **double-sided foam tape**;
    - keep the **antenna end** (SuperMini PCB antenna, or the XIAO's flexible antenna) away from the internal RF
      module, its coax leads, the gimbals' metal and the battery;
