@@ -21,6 +21,15 @@ constexpr const char kRouteSave[] = "/wifisave";
 std::string htmlEscape(const char* s, size_t len);
 std::string htmlEscape(const char* s);
 
+// The network page's forms carry the SSID as lowercase hex (field "h"):
+// an SSID is any bytes, and one that isn't valid UTF-8 would come back from
+// the browser changed (and then match no entry).
+std::string hexEncode(const char* s, size_t len);
+// Decodes such a field into out (NUL-terminated): an even count of hex
+// digits (either case) for 1..kSsidMaxLen bytes, none of them NUL. False
+// (out = "") for anything else; cap must hold kSsidMaxLen + 1.
+bool decodeSsidHex(const char* hex, size_t len, char* out, size_t cap);
+
 struct NetAction {
   enum class Kind : uint8_t { Up, Down, Forget, ForgetAll, Invalid };
   Kind kind;

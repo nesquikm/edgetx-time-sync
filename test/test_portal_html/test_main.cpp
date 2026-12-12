@@ -41,6 +41,59 @@ static NetAction act(const char* a, const char* i) {
 
 static bool invalid(const NetAction& n) { return n.kind == NetAction::Kind::Invalid; }
 
+// --- the SSID as hex ---
+
+static void test_hex_encode() {
+  TEST_ASSERT_EQUAL_STRING("486f6d65", hexEncode("Home", 4).c_str());
+  TEST_ASSERT_EQUAL_STRING("00ff7f80", hexEncode("\x00\xff\x7f\x80", 4).c_str());
+  TEST_ASSERT_EQUAL_STRING("", hexEncode("", 0).c_str());
+  TEST_ASSERT_EQUAL_STRING("", hexEncode(nullptr, 3).c_str());
+}
+
+static bool decodes(const char* hex, const char* want) {
+  char out[kSsidMaxLen + 1];
+  memset(out, 'x', sizeof out);
+  const bool ok = decodeSsidHex(hex, strlen(hex), out, sizeof out);
+  if (want == nullptr) return !ok && out[0] == 0;
+  return ok && strcmp(out, want) == 0;
+}
+
+static void test_hex_decode_roundtrip() {
+  // Not UTF-8 (a lone Latin-1 byte, a broken sequence): exactly these bytes.
+  const char* names[] = {"Home", "caf\xe9", "\xc3(", "\xff\xfe\x01", "'<&>\"", "a"};
+  for (const char* n : names) {
+    const std::string h = hexEncode(n, strlen(n));
+    TEST_ASSERT_TRUE_MESSAGE(decodes(h.c_str(), n), h.c_str());
+  }
+  const std::string s31(31, '\xa5');
+  TEST_ASSERT_TRUE(decodes(hexEncode(s31.c_str(), 31).c_str(), s31.c_str()));
+  TEST_ASSERT_TRUE(decodes("486F6D65", "Home"));  // upper case too
+  TEST_ASSERT_TRUE(decodes("486f6D65", "Home"));
+}
+
+static void test_hex_decode_refuses() {
+  TEST_ASSERT_TRUE(decodes("", nullptr));
+  TEST_ASSERT_TRUE(decodes("4", nullptr));
+  TEST_ASSERT_TRUE(decodes("486", nullptr));
+  TEST_ASSERT_TRUE(decodes("48g6", nullptr));
+  TEST_ASSERT_TRUE(decodes("g8", nullptr));
+  TEST_ASSERT_TRUE(decodes("4 ", nullptr));
+  TEST_ASSERT_TRUE(decodes("4800", nullptr));  // a NUL byte
+  TEST_ASSERT_TRUE(decodes("0048", nullptr));
+  TEST_ASSERT_TRUE(decodes("4810", "H\x10"));
+  TEST_ASSERT_TRUE(decodes("0148", "\x01H"));
+  const std::string s32 = hexEncode(std::string(32, 'a').c_str(), 32);
+  TEST_ASSERT_TRUE(decodes(s32.c_str(), nullptr));
+  char small[kSsidMaxLen];
+  TEST_ASSERT_FALSE(decodeSsidHex("48", 2, small, sizeof small));
+  TEST_ASSERT_FALSE(decodeSsidHex("48", 2, nullptr, 40));
+  char out[kSsidMaxLen + 1];
+  TEST_ASSERT_FALSE(decodeSsidHex(nullptr, 2, out, sizeof out));
+  // The length given counts, not the NUL.
+  TEST_ASSERT_TRUE(decodeSsidHex("486f6d65", 4, out, sizeof out));
+  TEST_ASSERT_EQUAL_STRING("Ho", out);
+}
+
 // --- the Host check ---
 
 static bool hostOk(const char* h, const char* ip = "192.168.4.1", uint16_t port = 80) {
@@ -251,11 +304,11 @@ static void test_networks_body_escapes_hostile_ssids() {
   assertNoHostileRaw(p);
   const char* e1 = "&#39;&gt;&lt;script&gt;alert(1)&lt;/script&gt;";
   const char* e2 = "&quot; onmouseover=&quot;x";
-  // In the visible text and in the hidden 's' field of each row.
-  TEST_ASSERT_EQUAL_UINT32(2, count(p, e1));
-  TEST_ASSERT_EQUAL_UINT32(2, count(p, e2));
-  TEST_ASSERT_TRUE(has(p, (std::string("name='s' value='") + e1 + "'").c_str()));
-  TEST_ASSERT_TRUE(has(p, (std::string("name='s' value='") + e2 + "'").c_str()));
+  // In the visible text; the hidden field of each row carries it as hex.
+  TEST_ASSERT_EQUAL_UINT32(1, count(p, e1));
+  TEST_ASSERT_EQUAL_UINT32(1, count(p, e2));
+  TEST_ASSERT_TRUE(has(p, (std::string("name='h' value='") + hexEncode(kHostile1, strlen(kHostile1)) + "'").c_str()));
+  TEST_ASSERT_TRUE(has(p, (std::string("name='h' value='") + hexEncode(kHostile2, strlen(kHostile2)) + "'").c_str()));
   TEST_ASSERT_TRUE(has(p, "<li>&lt;img src=x onerror=alert(1)&gt;</li>"));
   TEST_ASSERT_TRUE(has(p, "<li>a&amp;b</li>"));
   // Every ' and " left in the page is our own: the same page with harmless
@@ -385,6 +438,9 @@ static void test_index_with_colon_is_invalid() {
 
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_hex_encode);
+  RUN_TEST(test_hex_decode_roundtrip);
+  RUN_TEST(test_hex_decode_refuses);
   RUN_TEST(test_host_check_accepts_the_portal);
   RUN_TEST(test_host_check_refuses_others);
   RUN_TEST(test_result_text_locked_list);

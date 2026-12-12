@@ -1196,10 +1196,12 @@ void handleNetworks(WiFiManager& wm) {
   }
   const String a = s.arg("a");
   const String i = s.arg("i");
-  const String ssid = s.arg("s");
+  const String h = s.arg("h");
   const tsync::NetAction act = tsync::parseNetAction(a.c_str(), a.length(), i.c_str(), i.length());
-  // The SSID must match the entry exactly; one with a NUL inside never does.
-  const char* name = strlen(ssid.c_str()) == ssid.length() ? ssid.c_str() : nullptr;
+  // The SSID (hex in the form: any bytes survive the browser) must match the
+  // entry exactly; one that doesn't decode never does.
+  char ssid[tsync::kSsidMaxLen + 1];
+  const char* name = tsync::decodeSsidHex(h.c_str(), h.length(), ssid, sizeof ssid) ? ssid : nullptr;
   tsync::NetResult r = tsync::NetResult::NoSuchNetwork;
   switch (act.kind) {
     case tsync::NetAction::Kind::Up:
@@ -1218,7 +1220,7 @@ void handleNetworks(WiFiManager& wm) {
       break;
   }
   const char* text = tsync::portalResultText(r, g_nets.listLocked());
-  LOG("[portal] %s %s: %s\n", a.c_str(), act.kind == tsync::NetAction::Kind::ForgetAll ? "" : ssid.c_str(), text);
+  LOG("[portal] %s %s: %s\n", a.c_str(), act.kind == tsync::NetAction::Kind::ForgetAll ? "" : ssid, text);
   sendPage(wm, r == tsync::NetResult::Ok ? 200 : 400, "Saved networks", tsync::renderResultBody(text));
 }
 

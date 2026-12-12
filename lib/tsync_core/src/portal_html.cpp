@@ -45,6 +45,48 @@ std::string htmlEscape(const char* s, size_t len) {
 
 std::string htmlEscape(const char* s) { return htmlEscape(s, s != nullptr ? strlen(s) : 0); }
 
+std::string hexEncode(const char* s, size_t len) {
+  static const char kDigits[] = "0123456789abcdef";
+  std::string out;
+  if (s == nullptr) return out;
+  out.reserve(2 * len);
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    out += kDigits[c >> 4];
+    out += kDigits[c & 0x0F];
+  }
+  return out;
+}
+
+namespace {
+
+int hexValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+}  // namespace
+
+bool decodeSsidHex(const char* hex, size_t len, char* out, size_t cap) {
+  if (out == nullptr || cap < kSsidMaxLen + 1) return false;
+  out[0] = 0;
+  if (hex == nullptr || len < 2 || len > 2 * kSsidMaxLen || len % 2 != 0) return false;
+  const size_t n = len / 2;
+  for (size_t i = 0; i < n; ++i) {
+    const int hi = hexValue(hex[2 * i]);
+    const int lo = hexValue(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0 || (hi | lo) == 0) {
+      out[0] = 0;
+      return false;
+    }
+    out[i] = static_cast<char>(hi << 4 | lo);
+  }
+  out[n] = 0;
+  return true;
+}
+
 namespace {
 
 bool equals(const char* s, size_t len, const char* lit) {
@@ -149,8 +191,8 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
     p += "<div class='n'>" + number(i + 1) + ". " + name;
     p += "<form method='POST' action='";
     p += kRouteNetworks;
-    p += "'><input type='hidden' name='i' value='" + number(i) + "'><input type='hidden' name='s' value='" + name +
-         "'>";
+    p += "'><input type='hidden' name='i' value='" + number(i) + "'><input type='hidden' name='h' value='" +
+         hexEncode(list.at(i).ssid, strlen(list.at(i).ssid)) + "'>";
     if (i > 0) p += "<button name='a' value='up'>Up</button>";
     if (i + 1 < list.size()) p += "<button name='a' value='down'>Down</button>";
     p += "<button name='a' value='forget' class='D'>Forget</button></form></div>";
