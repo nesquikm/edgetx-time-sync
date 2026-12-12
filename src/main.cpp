@@ -30,6 +30,12 @@
 #include "sync_policy.h"
 #include "wifi_sync.h"
 
+// WiFiManager must get this project's bounds-checked DNSServer (lib/DNSServer),
+// not the framework's, which overflows on a crafted query.
+#ifndef TSYNC_OWN_DNSSERVER
+#error "<DNSServer.h> did not resolve to lib/DNSServer"
+#endif
+
 #if defined(TSYNC_MODE_CRSF)
 #include <driver/gpio.h>
 #include <esp_rom_gpio.h>

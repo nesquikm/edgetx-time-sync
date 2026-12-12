@@ -30,6 +30,10 @@ jobs:
         run: |
           pio run -e xiao_esp32c3 -e supermini_esp32c3 \
                   -e xiao_esp32c3_crsf -e supermini_esp32c3_crsf
+      - name: WiFiManager uses our DNSServer, not the framework's
+        run: |
+          tools/check_dns_override.sh xiao_esp32c3 supermini_esp32c3 \
+                                      xiao_esp32c3_crsf supermini_esp32c3_crsf
       - name: Merged images for the browser flasher
         run: |
           for e in xiao_esp32c3 supermini_esp32c3; do tools/merge_bin.sh "$e"; done
