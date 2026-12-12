@@ -78,7 +78,7 @@ The firmware keeps the power demand low on purpose:
 - **Wi-Fi is switched off** as soon as NTP has answered, normally a few seconds after power-up. After that the ESP32
   only runs a UART. The chip draws 23–28 mA at 160 MHz with the radio off (✅ datasheet Table 5-8, modem-sleep);
   allow about 25–35 mA for the whole board (🟡).
-- With no known network it makes a second attempt 60 s later, then gives up and stays Wi-Fi-off until the next
+- With no known network it makes a second attempt 30 s later, then gives up and stays Wi-Fi-off until the next
   power-up. A hard limit (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, so with the defaults
   **all Wi-Fi activity ends within about 2.5 minutes of the ESP32 powering up** (plus a few seconds for a blocking
   scan to return). The setup portal, which only opens on request, is separate.
@@ -87,8 +87,8 @@ The optional capacitor across 5V/GND at the ESP32 board (47 µF or less, last re
 the header's supply turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log).
 Don't go bigger: it sits on a power switch that the radio toggles (PB7/PC13), so a large capacitor means a large
 inrush current, repeated three times by the portal trick. With the Schottky fitted and USB plugged in, it also sits
-on USB VBUS, where USB allows only 10 µF at attach. A brownout reset loop does **not** open the setup portal: the
-firmware only counts genuine power-on resets.
+on USB VBUS, where USB allows only 10 µF at attach. A brownout reset loop caused by Wi-Fi does **not** open the setup
+portal: the power-cycle counter is cleared before Wi-Fi first starts.
 
 ### 1.5 Back-feeding: never USB and the radio at the same time
 
@@ -122,7 +122,7 @@ pin of the same header, not a random screw.
 There is no primary source quantifying desense between an ESP32 and an ELRS module inches away. These are
 engineering precautions (🟡), not measured results:
 - Wi-Fi is on only around power-up: a successful sync takes seconds; with no known network the defaults make one
-  more attempt after 60 s, and a hard 150 s limit forces Wi-Fi off, so all Wi-Fi activity is over within about
+  more attempt after 30 s, and a hard 150 s limit forces Wi-Fi off, so all Wi-Fi activity is over within about
   **2.5 minutes** of power-up. (Enabling
   `TSYNC_RESYNC_HOURS` breaks this promise: a re-sync can happen mid-flight.)
 - TX power is capped at 8.5 dBm by default (`TSYNC_WIFI_TX_POWER`).

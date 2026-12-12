@@ -84,14 +84,15 @@
 #endif
 // If a sync attempt fails, try again this much later, at most this often.
 #ifndef TSYNC_RETRY_INTERVAL_S
-#define TSYNC_RETRY_INTERVAL_S 60
+#define TSYNC_RETRY_INTERVAL_S 30
 #endif
 #ifndef TSYNC_MAX_ATTEMPTS
 #define TSYNC_MAX_ATTEMPTS 2
 #endif
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
-// (power-up, or a periodic re-sync), whatever it is doing. With the defaults
-// the ESP32 is radio-silent no later than ~2.5 minutes after it powers up
+// (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
+// doing. With the defaults the ESP32 is radio-silent no later than ~2.5
+// minutes after it powers up
 // (+ a few seconds for a blocking scan to return). The setup portal, which
 // only opens on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
@@ -126,11 +127,8 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 #ifndef TSYNC_PORTAL_TIMEOUT_S
 #define TSYNC_PORTAL_TIMEOUT_S 300
 #endif
-// Number of quick power cycles that opens the portal, and how long a boot
-// must last to count as "not quick".
+// Number of quick power cycles that opens the portal. A boot is "quick" if
+// it ends before Wi-Fi starts, i.e. within the BOOT-button window above.
 #ifndef TSYNC_PORTAL_POWER_CYCLES
 #define TSYNC_PORTAL_POWER_CYCLES 3
-#endif
-#ifndef TSYNC_QUICK_BOOT_WINDOW_MS
-#define TSYNC_QUICK_BOOT_WINDOW_MS 4000
 #endif

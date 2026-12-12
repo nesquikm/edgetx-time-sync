@@ -44,13 +44,13 @@ volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
 uint32_t g_syncCountAtRequest = 0;
 
 enum class WifiState : uint8_t { Idle, Connecting, WaitNtp, Done, GaveUp, NoNetworks };
-WifiState g_wifiState = WifiState::Idle;
+volatile WifiState g_wifiState = WifiState::Idle;
 uint32_t g_stateSinceMs = 0;
 uint8_t g_attempts = 0;
 uint32_t g_nextAttemptMs = 0;
 bool g_resyncScheduled = false;
 uint32_t g_wifiDeadlineMs = 0;  // hard end of the current sync window
-bool g_portalRunning = false;
+volatile bool g_portalRunning = false;
 volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
 
 WiFiMulti g_wifiMulti;
@@ -69,10 +69,10 @@ UtcTime nowUtc() {
 void ledWrite(bool on) { digitalWrite(TSYNC_LED_PIN, (on != (TSYNC_LED_ACTIVE_LOW != 0)) ? HIGH : LOW); }
 #endif
 
+#if TSYNC_LED_PIN >= 0
 // Patterns: connecting = fast blink, portal = slow blink, synced = short blip
 // every 3 s, gave up / no networks = double blip every 3 s.
 void ledUpdate(uint32_t now) {
-#if TSYNC_LED_PIN >= 0
   bool on = false;
   if (g_portalRunning) {
     on = (now / 500) % 2;
@@ -85,11 +85,11 @@ void ledUpdate(uint32_t now) {
     on = p < 60 || (p >= 200 && p < 260);
   }
   ledWrite(on);
-#else
-  (void)now;
-#endif
 }
 
+#endif
+
+#if TSYNC_LED_PIN >= 0
 // Runs the status LED independently of the (sometimes blocking) Wi-Fi code.
 void ledTask(void*) {
   for (;;) {
@@ -97,17 +97,7 @@ void ledTask(void*) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
-
-// After TSYNC_QUICK_BOOT_WINDOW_MS of uptime this boot no longer counts as a
-// "quick" power cycle: clear the counter, then exit.
-void quickBootTask(void*) {
-  vTaskDelay(pdMS_TO_TICKS(TSYNC_QUICK_BOOT_WINDOW_MS));
-  Preferences prefs;
-  prefs.begin("tsync", false);
-  if (prefs.getUChar("boots", 0) != 0) prefs.putUChar("boots", 0);
-  prefs.end();
-  vTaskDelete(nullptr);
-}
+#endif
 
 // ------------------------------------------------------------- NMEA task --
 #if !defined(TSYNC_MODE_CRSF)
@@ -252,6 +242,22 @@ uint32_t connectBudgetMs(uint32_t now) {
   return left < want ? left : want;
 }
 
+// Joins a known network within the connect budget. WiFiMulti.run() scans,
+// joins the strongest known network and waits up to the given time for an
+// IP; its wait only ends early on a definitive failure (no SSID, auth failed,
+// scan failed), and only then do we call it again. Never call it while a join
+// is still in progress: its scan would fail and it would tear the join down.
+bool connectWithinBudget(uint32_t start) {
+  const uint32_t budget = connectBudgetMs(start);
+  for (;;) {
+    const uint32_t used = millis() - start;
+    if (used >= budget) return false;
+    if (g_wifiMulti.run(budget - used) == WL_CONNECTED) return true;
+    if (millis() - start + 1000 >= budget) return false;
+    delay(1000);
+  }
+}
+
 // Opens a sync window: attempts may start, and Wi-Fi is forced off at the
 // latest TSYNC_WIFI_WINDOW_S seconds from now, whatever state it is in.
 void openSyncWindow(uint32_t now) {
@@ -270,8 +276,16 @@ void finishAttempt(bool ok) {
     g_resyncScheduled = TSYNC_RESYNC_HOURS > 0;
     g_nextAttemptMs = millis() + TSYNC_RESYNC_HOURS * 3600000UL;
   } else if (g_attempts >= TSYNC_MAX_ATTEMPTS || pastDeadline(millis())) {
-    LOG("[wifi] giving up until next power-up\n");
-    setState(WifiState::GaveUp);
+    if (g_clockSynced && TSYNC_RESYNC_HOURS > 0) {
+      // A failed periodic re-sync: keep the old time, try at the next period.
+      LOG("[wifi] re-sync failed, next try in %u h\n", TSYNC_RESYNC_HOURS);
+      setState(WifiState::Done);
+      g_resyncScheduled = true;
+      g_nextAttemptMs = millis() + TSYNC_RESYNC_HOURS * 3600000UL;
+    } else {
+      LOG("[wifi] giving up until next power-up\n");
+      setState(WifiState::GaveUp);
+    }
   } else {
     LOG("[wifi] failed, retry in %u s\n", TSYNC_RETRY_INTERVAL_S);
     setState(WifiState::Idle);
@@ -292,16 +306,13 @@ void wifiStep(uint32_t now) {
       if (pastDeadline(now)) {
         LOG("[wifi] sync window over\n");
         finishAttempt(false);
-      } else if (g_wifiMulti.run(connectBudgetMs(now)) == WL_CONNECTED) {
+      } else if (connectWithinBudget(now)) {
         WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
         LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
         g_syncCountAtRequest = g_syncCount;
         configTime(0, 0, TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3);
         setState(WifiState::WaitNtp);
       } else {
-        // One WiFiMulti.run() per attempt: it scans, joins the strongest known
-        // network and waits for an IP. Calling it again while a join is still
-        // in progress would tear that join down (its scan fails, it disconnects).
         LOG("[wifi] no known network joined\n");
         finishAttempt(false);
       }
@@ -337,10 +348,14 @@ void wifiStep(uint32_t now) {
 // The NMEA/CRSF output already runs in its own task, so waiting here is fine.
 bool portalRequested(Preferences& prefs) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
-  // Only genuine power-ups count. A brownout / crash / watchdog reset loop
-  // (e.g. a weak 5 V supply) must never open the portal by itself.
+  // Count power-ups. Switching the radio's Port power off and on may show up
+  // as a power-on OR a brownout reset (the rail may not collapse fully), so
+  // both count; crash / watchdog / software resets don't. A brownout LOOP
+  // caused by Wi-Fi current can't open the portal: the counter is cleared in
+  // clearQuickBootCounter() right before the first RF activity, so only
+  // boots that end before Wi-Fi ever starts can add up.
   const esp_reset_reason_t why = esp_reset_reason();
-  const bool powerOn = why == ESP_RST_POWERON;
+  const bool powerOn = why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT;
   const uint8_t boots = powerOn ? trig.onBoot(prefs.getUChar("boots", 0)) : 0;
   const bool cycles = trig.shouldOpenPortal(boots);
   prefs.putUChar("boots", cycles ? 0 : boots);
@@ -372,6 +387,10 @@ bool portalRequested(Preferences& prefs) {
   LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %d\n", static_cast<int>(why), boots,
       trig.threshold(), button);
   return button || cycles;
+}
+
+void clearQuickBootCounter(Preferences& prefs) {
+  if (prefs.getUChar("boots", 0) != 0) prefs.putUChar("boots", 0);
 }
 
 void runPortal() {
@@ -425,14 +444,16 @@ void setup() {
   xTaskCreate(nmeaTask, "nmea", 3072, nullptr, 3, nullptr);
 #endif
 
+#if TSYNC_LED_PIN >= 0
   xTaskCreate(ledTask, "led", 2048, nullptr, 1, nullptr);
-  xTaskCreate(quickBootTask, "quickboot", 3072, nullptr, 1, nullptr);
+#endif
   sntp_set_time_sync_notification_cb(onTimeSync);
   WiFi.persistent(true);  // let the portal save credentials in NVS
 
   Preferences prefs;
   prefs.begin("tsync", false);
   const bool portal = portalRequested(prefs);
+  clearQuickBootCounter(prefs);  // from here on, this boot is no longer "quick"
   prefs.end();
 
   LOG("\n[tsync] mode %s, TX pin %d\n",

@@ -138,8 +138,10 @@ the portal:
 - on the bench: plug in USB, then **press the BOOT button within 3 seconds** (the SuperMini's LED flickers during that
   window). Don't hold BOOT *while* plugging in: that starts the ESP32's ROM bootloader instead of this firmware.
 - inside the closed radio: **toggle the AUX port's *Port power* OFF → ON three times in a row** (SYS → Hardware).
-  Leave each OFF for **at least 2 s** (so the ESP32 really loses power), and switch back OFF within 4 s of each ON;
-  the third ON opens the portal. Only real power-ups count: a brownout or crash reset loop never opens it. This relies on the header's 5 V following that switch, so check it once with a meter.
+  Leave each OFF for **at least 2 s** (so the ESP32 really loses power), and switch back OFF **within 2 s** of each
+  ON (before the ESP32 starts Wi-Fi, ~3 s); the third ON opens the portal. A reset loop caused by Wi-Fi (brownout)
+  or a crash never opens it. 🟡 Untested on a radio: the USB log prints the reset reason and the count if it
+  doesn't trigger. This relies on the header's 5 V following that switch, so check it once with a meter.
 
 The portal never opens by itself. A 2.4 GHz access point next to your ELRS module at the field would be a bad idea.
 
@@ -156,8 +158,8 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | Option | Default | Meaning |
 |---|---|---|
 | `TSYNC_WIFI_TX_POWER` | `WIFI_POWER_8_5dBm` | Wi-Fi TX power. Lower = less RF near the ELRS module and smaller current peaks |
-| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 60 | Sync attempts per power-up, and the pause between them |
-| `TSYNC_WIFI_WINDOW_S` | 150 | Hard limit: Wi-Fi is forced off this long after power-up (or after a re-sync starts) |
+| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 30 | Sync attempts per power-up, and the pause between them |
+| `TSYNC_WIFI_WINDOW_S` | 150 | Hard limit: Wi-Fi is forced off this long after start-up (~3 s after power-up) or after a re-sync starts |
 | `TSYNC_RESYNC_HOURS` | 0 (never) | Periodic re-sync while powered. ⚠️ Switches Wi-Fi on at random moments, possibly mid-flight |
 | `TSYNC_NMEA_PERIOD_MS` | 100 | Sentence pair interval. The line must never be silent for ~200 ms (see above); a pair takes ~82 ms |
 | `TSYNC_TX_PIN` | 21 | UART output pin |
@@ -249,9 +251,8 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | GPS data present but the clock never changes | *Adjust RTC* is ON; wait > 2 min; the clock must be > 20 s off; the USB log must show an NTP time |
 | Clock off by whole hours | The radio's **Time zone** setting |
 | ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 47 µF capacitor, check the regulator (XC6206 clones) |
-| Status LED freezes for a few seconds | Normal while Wi-Fi scans or joins (blocking calls) |
 | Never connects | The SSID/password; the portal saves one network; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. Antenna inside the shell: try the XIAO's external antenna |
-| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON under 4 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
+| Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON under 2 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal |
 
 ## Repository layout
