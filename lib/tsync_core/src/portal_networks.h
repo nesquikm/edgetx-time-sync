@@ -72,7 +72,10 @@ class NetworkList {
   // Swap with the neighbour above / below; false (and no change) at the edge.
   bool moveUp(size_t i);
   bool moveDown(size_t i);
-  void clear() { n_ = 0; }
+  void clear() {  // passwords too, not just the count
+    n_ = 0;
+    memset(items_, 0, sizeof items_);
+  }
 
  private:
   SavedNetwork items_[kPortalMaxNetworks];

@@ -88,15 +88,21 @@ volatile bool g_linkScanning = false;  // Wi-Fi on for a Lua-link scan
 // in "tsync" ("netmig"), so the BOOT recovery doesn't erase it. The Wi-Fi
 // driver itself keeps no network in flash any more: WiFi.persistent(false)
 // everywhere, and any network found there is imported once, then erased.
+// A namespace that didn't open (nvs_open failed: NVS full, or not
+// initialised) is retried on every use. A list unreadable at boot stays
+// unavailable for that boot (the manager fails closed), but the migration
+// flag and wipe() (the recovery) get another chance each time.
 class PrefsNetStore : public tsync::NetStore {
  public:
+  // False if either namespace didn't open (logged); they are retried later.
   bool begin() {
-    netOk_ = net_.begin("tsync_net", false);
-    flagsOk_ = flags_.begin("tsync", false);
-    return netOk_ && flagsOk_;
+    const bool n = net(), f = flags();
+    if (!n) LOG("[wifi] could not open NVS namespace tsync_net: saved networks unavailable for now\n");
+    if (!f) LOG("[wifi] could not open NVS namespace tsync: migration flag unavailable for now\n");
+    return n && f;
   }
   Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
-    if (!netOk_) return Read::Error;
+    if (!net()) return Read::Error;
     if (!net_.isKey("nets")) return Read::Absent;
     // 0 is a read error (Preferences returns 0 for one; a list is never
     // stored empty), not an empty list.
@@ -106,30 +112,31 @@ class PrefsNetStore : public tsync::NetStore {
     if (n > cap) return Read::Ok;  // too long to be valid: the manager rejects it unread
     return net_.getBytes("nets", buf, cap) == n ? Read::Ok : Read::Error;
   }
-  bool saveList(const uint8_t* buf, size_t len) override {
-    return netOk_ && net_.putBytes("nets", buf, len) == len;
-  }
+  bool saveList(const uint8_t* buf, size_t len) override { return net() && net_.putBytes("nets", buf, len) == len; }
   Read loadPortalPassword(char* out, size_t cap) override {
-    if (!netOk_) return Read::Error;
+    if (!net()) return Read::Error;
     if (!net_.isKey("ppw")) return Read::Absent;
     return net_.getString("ppw", out, cap) > 0 ? Read::Ok : Read::Error;
   }
-  bool savePortalPassword(const char* pw) override {
-    return netOk_ && net_.putString("ppw", pw) == strlen(pw);
-  }
-  bool clearPortalPassword() override { return netOk_ && (!net_.isKey("ppw") || net_.remove("ppw")); }
+  bool savePortalPassword(const char* pw) override { return net() && net_.putString("ppw", pw) == strlen(pw); }
+  bool clearPortalPassword() override { return net() && (!net_.isKey("ppw") || net_.remove("ppw")); }
   Read loadPwMarker() override {
-    if (!netOk_) return Read::Error;
+    if (!net()) return Read::Error;
     if (!net_.isKey("pwset")) return Read::Absent;
     return net_.getUChar("pwset", 0) == 1 ? Read::Ok : Read::Error;
   }
-  bool setPwMarker() override { return netOk_ && net_.putUChar("pwset", 1) == 1; }
-  bool clearPwMarker() override { return netOk_ && (!net_.isKey("pwset") || net_.remove("pwset")); }
-  bool migrated() override { return flagsOk_ && flags_.getBool("netmig", false); }
-  bool setMigrated() override { return flagsOk_ && flags_.putBool("netmig", true) == 1; }
-  bool wipe() override { return netOk_ && net_.clear(); }  // the marker too
+  bool setPwMarker() override { return net() && net_.putUChar("pwset", 1) == 1; }
+  bool clearPwMarker() override { return net() && (!net_.isKey("pwset") || net_.remove("pwset")); }
+  // Unreadable reads as "not migrated": the import is then tried again, and
+  // keeps the driver's copy until the flag can be set (migrateLegacy).
+  bool migrated() override { return flags() && flags_.getBool("netmig", false); }
+  bool setMigrated() override { return flags() && flags_.putBool("netmig", true) == 1; }
+  bool wipe() override { return net() && net_.clear(); }  // the marker too
 
  private:
+  bool net() { return netOk_ || (netOk_ = net_.begin("tsync_net", false)); }
+  bool flags() { return flagsOk_ || (flagsOk_ = flags_.begin("tsync", false)); }
+
   Preferences net_, flags_;
   bool netOk_ = false, flagsOk_ = false;
 };
@@ -1388,7 +1395,15 @@ void runPortal() {
     g_portalRunning = false;
     return;
   }
-  adoptDriverNetwork();  // first boot of this firmware: so the page shows it
+  // First boot of this firmware: imports (and erases) the network the old
+  // firmware left in the driver. WiFiManager's Wi-Fi form puts the driver's
+  // current SSID into the SSID field's placeholder, UNESCAPED
+  // (WiFiManager::handleWifi, {v} in HTTP_FORM_WIFI). It is empty from here
+  // on: the driver keeps no network (persistent(false), this erase, and a
+  // failed test join is dropped with disconnect(false, true)). Only if the
+  // import failed (kept for the next boot) does that former network's name
+  // show there, as saved through the old firmware's portal.
+  adoptDriverNetwork();
   if (!WiFi.mode(WIFI_AP_STA) || !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
     LOG("[portal] not opened: the TX power cap failed\n");
     wifiOff();
@@ -1527,7 +1542,7 @@ void setup() {
   // The Wi-Fi driver keeps no network in flash: the list is ours (NVS).
   WiFi.persistent(false);
 
-  if (!g_netStore.begin()) LOG("[wifi] could not open NVS: saved networks unavailable\n");
+  g_netStore.begin();  // logs a namespace that didn't open
   bool unavailable = false;
   switch (g_nets.load(&unavailable)) {
     case tsync::NetBlobStatus::Ok:

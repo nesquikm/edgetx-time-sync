@@ -526,6 +526,18 @@ static void test_forget_wipes_the_freed_slot() {
   TEST_ASSERT_EQUAL_CHAR(0, l.at(4).ssid[0]);
 }
 
+// clear() leaves no password behind in any slot.
+static void test_clear_wipes_every_slot() {
+  NetworkList l;
+  fill5(l);
+  l.clear();
+  TEST_ASSERT_EQUAL_UINT32(0, l.size());
+  for (size_t i = 0; i < kPortalMaxNetworks; ++i) {
+    TEST_ASSERT_EQUAL_CHAR(0, l.at(i).pass[0]);
+    TEST_ASSERT_EQUAL_CHAR(0, l.at(i).ssid[0]);
+  }
+}
+
 // Parses a copy of `b` in a heap buffer of exactly its size, so that
 // AddressSanitizer catches any read past the end.
 static NetBlobStatus parseExact(const Blob& b, NetworkList& l) {
@@ -622,6 +634,7 @@ int main(int, char**) {
   RUN_TEST(test_length_past_end_is_corrupt);
   RUN_TEST(test_invalid_fields_inside_are_corrupt);
   RUN_TEST(test_failure_clears_a_nonempty_list);
+  RUN_TEST(test_clear_wipes_every_slot);
   RUN_TEST(test_serialize_cap_too_small);
   RUN_TEST(test_64_char_password_with_g_is_invalid);
   RUN_TEST(test_forget_wipes_the_freed_slot);
