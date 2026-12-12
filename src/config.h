@@ -50,9 +50,10 @@
 // auto-detection it also wants GGA frames less than 500 ms apart. So a 1 Hz
 // stream is NOT enough: the line must never be silent for 200 ms. One
 // GGA+RMC pair is 79 bytes = ~82 ms at 9600 8N1, leaving ~18 ms of silence
-// per 100 ms period. A rare long flash-erase stall (a few hundred ms, during an
-// NVS write at boot) could still exceed 200 ms; EdgeTX then re-locks within
-// about 5-8 s, long before its first rtcAdjust check at 60 s.
+// per 100 ms period. A rare long stall (a few hundred ms, e.g. a flash erase
+// during an NVS write at boot) could still exceed 200 ms; EdgeTX then cycles
+// through its baud rates and re-locks after roughly 10 s (simulated in
+// test/test_edgetx_timing), long before its first rtcAdjust check at 60 s.
 #ifndef TSYNC_NMEA_PERIOD_MS
 #define TSYNC_NMEA_PERIOD_MS 100
 #endif
