@@ -254,7 +254,7 @@ local function new_sim(o)
     txq = {}, txq_off = 0, txq_bytes = 0, tx_acc = 0, dropped = 0, tx_max = 0, -- radio TX FIFO
     rx = "", rx_laps = 0,                                                     -- radio RX ring
     eq = {}, eq_off = 0, e_acc = 0,                                           -- ESP32 TX
-    jitter = o.jitter, seed = 99, runs = 0, written = {},
+    jitter = o.jitter, seed = 99, runs = 0, written = {}, written_at = {},
   }
   -- ---- the fake ESP32
   local E = {
@@ -266,6 +266,7 @@ local function new_sim(o)
     lose_req = o.lose_req, lose_rep = o.lose_rep, damage_req = o.damage_req, dup_rep = o.dup_rep,
     delay_rep = o.delay_rep, image_err = o.image_err, flash_err_at = o.flash_err_at, hash_bad = o.hash_bad,
     verify_bad = o.verify_bad, store_bad = o.store_bad, rollback = o.rollback, no_boot = o.no_boot,
+    rewind_uend = o.rewind_uend, nosess_apply = o.nosess_apply,
     noota = o.noota, new_version = nil, counts = {},
   }
   S.esp = E
@@ -354,6 +355,13 @@ local function new_sim(o)
       if not s then return reply({ "ER", "NOSESS" }) end
       if s.ready then return reply({ "OK" }) end
       if s.next < s.count then return reply({ "ER", "GAP", tostring(s.next) }) end
+      if E.rewind_uend and not E.rewound then -- (as if the last two chunks had been lost)
+        E.rewound = true
+        s.next = s.next - 2
+        s.bytes = s.bytes - #s.data[#s.data] - #s.data[#s.data - 1]
+        s.data[#s.data], s.data[#s.data - 1] = nil, nil
+        return reply({ "ER", "GAP", tostring(s.next) })
+      end
       E.busy_until = S.ms + E.uend_ms
       local img = table.concat(s.data)
       s.data = { img }
@@ -364,6 +372,7 @@ local function new_sim(o)
       return reply({ "OK" })
     end
     if cmd == "UAPPLY" then
+      if E.nosess_apply then E.sess = nil s = nil end
       if not s then return reply({ "ER", "NOSESS" }) end
       if not s.ready then return reply({ "ER", "STATE" }) end
       if E.store_bad then E.sess = nil return reply({ "ER", "STORE" }) end
@@ -468,6 +477,7 @@ local function new_sim(o)
     write = function(s)
       assert(type(s) == "string")
       S.written[#S.written + 1] = s
+      S.written_at[#S.written] = S.ms
       local room = 512 - S.txq_bytes
       if #s > room then
         S.dropped = S.dropped + #s - room
@@ -561,6 +571,19 @@ do
   check(r.t.stats.max_fifo <= U.FIFO_CAP, "happy: the estimate stayed under the cap")
   check(r.S.tx_max <= 480, "happy: the real FIFO stayed under 480 bytes (" .. r.S.tx_max .. ")")
   eq(r.F.bytes_read, #BIG + 352 + 32, "happy: the file read once (plus head and tail)")
+  local t_apply, t_hello
+  for i, l in ipairs(r.S.written) do
+    if has(l, " UAPPLY*") then t_apply = r.S.written_at[i] end
+    if has(l, " HELLO*") and t_apply and not t_hello then t_hello = r.S.written_at[i] end
+  end
+  check(t_apply and t_hello and t_hello - t_apply >= 1000 and t_hello - t_apply < 1300,
+    "happy: the first HELLO about 1 s after UAPPLY (" .. tostring(t_hello and t_apply and t_hello - t_apply) .. " ms)")
+  local badlen = 0
+  for _, l in ipairs(r.S.written) do
+    local p = L.parse(l, "request")
+    if p and p.word == "UDATA" and #l ~= U.udata_len(L.dec_int(p.fields[1]), #BIG) then badlen = badlen + 1 end
+  end
+  eq(badlen, 0, "happy: udata_len = the real line length, every chunk")
   eq(r.F.max_read, 352, "happy: largest read 352 bytes")
   local data_ms = r.phases["end"] - (r.phases.data or 0)
   local rate = #BIG * 1000 // data_ms
@@ -742,7 +765,12 @@ do
   fails({ flash_err_at = 26 }, "ER FLASH", "Writing the ESP32's flash failed")
   fails({ hash_bad = true }, "ER HASH", "damaged")
   fails({ verify_bad = true }, "ER VERIFY", "check of the written image failed")
-  fails({ store_bad = true }, "ER STORE", "couldn't switch")
+  local rs = fails({ store_bad = true }, "ER STORE", "couldn't switch")
+  eq(rs.E.aborts, 0, "ER STORE: no UABORT after UAPPLY")
+  local rn = fails({ nosess_apply = true }, "UAPPLY NOSESS on the first try", "didn't activate")
+  eq(rn.E.aborts, 0, "UAPPLY NOSESS: no UABORT after UAPPLY")
+  local rw = ok_with({ rewind_uend = true }, "UEND GAP")
+  eq(rw.E.counts.UEND, 2, "UEND GAP: data again, then UEND again")
   fails({ noota = true }, "ER NOOTA", "no update slot")
   fails({ max = 50000 }, "ER SIZE", "Too big for the ESP32's update slot (max 50000 bytes)")
   fails({ lose_req = function(cmd) return cmd == "UBEGIN" end }, "UBEGIN unanswered", "No answer")
@@ -916,6 +944,9 @@ do -- UBEGIN line, ids continue from the caller's, next_id handed back; an odd U
   replies[1] = L.encode_frame(2, { "OK", "7" })
   now = now + 5 t.step()
   eq(t.base, before, "OK beyond the sent chunks ignored")
+  replies[1] = L.encode_frame(3, { "OK", tostring(t.next + 1) })
+  now = now + 5 t.step()
+  eq(t.base, before, "OK next+1 ignored")
   -- the last chunk is 64 bytes
   for _ = 1, 400 do
     local f = written[#written]
@@ -1012,6 +1043,127 @@ do -- the FIFO estimate: two 234-byte lines in an empty FIFO, then it waits for 
   eq(#written, n + 2, "budget: then the 4th (window of 4 unanswered)")
   now = now + 50 t.step()
   eq(#written, n + 2, "budget: nothing more while 4 are unanswered")
+  count("engine")
+end
+
+-- a scripted port: every line written is kept, replies are handed in by the test
+local function scripted(size)
+  local P = { now = 1000, written = {}, replies = {} }
+  P.port = { time = function() return P.now end, read = function() return table.remove(P.replies, 1) or "" end,
+    write = function(s) P.written[#P.written + 1] = s end }
+  P.img = make_image({ size = size })
+  P.F = new_fs({ ["/f"] = P.img })
+  P.t = U.new_transfer({ link = L, port = P.port, fs = P.F.fs, id = 0x100, old = "1",
+    file = { path = "/f", size = size, hash = string.sub(P.img, -32), version = "2" } })
+  function P.step(dt) P.now = P.now + (dt or 5) P.t.step() end
+  function P.reply(id, ...) P.replies[#P.replies + 1] = L.encode_frame(id, { ... }) end
+  function P.last() return L.parse(P.written[#P.written], "request") end
+  P.t.step()
+  P.reply(0x100, "OK", "156", tostring((size + 155) // 156))
+  P.step() -- UDATA 0 (0x101) and 1 (0x102)
+  return P
+end
+
+do -- replies out of order: base never goes back
+  local P = scripted(5000)
+  eq(#P.written, 3, "scripted: UBEGIN + 2 UDATA")
+  P.reply(0x102, "OK", "2")
+  P.reply(0x101, "OK", "1")
+  P.step()
+  eq(P.t.base, 2, "out of order: base stays 2")
+  local Q = scripted(5000)
+  Q.reply(0x101, "OK", "1")
+  Q.reply(0x102, "OK", "0") -- an ESP32 contradicting itself
+  Q.step()
+  eq(Q.t.base, 1, "base never goes back")
+  -- the window frees up: no restart once the next replies come in time
+  for _ = 1, 40 do
+    local p = P.last()
+    if p.word == "UDATA" then P.reply(p.id, "OK", tostring(L.dec_int(p.fields[1]) + 1)) end
+    P.step()
+  end
+  eq(P.t.stats.restarts, 0, "out of order: no restart (answered lines are retired)")
+  count("engine")
+end
+
+do -- GAP beyond what was sent: ignored
+  local P = scripted(5000)
+  P.reply(0x101, "ER", "GAP", "3")
+  P.step()
+  eq(P.t.stats.restarts, 0, "GAP n > next: ignored")
+  P.reply(0x102, "ER", "GAP", "2")
+  P.step()
+  eq(P.t.stats.restarts, 1, "GAP n = next: a (harmless) restart from n")
+  eq(P.t.base, 2, "GAP n: everything below n is done")
+  count("engine")
+end
+
+do -- ER CRC: from the oldest not done at once
+  local P = scripted(5000)
+  P.reply(0x101, "ER", "CRC")
+  P.step()
+  eq(P.t.stats.restarts, 1, "ER CRC: restart")
+  local p = L.parse(P.written[4], "request")
+  eq(p and p.fields[1], "0", "ER CRC: chunk 0 again in the same step")
+  eq(p and p.id, 0x103, "ER CRC: with a new id")
+  -- the late OK to the forgotten 0x102 is ignored
+  P.reply(0x102, "OK", "1")
+  P.reply(0x7777, "OK", "1")
+  P.step()
+  eq(P.t.base, 0, "a reply to a forgotten line (or a foreign id) is ignored")
+  count("engine")
+end
+
+do -- the 1 s timeout of the oldest
+  local P = scripted(5000)
+  local n = #P.written
+  P.step(99)
+  eq(P.t.stats.restarts, 0, "timeout: not at 990 ms")
+  eq(#P.written, n + 2, "timeout: chunks 2 and 3 went out meanwhile (window 4)")
+  P.step(1)
+  eq(P.t.stats.restarts, 1, "timeout: at 1 s")
+  P.step(5)
+  eq(L.parse(P.written[n + 3], "request").fields[1], "0", "timeout: chunk 0 again")
+  count("engine")
+end
+
+do -- UABORT waits for room in the TX FIFO
+  local P = scripted(5000)
+  local n = #P.written
+  check(P.t.cancel(), "cancel accepted")
+  P.step(0)
+  eq(#P.written, n, "UABORT: not while the FIFO is full (468 + 40 > 480)")
+  P.step(2)
+  eq(#P.written, n + 1, "UABORT: 20 ms later")
+  check(has(P.written[n + 1], " UABORT*"), "UABORT: the line")
+  count("engine")
+end
+
+do -- no rate before 1 s of data
+  local P = scripted(5000)
+  P.reply(0x101, "OK", "1")
+  P.step(5)
+  local done, _, rate, eta = P.t.progress()
+  eq(done, 156, "progress: one chunk")
+  eq(rate, nil, "progress: no rate before 1 s")
+  eq(eta, nil, "progress: no eta before 1 s")
+  local _, _, rate2 = P.t.progress(P.now + 100)
+  check(rate2 ~= nil, "progress: a rate after 1 s")
+  count("engine")
+end
+
+do -- check_file: sizes and short reads
+  local P = U.FOLDER
+  local img = make_image({ size = 5000 })
+  local F = new_fs({ [P .. "a.bin"] = string.rep("x", 383), [P .. "b.bin"] = img })
+  eq(U.check_file(F.fs, P .. "a.bin", INFO).why, "too small (383 bytes)", "check_file: 383 bytes, not opened")
+  eq(F.opens, 0, "check_file: a too small file is not opened")
+  local fs = {}
+  for k, f in pairs(F.fs) do fs[k] = f end
+  fs.read = function(h, n) if n == 352 then return string.sub(F.fs.read(h, n), 1, 351) end return F.fs.read(h, n) end
+  eq(U.check_file(fs, P .. "b.bin", INFO).why, "can't read the file", "check_file: a short head read")
+  eq(U.udata_len(5993, 156 * 5994), 234, "udata_len: the longest line")
+  eq(U.udata_len(0, 100), 15 + 1 + 1 + 136 + 6, "udata_len: a short single chunk")
   count("engine")
 end
 

@@ -133,7 +133,7 @@ end
 function M.check_file(fs, path, info)
   local st = fs.fstat(path)
   local size = st and st.size
-  if math.type(size) ~= "integer" then return { ok = false, why = "can't read the file", path = path } end
+  if not size then return { ok = false, why = "can't read the file", path = path } end
   if size < M.MIN_SIZE then return { ok = false, why = "too small (" .. size .. " bytes)", path = path, size = size } end
   local f = fs.open(path, "rb")
   if not f then return { ok = false, why = "can't open the file", path = path, size = size } end
@@ -215,9 +215,7 @@ function M.new_transfer(o)
   -- ticks of real time: only those count.
   local fifo_at, fifo_t = 0, now
   local function fifo(at)
-    local d = at - fifo_t - 1
-    if d <= 0 then return fifo_at end
-    return math.max(0, fifo_at - M.DRAIN * d)
+    return math.max(0, fifo_at - M.DRAIN * math.max(0, at - fifo_t - 1))
   end
   local function write(s, at)
     fifo_at, fifo_t = fifo(at) + #s, at
@@ -272,8 +270,7 @@ function M.new_transfer(o)
   local abort_sent
   local function fail(text)
     close_file()
-    forget()
-    c.cancel_all()
+    forget() -- (the client is idle here: fail() runs from its callbacks or the UDATA reader)
     t.result, t.note = { kind = "failed", text = text }, nil
     if t.applying then t.phase = "done" else t.phase, abort_sent = "aborting", false end
   end
@@ -348,10 +345,10 @@ function M.new_transfer(o)
     if res.ok == "1" then
       local n = L.dec_int(res.next)
       if n > t.next then return end -- more than was sent: nonsense
-      e.answered = true
-      byid[e.id] = nil
+      -- the ESP32 answers in order, and OK n to chunk k always has n > k: so the line answered
+      -- and every older one are now below base
       if n > t.base then t.base = n end
-      while inflight[1] and (inflight[1].answered or inflight[1].seq < t.base) do
+      while inflight[1] and inflight[1].seq < t.base do
         byid[inflight[1].id] = nil
         table.remove(inflight, 1)
       end
