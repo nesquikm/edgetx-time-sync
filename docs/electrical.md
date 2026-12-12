@@ -27,7 +27,7 @@ and 49); the values cited here are identical in both. Table 7 (pin definitions) 
 | Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer (a member of the EdgeTX GitHub organisation) says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
 | JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered | JST GH series |
 | Mainboard `TX16S-MK3_V1.4.4`: 4-pin header silkscreened `UART5` with **GND, 5V, RX, TX** | 🟡 silkscreen reported on V1.4.4 boards; other revisions may differ | — |
-| 5-pin `USART3` header: [PR #7056](https://github.com/EdgeTX/edgetx/pull/7056) lists the signals as GND, 5V, RX, TX, CS (a signal mapping, not necessarily the physical order); a reported board silkscreen reads 5V, RX, TX, GND, CS | ❓ **unclear: measure** | PR #7056 |
+| 5-pin `USART3` header: [PR #7056](https://github.com/EdgeTX/edgetx/pull/7056) lists the signals as GND, 5V, RX, TX, CS (a signal mapping, not necessarily the physical order); a reported board silkscreen reads 5V, RX, TX, GND, CS. CS is probably the Bluetooth module's enable line, which `BLUETOOTH` builds put on PE6; this build leaves PE6 unused | ❓ pin order **unclear: measure**; 🟡 CS = PE6 | PR #7056; `hal.h` (`BT_EN_GPIO`) |
 | The header labels `RX` and `TX` are from the **radio's** point of view (`RX` = PB5 = the radio listens) | 🟡 the usual convention, matching the firmware names | — |
 | Current available from the header's 5 V | ❓ **not published anywhere we could find** | — |
 | In `BLUETOOTH` builds the AUX2/BT connector had **no 5 V** (a module "has to be powered externally") | ✅ fixed by [PR #7855](https://github.com/EdgeTX/edgetx/pull/7855) (in 2.12.5 and later) | [EdgeTX #7854](https://github.com/EdgeTX/edgetx/issues/7854) |
@@ -238,7 +238,8 @@ has **three wires: GND and the two signals. Never the AUX2 header's 5V**: the ES
 | In UART mode both pins are alternate-function pins with the MCU's pull-up/pull-down **off**, so the radio's TX is push-pull and **idles high (~3.3 V)** and its RX floats | ✅ | `serial.cpp` (`ETX_Dir_TX_RX`), `stm32_gpio.cpp` `gpio_init_af()` |
 | The radio's TX idles high **whatever AUX2's *Port power* says** (that switch only drives the header's 5V pin), i.e. also while AUX1's power, and so the ESP32, is off | 🟡 follows from the rows above | — |
 | PB10/PB11 are **FT_f** pins; positive injection is "not possible" on them (no clamp to VDD) | ✅ | DS12556 Rev 8 Table 7, Table 10 note 3 |
-| AUX2 pin order | ❓ two sources disagree: **measure** (same procedure as AUX1, [below](#measure-before-you-plug-in)) | — |
+| The AUX2 header has **five** pins: GND, 5V, RX, TX and CS (§1.1); CS stays unconnected, like 5V | ✅ signal list; 🟡 CS = PE6 | PR #7056, `hal.h` |
+| AUX2 pin order | ❓ two sources disagree: **measure** (same procedure as AUX1, [below](#measure-before-you-plug-in), step 6) | — |
 
 ### 3.2 Pins on the ESP32
 
@@ -267,10 +268,11 @@ come out on GPIO6; the radio's tool ignores it (no frame).
 
 ```
  TX16S MK3 AUX2 header (USART3, mode LUA)          ESP32-C3 (powered from AUX1, §1.2)
- pin order: MEASURE YOURS
+ JST-GH 5-pin; pin order: MEASURE YOURS
 
    GND  ─────────────────────────────────────────  GND   (same ground as AUX1)
    5V       NOT CONNECTED (insulate the wire end)
+   CS       NOT CONNECTED (insulate the wire end)
    RX   ◄──────────────────────────────[ 1 kΩ ]──  GPIO6   (XIAO D4)
    TX   ──────────────────────────────|◄────────  GPIO20  (XIAO D7)
                          small-signal Schottky, band (cathode) towards the radio,
@@ -398,7 +400,13 @@ JST-GH pigtail and measure at its loose wire ends**. Strip them and land each on
 4. **Pigtail wire colours mean nothing.** Write down which colour is GND, 5V, RX and TX on *your* pigtail.
 5. **Then solder** per §1.2 (battery out), with the 1 kΩ resistor at the GPIO21 pad, and before the first power-up
    check that the ESP32's 5V and GND are not shorted (no steady beep between them).
-6. **For the optional Lua link (§3), map the AUX2 header the same way** with a second pigtail: steps 1–4 with AUX2
-   set to **LUA** (its TX then idles high like AUX1's in GPS mode) and AUX2's *Port power* switched ON only to find
-   its 5V wire. That wire stays **unconnected**: cut it short and insulate it. Finish with AUX2's *Port power* OFF.
+6. **For the optional Lua link (§3), map the AUX2 header the same way** with a **5-pin** pigtail: steps 1–4 with
+   AUX2 set to **LUA** (its TX then idles high like AUX1's in GPS mode) and AUX2's *Port power* switched ON only to
+   find its 5V wire. That wire stays **unconnected**: cut it short and insulate it. Finish with AUX2's *Port power*
+   OFF. The header has a fifth pin, **CS** (§1.1). CS is most likely an unused MCU pin (🟡), so on the meter it
+   looks like a floating RX: with the 10 kΩ test of step 3 it reads ~0 V, and if RX floats too, **two** wires read
+   ~0 V. Tell them apart by the silkscreen under a magnifier (reported
+   as 5V, RX, TX, GND, CS), or just pick one: wire it as RX, and if the TimeSync tool says *No answer from the
+   ESP32*, swap the two. The 1 kΩ in that wire makes a wrong guess harmless. The other one, like 5V, stays
+   **unconnected**, cut short and insulated.
    Solder per §3.3: 1 kΩ at GPIO6, the Schottky at GPIO20 with its band towards the radio, then check §3.6.

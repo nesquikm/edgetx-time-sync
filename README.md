@@ -64,7 +64,7 @@ reorder, forget), sets or clears the portal password, opens the setup portal, sy
 | **Seeed XIAO ESP32C3** *or* **ESP32-C3 SuperMini** | XIAO: well documented, 1 A LDO behind a 500 mA polyfuse, external U.FL antenna (included): **attach the U.FL antenna before the first USB power-up, flashing included**. SuperMini: tiny and cheap with a PCB antenna. **Get one with the ME6211 regulator** (about 500 mA, typical), not a 200 mA XC6206 clone. Community lore for telling them apart: a 5-pin chip marked `65..` is the ME6211, a 3-pin one marked `662x` (often `662K`; the last character varies) the XC6206. |
 | **JST-GH 1.25 mm 4-pin pigtail** (single-ended, "GHR" cable housing) | For the radio's UART5 header. Wire colours are arbitrary: map them with a meter. |
 | **1 kΩ resistor** (any small one: ¼ W through-hole or 0805) | **Required, one per ESP32**, whichever route you build (two if you build one of each). It goes in series with GPIO21, soldered at the ESP32 end under heat-shrink. It current-limits wiring mistakes. See [electrical §1.3](docs/electrical.md#13-logic-levels-both-directions). |
-| *(Lua link only)* a second **JST-GH 4-pin pigtail**, a second **1 kΩ** resistor and a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35) | For the optional AUX2 link. The diode is **required** there, and must be a small-signal type: it stops the radio's TX from powering the ESP32 while AUX1 is off, and a power Schottky (1N5817, SS14) is too slow at 115200 baud. See [electrical §3.4](docs/electrical.md#34-back-feeding-through-the-radios-tx-and-why-a-diode). |
+| *(Lua link only)* a **JST-GH 5-pin pigtail** (the AUX2 header has five pins: GND, 5V, RX, TX, CS), a second **1 kΩ** resistor and a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35) | For the optional AUX2 link. The diode is **required** there, and must be a small-signal type: it stops the radio's TX from powering the ESP32 while AUX1 is off, and a power Schottky (1N5817, SS14) is too slow at 115200 baud. See [electrical §3.4](docs/electrical.md#34-back-feeding-through-the-radios-tx-and-why-a-diode). |
 | Schottky diode, e.g. 1N5817 / SS14 (optional) | Lets you plug USB into the ESP32 without back-feeding the radio. See [electrical §1.5](docs/electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time). |
 | 22–47 µF / ≥ 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Use an **aluminium electrolytic** (or polymer) and **mind its polarity**: its series resistance damps the ringing that a hard-switched supply at the end of a long wire can cause. **Never a solid tantalum** on this hot-switched rail (an inrush surge can make it fail short: ✅ KYOCERA AVX, [electrical §1.4](docs/electrical.md#14-power-supply-regulator-current)). A ceramic only with about 1 Ω in series (🟡 [electrical §1.4](docs/electrical.md#14-power-supply-regulator-current)). Keep it small: it sits on a GPIO-switched rail. With the diode fitted it also lands on USB VBUS when USB is plugged in, which expects at most 10 µF: one more reason to unplug the ESP32 from the radio before plugging in USB. |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
@@ -105,16 +105,17 @@ reorder, forget), sets or clears the portal password, opens the setup portal, sy
 
 ```
  TX16S MK3 AUX2 header (USART3)            ESP32-C3 (the same board, powered from AUX1)
- pin order: two sources disagree — MEASURE YOURS
+ 5-pin JST-GH; pin order: two sources disagree — MEASURE YOURS
 
    GND  ─────────────────────────────────  GND
    5V       NOT CONNECTED (cut short, insulate)
+   CS       NOT CONNECTED (cut short, insulate)
    RX   ◄──────────────────────[ 1 kΩ ]──  GPIO6   (XIAO D4, SuperMini 6)
    TX   ────────────────────────|◄───────  GPIO20  (XIAO D7, SuperMini 20/RX)
                       small-signal Schottky (BAT43 / BAT85 / 1N5711), band towards the radio
 ```
 
-- **Never AUX2's 5V**: the ESP32 already has its power from AUX1.
+- **Never AUX2's 5V**: the ESP32 already has its power from AUX1. The fifth pin, **CS**, stays unconnected too.
 - **The diode is required.** The radio's TX idles at 3.3 V even while AUX1's power (and so the ESP32) is off. Wired
   directly, or through a resistor, it would keep the ESP32 half-powered through GPIO20 (≈ 0.3–3 mA), and the
   power-toggle trick would stop counting power-ups. Through the diode the radio can only pull GPIO20 low; the
@@ -131,7 +132,7 @@ reorder, forget), sets or clears the portal password, opens the setup portal, sy
 | USART3 = AUX2, TX PB10 / RX PB11, power-switch GPIO PC13 | ✅ EdgeTX source | that PC13 really switches the header's 5V pin: 🟡 measure |
 | UART5 silkscreen `GND, 5V, RX, TX` | | 🟡 reported on V1.4.4 boards |
 | AUX2 TX idles high in LUA mode, whatever its *Port power* says | ✅ EdgeTX source (UART pins, no pulls) | |
-| USART3 pin order | | ❓ two sources disagree |
+| USART3 header: 5 pins, GND, 5V, RX, TX, CS ([PR #7056](https://github.com/EdgeTX/edgetx/pull/7056)) | | ❓ pin order: two sources disagree; CS is probably the Bluetooth enable line PE6 (🟡) |
 | Connector JST-GH, 1.25 mm pitch | | 🟡 named by an EdgeTX dev, not calipered |
 | Header 5 V current budget | | ❓ unknown |
 | Header 5 V really follows the port's *Port power* setting | | 🟡 measure (needed for the portal trick) |
@@ -464,8 +465,10 @@ against `check_nmea.py`.)
    maximum; the SuperMini's ME6211 6.5 V absolute maximum; below 4.75 V suggests the wrong pin or a loaded rail).
    Also measure with the radio **off**, and off but **charging on USB-C**: 5V should then be near 0 V. Write it all
    down. Finish with *Port power* **OFF**, then the battery back out.
-   *Lua link:* map the **AUX2** header the same way with a second pigtail (AUX2 set to **LUA**; its *Port power* ON
-   only while you find its 5V wire, which then stays unconnected), [electrical, step 6](docs/electrical.md#measure-before-you-plug-in).
+   *Lua link:* map the **AUX2** header the same way with a **5-pin** pigtail (AUX2 set to **LUA**; its *Port power*
+   ON only while you find its 5V wire, which then stays unconnected). Its fifth pin, **CS**, looks like a floating
+   RX on the meter: use the silkscreen, or wire one of the two as RX and swap if the tool gets no answer (the 1 kΩ
+   makes a wrong guess harmless); [electrical, step 6](docs/electrical.md#measure-before-you-plug-in).
 4. **Solder the pigtail to the ESP32**, battery out, pigtail unplugged from the radio:
    - use the pigtail's own thin wires (typically 28 AWG) or 26–30 AWG silicone wire, kept short but with enough slack
      to reach the mounting spot;
@@ -478,8 +481,8 @@ against `check_nmea.py`.)
      over the whole diode body, not just the joints;
    - heat-shrink every joint; cut the pigtail's TX wire short and insulate its end;
    - *Lua link (second pigtail):* GND → **GND**; RX → **1 kΩ → GPIO6** (XIAO D4); TX → **Schottky → GPIO20** (XIAO
-     D7), the diode's **band (cathode) towards the pigtail**, its other lead cut short at the GPIO20 pad; **5V: cut
-     short and insulated, never connected**; both parts at the ESP32 end under heat-shrink;
+     D7), the diode's **band (cathode) towards the pigtail**, its other lead cut short at the GPIO20 pad; **5V and
+     CS: cut short and insulated, never connected**; both parts at the ESP32 end under heat-shrink;
    - check again with the meter: no short between 5V and GND, and each pigtail pin reaches the right pad.
 5. **First power-up with the case still open.** XIAO: its U.FL antenna stays attached (step 1). With the radio
    **off** (battery in, *Port power* still OFF from step 3), plug in the JST-GH plug the right way round, and lay the
@@ -550,7 +553,7 @@ against `check_nmea.py`.)
 | Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](#forgot-the-portal-password)); erases the portal's networks too |
 | `[portal] the stored setup password is unreadable or invalid: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
 | Can't open the portal in the radio | With the Lua link: the TimeSync tool's *Open setup portal*. Otherwise toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure AUX1's TX is **not** wired to the ESP32, and that AUX2's TX reaches it only through the Schottky (either would keep the ESP32 powered: its 3V3 must read ≤ ~0.3 V with AUX1 power off); otherwise use BOOT on the bench |
-| TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX**, AUX2 **TX** → diode → GPIO20, diode band towards the radio; not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
+| TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX** (not CS: swap the two if unsure), AUX2 **TX** → diode → GPIO20, diode band towards the radio; not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
 | TimeSync tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
 | TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
 | GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the AUX port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it keeps until the port is set again or the radio restarts (it falls back on its own only if NMEA had already locked since the radio booted). It never sets a wrong time that way, it just gets none |

@@ -1,23 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600" viewBox="0 0 900 600" font-family="Helvetica, Arial, sans-serif" font-size="14">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="660" viewBox="0 0 900 660" font-family="Helvetica, Arial, sans-serif" font-size="14">
   <title>tx16s-mk3-time-sync optional Lua link: ESP32-C3 UART0 to TX16S MK3 USART3 (AUX2) header</title>
-  <rect x="0" y="0" width="900" height="600" fill="#ffffff"/>
-  <text x="450" y="34" text-anchor="middle" font-size="20" font-weight="bold">Optional Lua link: ESP32-C3 ↔ TX16S MK3 AUX2 header (3 wires, NO 5V)</text>
+  <rect x="0" y="0" width="900" height="660" fill="#ffffff"/>
+  <text x="450" y="34" text-anchor="middle" font-size="20" font-weight="bold">Optional Lua link: ESP32-C3 ↔ TX16S MK3 AUX2 header (3 wires, NO 5V, NO CS)</text>
   <text x="450" y="56" text-anchor="middle" font-size="13" fill="#a00">AUX2 pin order: two sources disagree — MEASURE YOURS FIRST (docs/electrical.md §3). In addition to the AUX1 wiring.</text>
 
   <!-- Radio header -->
-  <rect x="40" y="100" width="250" height="300" rx="8" fill="#eef5ee" stroke="#2d6a2d" stroke-width="2"/>
+  <rect x="40" y="100" width="250" height="360" rx="8" fill="#eef5ee" stroke="#2d6a2d" stroke-width="2"/>
   <text x="165" y="126" text-anchor="middle" font-weight="bold">TX16S MK3 mainboard</text>
   <text x="165" y="146" text-anchor="middle" font-size="12">USART3 / AUX2 header (mode LUA)</text>
-  <text x="165" y="162" text-anchor="middle" font-size="11">JST-GH 4-pin, 1.25 mm (inferred)</text>
+  <text x="165" y="162" text-anchor="middle" font-size="11">JST-GH 5-pin, 1.25 mm (inferred)</text>
   <g font-size="13">
     <circle cx="270" cy="190" r="6" fill="#000"/><text x="60" y="195">GND</text>
     <circle cx="270" cy="250" r="6" fill="#888"/><text x="60" y="255">5V (PC13) — NOT connected</text>
     <circle cx="270" cy="310" r="6" fill="#06c"/><text x="60" y="315">RX  (radio receives, PB11)</text>
     <circle cx="270" cy="370" r="6" fill="#d60"/><text x="60" y="375">TX  (radio sends, PB10)</text>
+    <circle cx="270" cy="430" r="6" fill="#888"/><text x="60" y="435">CS — NOT connected</text>
   </g>
 
   <!-- ESP32 board -->
-  <rect x="610" y="100" width="250" height="300" rx="8" fill="#eef2fa" stroke="#24508f" stroke-width="2"/>
+  <rect x="610" y="100" width="250" height="360" rx="8" fill="#eef2fa" stroke="#24508f" stroke-width="2"/>
   <text x="735" y="126" text-anchor="middle" font-weight="bold">ESP32-C3 board</text>
   <text x="735" y="146" text-anchor="middle" font-size="12">powered from AUX1 only (other diagram)</text>
   <g font-size="13">
@@ -34,6 +35,12 @@
   <line x1="320" y1="240" x2="340" y2="260" stroke="#c00" stroke-width="3"/>
   <line x1="340" y1="240" x2="320" y2="260" stroke="#c00" stroke-width="3"/>
   <text x="350" y="255" font-size="12" fill="#c00">leave unconnected, insulate</text>
+
+  <!-- CS crossed out -->
+  <line x1="276" y1="430" x2="330" y2="430" stroke="#888" stroke-width="3"/>
+  <line x1="320" y1="420" x2="340" y2="440" stroke="#c00" stroke-width="3"/>
+  <line x1="340" y1="420" x2="320" y2="440" stroke="#c00" stroke-width="3"/>
+  <text x="350" y="435" font-size="12" fill="#c00">leave unconnected, insulate</text>
 
   <!-- GND wire -->
   <line x1="276" y1="190" x2="624" y2="190" stroke="#000" stroke-width="3"/>
@@ -53,16 +60,16 @@
   <polygon points="570,356 570,384 542,370" fill="#d60"/>
   <line x1="570" y1="370" x2="624" y2="370" stroke="#d60" stroke-width="3"/>
   <text x="420" y="362" text-anchor="middle" font-size="12">requests, 115200 8N1, 3.3 V</text>
-  <text x="555" y="412" text-anchor="middle" font-size="12" font-weight="bold">BAT43 / BAT85 / 1N5711</text>
-  <text x="555" y="428" text-anchor="middle" font-size="11">small-signal Schottky, band (cathode) → radio</text>
-  <text x="555" y="442" text-anchor="middle" font-size="11">at the ESP32 end; NOT a 1N5817 (too slow)</text>
+  <text x="555" y="472" text-anchor="middle" font-size="12" font-weight="bold">BAT43 / BAT85 / 1N5711</text>
+  <text x="555" y="488" text-anchor="middle" font-size="11">small-signal Schottky, band (cathode) → radio</text>
+  <text x="555" y="502" text-anchor="middle" font-size="11">at the ESP32 end; NOT a 1N5817 (too slow)</text>
 
   <!-- notes -->
   <g font-size="13">
-    <text x="40" y="478" font-weight="bold">Radio: SYS → Hardware → AUX2 = LUA (Port power: leave OFF, nothing uses it). AUX1 stays GPS. Tool: SYS → Tools → TimeSync.</text>
-    <text x="40" y="502">Why the diode: the radio's TX idles high even while AUX1 power (and so the ESP32) is off. Through the diode it can only pull</text>
-    <text x="40" y="520">GPIO20 low, never push current into the unpowered ESP32; GPIO20's internal pull-up makes the high level.</text>
-    <text x="40" y="544">The 1 kΩ limits the current into the radio's RX after a wiring mistake. Common GND with AUX1 (one ground pad is fine).</text>
-    <text x="40" y="568">Status: drawn from EdgeTX v2.12.6 source and datasheets. Not yet tested on a radio.</text>
+    <text x="40" y="538" font-weight="bold">Radio: SYS → Hardware → AUX2 = LUA (Port power: leave OFF, nothing uses it). AUX1 stays GPS. Tool: SYS → Tools → TimeSync.</text>
+    <text x="40" y="562">Why the diode: the radio's TX idles high even while AUX1 power (and so the ESP32) is off. Through the diode it can only pull</text>
+    <text x="40" y="580">GPIO20 low, never push current into the unpowered ESP32; GPIO20's internal pull-up makes the high level.</text>
+    <text x="40" y="604">The 1 kΩ limits the current into the radio's RX after a wiring mistake. Common GND with AUX1 (one ground pad is fine).</text>
+    <text x="40" y="628">Status: drawn from EdgeTX v2.12.6 source and datasheets. Not yet tested on a radio.</text>
   </g>
 </svg>
