@@ -1,0 +1,169 @@
+# Binary releases. A tag vX.Y.Z (equal to TSYNC_FW_VERSION in src/config.h) builds the four
+# environments from that commit, checks and packages them (tools/package_release.sh) and
+# publishes a GitHub pre-release with them. Run by hand (workflow_dispatch) it is a dry run:
+# the same build and checks, the files as a workflow artifact, and no release.
+# Only CI builds are released: a locally built image embeds paths of the machine that built it.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PIO_VERSION: "6.2.0"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # A shallow checkout of the tagged commit is enough for `git rev-parse --short=7 HEAD`
+      # (tools/fw_version.py stamps it into the version).
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini') }}
+      - name: Install PlatformIO
+        run: pip install "platformio==$PIO_VERSION"
+
+      - name: The version, and the tag equals it
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^#define TSYNC_FW_VERSION "\([^"]*\)"[[:space:]]*$/\1/p' src/config.h)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::TSYNC_FW_VERSION in src/config.h isn't X.Y.Z: '$version'"
+            exit 1
+          fi
+          if [ "$EVENT" = push ]; then
+            if [ "$REF_TYPE" != tag ] || [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::the tag '$REF_NAME' isn't v$version (TSYNC_FW_VERSION in src/config.h)"
+              exit 1
+            fi
+          fi
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "::error::HEAD isn't $GITHUB_SHA"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "REV=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+
+      - name: No secrets.h anywhere
+        run: |
+          found="$(find . -path ./.git -prune -o -iname secrets.h -print)"
+          if [ -n "$found" ]; then
+            echo "::error::secrets.h found, never build a release with it: $found"
+            exit 1
+          fi
+
+      - name: Build all boards
+        run: |
+          pio run -e xiao_esp32c3 -e supermini_esp32c3 \
+                  -e xiao_esp32c3_crsf -e supermini_esp32c3_crsf
+      - name: WiFiManager uses our DNSServer, not the framework's
+        run: |
+          tools/check_dns_override.sh xiao_esp32c3 supermini_esp32c3 \
+                                      xiao_esp32c3_crsf supermini_esp32c3_crsf
+
+      # merge_bin.sh per board (its own refusals: secrets.h, the private-build marker, board
+      # and variant), then the release set in dist/release (ignored by git).
+      - name: Package
+        run: tools/package_release.sh "$VERSION" dist/release
+
+      # Checked again here, independently of the script.
+      - name: The tree is clean (the images aren't -dirty builds)
+        run: |
+          status="$(git status --porcelain)"
+          if [ -n "$status" ]; then
+            echo "::error::the build left changes in the tree:"
+            echo "$status"
+            exit 1
+          fi
+      - name: No file contains the private-build marker
+        run: |
+          rc=0
+          found="$(grep -laF -- TSYNC-PRIVATE-BUILD dist/release/*)" || rc=$?
+          case $rc in
+            0) echo "::error::built with credentials: $found"; exit 1 ;;
+            1) ;;
+            *) echo "::error::could not search the files (grep exit $rc)"; exit 1 ;;
+          esac
+      - name: Every app image says <version>+<this commit>, no -dirty
+        run: |
+          want_version="$VERSION+$REV"
+          for env in xiao_esp32c3 supermini_esp32c3 xiao_esp32c3_crsf supermini_esp32c3_crsf; do
+            case "$env" in xiao_*) board=XIAO ;; *) board=SUPERMINI ;; esac
+            case "$env" in *_crsf) variant=CRSF ;; *) variant=NMEA ;; esac
+            want="TSYNC-IMAGE 1 $board $variant $want_version"
+            # The app alone, and the app inside the merged image (at 0x10000).
+            for spec in "firmware-$env.bin:288" "merged-$env.bin:$((0x10000 + 288))"; do
+              f="dist/release/${spec%%:*}"
+              got="$(dd if="$f" bs=1 skip="${spec##*:}" count=64 2>/dev/null | tr -d '\000')"
+              if [ "$got" != "$want" ]; then
+                echo "::error::$f: descriptor '$got', expected '$want'"
+                exit 1
+              fi
+            done
+          done
+      - name: Checksums
+        working-directory: dist/release
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release
+          path: release
+      - name: The files are the ones the build checked
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS
+          listed="$(awk '{print $2}' SHA256SUMS | sort)"
+          present="$(find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name release-notes.md -printf '%f\n' | sort)"
+          if [ "$listed" != "$present" ]; then
+            echo "::error::the files don't match SHA256SUMS"
+            exit 1
+          fi
+      - name: Create the pre-release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          assets=()
+          while read -r _ name; do assets+=("$name"); done < SHA256SUMS
+          gh release create "$TAG" --repo "$REPO" --prerelease --verify-tag \
+            --title "TimeSync $VERSION (pre-release, untested on hardware)" \
+            --notes-file release-notes.md "${assets[@]}" SHA256SUMS
