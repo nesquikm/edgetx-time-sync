@@ -16,6 +16,7 @@
 #include <esp_sntp.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <lwip/tcpip.h>
 #include <sys/time.h>
 
 #include "config.h"
@@ -24,6 +25,7 @@
 #include "nmea.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
+#include "wifi_sync.h"
 
 #if defined(TSYNC_MODE_CRSF)
 #include <driver/gpio.h>
@@ -32,6 +34,8 @@
 #endif
 
 using tsync::FixStatus;
+using tsync::SyncEvent;
+using tsync::SyncState;
 using tsync::UtcTime;
 
 #define LOG(...) Serial.printf(__VA_ARGS__)
@@ -41,15 +45,6 @@ namespace {
 // ------------------------------------------------------------------ state --
 volatile bool g_clockSynced = false;   // set once SNTP has set the clock
 volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
-uint32_t g_syncCountAtRequest = 0;
-
-enum class WifiState : uint8_t { Idle, Connecting, WaitNtp, Done, GaveUp, NoNetworks };
-volatile WifiState g_wifiState = WifiState::Idle;
-uint32_t g_stateSinceMs = 0;
-uint8_t g_attempts = 0;
-uint32_t g_nextAttemptMs = 0;
-bool g_resyncScheduled = false;
-uint32_t g_wifiDeadlineMs = 0;  // hard end of the current sync window
 volatile bool g_portalRunning = false;
 volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
 
@@ -57,6 +52,32 @@ WiFiMulti g_wifiMulti;
 size_t g_networkCount = 0;
 
 HardwareSerial& RadioSerial = Serial1;
+
+// The Wi-Fi / NTP schedule (lib/tsync_core/wifi_sync.h); the platform side is
+// EspSyncHal below.
+class EspSyncHal : public tsync::SyncHal {
+ public:
+  uint32_t nowMs() override { return millis(); }
+  void radioOn() override;
+  void joinBest(uint32_t budgetMs) override;
+  bool connected() override { return WiFi.status() == WL_CONNECTED; }
+  void startNtp() override;
+  uint32_t ntpSyncCount() override { return g_syncCount; }
+  void radioOff() override;
+  void onEvent(SyncEvent e) override;
+};
+
+constexpr tsync::SyncConfig kSyncConfig = {
+    TSYNC_MAX_ATTEMPTS,
+    TSYNC_RETRY_INTERVAL_S * 1000UL,
+    TSYNC_WIFI_CONNECT_TIMEOUT_S * 1000UL,
+    TSYNC_NTP_TIMEOUT_S * 1000UL,
+    TSYNC_WIFI_WINDOW_S * 1000UL,
+    TSYNC_RESYNC_HOURS * 3600000UL,
+};
+
+EspSyncHal g_hal;
+tsync::SyncMachine g_sync(g_hal, kSyncConfig);
 
 UtcTime nowUtc() {
   struct timeval tv;
@@ -76,7 +97,7 @@ void ledUpdate(uint32_t now) {
   bool on = false;
   if (g_portalRunning) {
     on = (now / 500) % 2;
-  } else if (g_wifiState == WifiState::Connecting || g_wifiState == WifiState::WaitNtp) {
+  } else if (g_sync.radioActive()) {
     on = (now / 125) % 2;
   } else if (g_clockSynced) {
     on = (now % 3000) < 60;
@@ -183,13 +204,43 @@ void onTimeSync(struct timeval*) {
   g_syncCount = g_syncCount + 1;
 }
 
+// lwIP is not thread-safe here (no core locking in this build), so SNTP is
+// started and stopped from lwIP's own thread.
+void sntpStartInLwip(void*) {
+  if (sntp_enabled()) sntp_stop();
+  sntp_setoperatingmode(SNTP_OPMODE_POLL);
+  sntp_setservername(0, TSYNC_NTP_SERVER_1);
+  sntp_setservername(1, TSYNC_NTP_SERVER_2);
+  sntp_setservername(2, TSYNC_NTP_SERVER_3);
+  sntp_init();
+}
+
+void sntpStopInLwip(void*) {
+  if (sntp_enabled()) sntp_stop();
+}
+
 // ------------------------------------------------------------------ Wi-Fi --
+void setTxPower() {
+  if (!WiFi.setTxPower(TSYNC_WIFI_TX_POWER)) LOG("[wifi] could not set TX power\n");
+}
+
 void wifiOff() {
   WiFi.disconnect(true, false);  // disconnect and switch the radio off, keep saved config
   WiFi.mode(WIFI_OFF);
 }
 
+void addNetwork(const char* ssid, const char* pass, const char* from) {
+  // WiFiMulti takes SSIDs of at most 31 characters (32 are legal in Wi-Fi).
+  if (g_wifiMulti.addAP(ssid, pass)) {
+    ++g_networkCount;
+    LOG("[wifi] network from %s: %s\n", from, ssid);
+  } else {
+    LOG("[wifi] network from %s skipped (SSID longer than 31 chars?): %s\n", from, ssid);
+  }
+}
+
 // Collects networks from secrets.h and the one saved by the setup portal.
+// Leaves the radio in station mode (not transmitting) if there is one.
 void loadNetworks() {
   g_networkCount = 0;
 #if TSYNC_HAVE_SECRETS && defined(TSYNC_WIFI_NETWORKS)
@@ -199,148 +250,102 @@ void loadNetworks() {
   };
   static const Net kNets[] = TSYNC_WIFI_NETWORKS;
   for (const Net& n : kNets) {
-    if (n.ssid && n.ssid[0] && g_wifiMulti.addAP(n.ssid, n.pass)) ++g_networkCount;
+    if (n.ssid && n.ssid[0]) addNetwork(n.ssid, n.pass, "secrets.h");
   }
 #endif
-  // Credentials saved by WiFiManager live in the Wi-Fi driver's NVS config.
+  // Credentials saved by WiFiManager live in the Wi-Fi driver's NVS config,
+  // which can be read once the driver runs.
   WiFi.mode(WIFI_STA);
   wifi_config_t conf;
   if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0] != 0) {
-    static char ssid[33];
-    static char pass[65];
+    char ssid[33];
+    char pass[65];
     memcpy(ssid, conf.sta.ssid, 32);
     ssid[32] = 0;
     memcpy(pass, conf.sta.password, 64);
     pass[64] = 0;
-    if (g_wifiMulti.addAP(ssid, pass[0] ? pass : nullptr)) {
-      ++g_networkCount;
-      LOG("[wifi] saved network from portal: %s\n", ssid);
-    }
+    addNetwork(ssid, pass[0] ? pass : nullptr, "the portal");  // addAP copies the strings
   }
-  wifiOff();
+  if (g_networkCount == 0) wifiOff();
 }
 
-void setState(WifiState s) {
-  g_wifiState = s;
-  g_stateSinceMs = millis();
-}
-
-void startAttempt() {
-  ++g_attempts;
-  LOG("[wifi] attempt %u/%u\n", g_attempts, TSYNC_MAX_ATTEMPTS);
+void EspSyncHal::radioOn() {
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
-  setState(WifiState::Connecting);
+  setTxPower();
 }
 
-bool pastDeadline(uint32_t now) { return static_cast<int32_t>(now - g_wifiDeadlineMs) >= 0; }
+// WiFiMulti.run() scans once, starts joining the strongest known network and
+// waits up to the budget. It may return early (e.g. "SSID not found") while
+// the core's auto-reconnect keeps trying; the state machine then just polls
+// WiFi.status(). Calling run() again during a join would break it: its scan
+// fails while the station is connecting, and it then disconnects.
+void EspSyncHal::joinBest(uint32_t budgetMs) { g_wifiMulti.run(budgetMs); }
 
-// Connect timeout for WiFiMulti.run(), never past the sync window's end.
-uint32_t connectBudgetMs(uint32_t now) {
-  const uint32_t left = static_cast<uint32_t>(g_wifiDeadlineMs - now);
-  const uint32_t want = TSYNC_WIFI_CONNECT_TIMEOUT_S * 1000UL;
-  return left < want ? left : want;
+void EspSyncHal::startNtp() {
+  setTxPower();
+  LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
+  tcpip_callback(sntpStartInLwip, nullptr);
 }
 
-// Joins a known network within the connect budget. WiFiMulti.run() scans,
-// joins the strongest known network and waits up to the given time for an
-// IP; its wait only ends early on a definitive failure (no SSID, auth failed,
-// scan failed), and only then do we call it again. Never call it while a join
-// is still in progress: its scan would fail and it would tear the join down.
-bool connectWithinBudget(uint32_t start) {
-  const uint32_t budget = connectBudgetMs(start);
-  for (;;) {
-    const uint32_t used = millis() - start;
-    if (used >= budget) return false;
-    if (g_wifiMulti.run(budget - used) == WL_CONNECTED) return true;
-    if (millis() - start + 1000 >= budget) return false;
-    delay(1000);
-  }
-}
-
-// Opens a sync window: attempts may start, and Wi-Fi is forced off at the
-// latest TSYNC_WIFI_WINDOW_S seconds from now, whatever state it is in.
-void openSyncWindow(uint32_t now) {
-  g_attempts = 0;
-  g_nextAttemptMs = now;
-  g_wifiDeadlineMs = now + TSYNC_WIFI_WINDOW_S * 1000UL;
-  setState(WifiState::Idle);
-}
-
-void finishAttempt(bool ok) {
+void EspSyncHal::radioOff() {
+  tcpip_callback(sntpStopInLwip, nullptr);  // queued before the netif goes down
   wifiOff();
-  if (ok) {
-    LOG("[wifi] synced, Wi-Fi off\n");
-    setState(WifiState::Done);
-    g_attempts = 0;
-    g_resyncScheduled = TSYNC_RESYNC_HOURS > 0;
-    g_nextAttemptMs = millis() + TSYNC_RESYNC_HOURS * 3600000UL;
-  } else if (g_attempts >= TSYNC_MAX_ATTEMPTS || pastDeadline(millis())) {
-    if (g_clockSynced && TSYNC_RESYNC_HOURS > 0) {
-      // A failed periodic re-sync: keep the old time, try at the next period.
-      LOG("[wifi] re-sync failed, next try in %u h\n", TSYNC_RESYNC_HOURS);
-      setState(WifiState::Done);
-      g_resyncScheduled = true;
-      g_nextAttemptMs = millis() + TSYNC_RESYNC_HOURS * 3600000UL;
-    } else {
-      LOG("[wifi] giving up until next power-up\n");
-      setState(WifiState::GaveUp);
-    }
-  } else {
-    LOG("[wifi] failed, retry in %u s\n", TSYNC_RETRY_INTERVAL_S);
-    setState(WifiState::Idle);
-    g_nextAttemptMs = millis() + TSYNC_RETRY_INTERVAL_S * 1000UL;
-  }
 }
 
-void wifiStep(uint32_t now) {
-  switch (g_wifiState) {
-    case WifiState::Idle:
-      if (pastDeadline(now)) {
-        finishAttempt(false);  // window over before the next attempt
-      } else if (static_cast<int32_t>(now - g_nextAttemptMs) >= 0) {
-        startAttempt();
-      }
+void EspSyncHal::onEvent(SyncEvent e) {
+  switch (e) {
+    case SyncEvent::AttemptStarted:
+      LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
       break;
-    case WifiState::Connecting:
-      if (pastDeadline(now)) {
-        LOG("[wifi] sync window over\n");
-        finishAttempt(false);
-      } else if (connectWithinBudget(now)) {
-        WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
-        LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
-        g_syncCountAtRequest = g_syncCount;
-        configTime(0, 0, TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3);
-        setState(WifiState::WaitNtp);
-      } else {
-        LOG("[wifi] no known network joined\n");
-        finishAttempt(false);
-      }
+    case SyncEvent::Connected:
+      break;  // logged by startNtp()
+    case SyncEvent::NotJoined:
+      LOG("[wifi] no known network joined\n");
       break;
-    case WifiState::WaitNtp:
-      if (g_syncCount == g_syncCountAtRequest && pastDeadline(now)) {
-        LOG("[ntp] sync window over\n");
-        finishAttempt(false);
-      } else if (g_syncCount != g_syncCountAtRequest) {
-        const UtcTime t = nowUtc();
-        LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u\n", static_cast<long>(t.year), t.month, t.day,
-            t.hour, t.minute, t.second);
-        finishAttempt(true);
-      } else if (now - g_stateSinceMs > TSYNC_NTP_TIMEOUT_S * 1000UL) {
-        LOG("[ntp] timeout\n");
-        finishAttempt(false);
-      }
+    case SyncEvent::WindowOver:
+      LOG("[wifi] sync window over, Wi-Fi off\n");
       break;
-    case WifiState::Done:
-      if (g_resyncScheduled && static_cast<int32_t>(now - g_nextAttemptMs) >= 0) openSyncWindow(now);
+    case SyncEvent::NtpSynced: {
+      const UtcTime t = nowUtc();
+      LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u, Wi-Fi off\n", static_cast<long>(t.year), t.month, t.day,
+          t.hour, t.minute, t.second);
       break;
-    case WifiState::GaveUp:
-    case WifiState::NoNetworks:
+    }
+    case SyncEvent::NtpTimeout:
+      LOG("[ntp] timeout\n");
+      break;
+    case SyncEvent::RetryScheduled:
+      LOG("[wifi] failed, retry in %u s\n", TSYNC_RETRY_INTERVAL_S);
+      break;
+    case SyncEvent::ResyncFailed:
+      LOG("[wifi] re-sync failed, next try in %u h\n", TSYNC_RESYNC_HOURS);
+      break;
+    case SyncEvent::GaveUp:
+      LOG("[wifi] giving up until next power-up\n");
       break;
   }
 }
 
 // ------------------------------------------------------------ setup portal --
+tsync::ResetKind resetKind(esp_reset_reason_t why) {
+  switch (why) {
+    case ESP_RST_POWERON:
+      return tsync::ResetKind::PowerOn;
+    case ESP_RST_BROWNOUT:
+      return tsync::ResetKind::Brownout;
+    case ESP_RST_SW:
+      return tsync::ResetKind::Software;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+      return tsync::ResetKind::Watchdog;
+    case ESP_RST_PANIC:
+      return tsync::ResetKind::Panic;
+    default:
+      return tsync::ResetKind::Other;
+  }
+}
+
 // Returns true if the user asked for the portal: BOOT pressed during the
 // first TSYNC_BOOT_BUTTON_WINDOW_MS after power-up (not held AT power-up:
 // GPIO9 is a strapping pin and holding it at reset enters the ROM
@@ -348,17 +353,15 @@ void wifiStep(uint32_t now) {
 // The NMEA/CRSF output already runs in its own task, so waiting here is fine.
 bool portalRequested(Preferences& prefs) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
-  // Count power-ups. Switching the radio's Port power off and on may show up
-  // as a power-on OR a brownout reset (the rail may not collapse fully), so
-  // both count; crash / watchdog / software resets don't. A brownout LOOP
-  // caused by Wi-Fi current can't open the portal: the counter is cleared in
-  // clearQuickBootCounter() right before the first RF activity, so only
-  // boots that end before Wi-Fi ever starts can add up.
+  // Count power-ups (see tsync::countsAsPowerUp). A brownout LOOP caused by
+  // Wi-Fi current can't open the portal: the caller clears the counter right
+  // after this function, before the first RF activity, so only boots that end
+  // before Wi-Fi ever starts can add up.
   const esp_reset_reason_t why = esp_reset_reason();
-  const bool powerOn = why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT;
-  const uint8_t boots = powerOn ? trig.onBoot(prefs.getUChar("boots", 0)) : 0;
-  const bool cycles = trig.shouldOpenPortal(boots);
-  prefs.putUChar("boots", cycles ? 0 : boots);
+  const uint8_t stored = prefs.getUChar("boots", 0);
+  const tsync::BootPlan plan = trig.planBoot(resetKind(why), stored);
+  prefs.putUChar("boots", plan.countToStore);
+  const bool cycles = plan.openPortal;
 
   bool button = false;
   if (!cycles) {
@@ -384,8 +387,8 @@ bool portalRequested(Preferences& prefs) {
 #endif
     g_ledManual = false;
   }
-  LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %d\n", static_cast<int>(why), boots,
-      trig.threshold(), button);
+  LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %d\n", static_cast<int>(why),
+      cycles ? trig.threshold() : plan.countToStore, trig.threshold(), button);
   return button || cycles;
 }
 
@@ -395,12 +398,12 @@ void clearQuickBootCounter(Preferences& prefs) {
 
 void runPortal() {
   g_portalRunning = true;
-  LOG("[portal] AP \"%s\" for %u s\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
+  LOG("[portal] AP \"%s\", closes after %u s without activity\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
   // Start the radio at low power before the AP comes up, and again after
   // (mode changes inside WiFiManager may reset it).
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
+  setTxPower();
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TX16S Time Sync");
@@ -409,7 +412,7 @@ void runPortal() {
 #else
   wm.startConfigPortal(TSYNC_PORTAL_SSID);
 #endif
-  WiFi.setTxPower(TSYNC_WIFI_TX_POWER);
+  setTxPower();
   while (wm.getConfigPortalActive()) {
     if (wm.process()) break;  // true once credentials were saved and joined
     delay(10);
@@ -470,15 +473,11 @@ void setup() {
 
   WiFi.persistent(false);  // normal operation must not rewrite flash
   loadNetworks();
-  if (g_networkCount == 0) {
-    LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
-    setState(WifiState::NoNetworks);
-  } else {
-    openSyncWindow(millis());
-  }
+  if (g_networkCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
+  g_sync.begin(g_networkCount > 0);
 }
 
 void loop() {
-  wifiStep(millis());
+  g_sync.step();
   delay(20);
 }

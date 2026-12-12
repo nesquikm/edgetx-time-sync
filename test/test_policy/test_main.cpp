@@ -77,6 +77,70 @@ static void test_power_cycle_trigger() {
   TEST_ASSERT_FALSE(one.shouldOpenPortal(one.onBoot(0)));
 }
 
+// The boot sequence as main.cpp runs it: planBoot() at reset and its count
+// stored at once; if the boot survives the BOOT-button window (i.e. it gets
+// as far as Wi-Fi), the count is cleared before any RF activity.
+struct FakeNvs {
+  uint8_t boots = 0;
+};
+
+static bool boot(FakeNvs& nvs, const PowerCycleTrigger& trig, ResetKind why, bool reachesWifi) {
+  const BootPlan p = trig.planBoot(why, nvs.boots);
+  nvs.boots = p.countToStore;
+  if (reachesWifi) nvs.boots = 0;
+  return p.openPortal;
+}
+
+static void test_reset_reason_classification() {
+  TEST_ASSERT_TRUE(countsAsPowerUp(ResetKind::PowerOn));
+  TEST_ASSERT_TRUE(countsAsPowerUp(ResetKind::Brownout));  // a half-collapsed rail
+  TEST_ASSERT_FALSE(countsAsPowerUp(ResetKind::Software));
+  TEST_ASSERT_FALSE(countsAsPowerUp(ResetKind::Watchdog));
+  TEST_ASSERT_FALSE(countsAsPowerUp(ResetKind::Panic));
+  TEST_ASSERT_FALSE(countsAsPowerUp(ResetKind::Other));
+}
+
+static void test_three_quick_power_ups_open_the_portal_once() {
+  const PowerCycleTrigger trig(3);
+  FakeNvs nvs;
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::Brownout, false));  // the rail didn't fully drop
+  TEST_ASSERT_TRUE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);  // cleared: the next quick boot starts over
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_EQUAL_UINT8(1, nvs.boots);
+}
+
+static void test_a_normal_boot_in_between_restarts_the_count() {
+  const PowerCycleTrigger trig(3);
+  FakeNvs nvs;
+  boot(nvs, trig, ResetKind::PowerOn, false);
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, true));  // stayed on: count cleared
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_TRUE(boot(nvs, trig, ResetKind::PowerOn, false));
+}
+
+static void test_crashes_and_brownout_loops_never_open_the_portal() {
+  const PowerCycleTrigger trig(3);
+  FakeNvs nvs;
+  // A crash or watchdog reset restarts the sequence.
+  boot(nvs, trig, ResetKind::PowerOn, false);
+  boot(nvs, trig, ResetKind::PowerOn, false);
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::Panic, false));
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  for (int i = 0; i < 10; ++i) TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::Watchdog, false));
+  // A brownout loop caused by Wi-Fi current: every boot gets as far as Wi-Fi
+  // (count cleared) before it browns out.
+  for (int i = 0; i < 20; ++i) TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::Brownout, true));
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  // Corrupted storage doesn't open it either.
+  nvs.boots = 200;
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_EQUAL_UINT8(1, nvs.boots);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_unsynced_is_void);
@@ -84,5 +148,9 @@ int main(int, char**) {
   RUN_TEST(test_skip_minutes_match_edgetx);
   RUN_TEST(test_year_window);
   RUN_TEST(test_power_cycle_trigger);
+  RUN_TEST(test_reset_reason_classification);
+  RUN_TEST(test_three_quick_power_ups_open_the_portal_once);
+  RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
+  RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
   return UNITY_END();
 }

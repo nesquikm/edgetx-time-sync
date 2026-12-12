@@ -92,9 +92,9 @@
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
 // (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
 // doing. With the defaults the ESP32 is radio-silent no later than ~2.5
-// minutes after it powers up
-// (+ a few seconds for a blocking scan to return). The setup portal, which
-// only opens on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
+// minutes after it powers up, plus up to ~10 s if a blocking scan or join
+// call is still running at the deadline. The setup portal, which only opens
+// on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
 #define TSYNC_WIFI_WINDOW_S 150
 #endif
@@ -121,14 +121,17 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 #define TSYNC_PORTAL_SSID "TX16S-TimeSync"
 #endif
 // Optional WPA2 password for the setup access point (8+ chars), normally set
-// in include/secrets.h. Leave undefined for an open AP (it only runs on
-// demand and closes after TSYNC_PORTAL_TIMEOUT_S).
+// in include/secrets.h. Recommended: undefined means an OPEN AP. It only runs
+// on demand (BOOT button, or TSYNC_PORTAL_POWER_CYCLES quick power-ups, which
+// can also happen by accident) and closes after TSYNC_PORTAL_TIMEOUT_S without
+// activity.
 // #define TSYNC_PORTAL_PASSWORD "..."
 #ifndef TSYNC_PORTAL_TIMEOUT_S
 #define TSYNC_PORTAL_TIMEOUT_S 300
 #endif
 // Number of quick power cycles that opens the portal. A boot is "quick" if
 // it ends before Wi-Fi starts, i.e. within the BOOT-button window above.
+// In CRSF mode the bay power follows the model, so quick model switches count.
 #ifndef TSYNC_PORTAL_POWER_CYCLES
 #define TSYNC_PORTAL_POWER_CYCLES 3
 #endif
