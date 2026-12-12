@@ -58,14 +58,25 @@
 #endif
 
 // ----------------------------------------------------------- CRSF output ----
+// The UART must match the model's external module baud rate. The firmware
+// starts at TSYNC_CRSF_BAUD and, while no valid frame arrives for
+// TSYNC_CRSF_BAUD_SWITCH_MS, alternates with TSYNC_CRSF_BAUD_ALT (0 = don't).
+// On the TX16S MK3 the EdgeTX default is 115200 (SPORT_MAX_BAUDRATE is not
+// defined for this target); docs/crsf-bay.md recommends 400k.
 #ifndef TSYNC_CRSF_BAUD
-// Must match the model's external module baud rate. On the TX16S MK3 the
-// EdgeTX default is 115200 (SPORT_MAX_BAUDRATE is not defined for this target),
-// so set the model to 400K, as docs/crsf-bay.md says.
 #define TSYNC_CRSF_BAUD 400000
 #endif
+#ifndef TSYNC_CRSF_BAUD_ALT
+#define TSYNC_CRSF_BAUD_ALT 115200
+#endif
+#ifndef TSYNC_CRSF_BAUD_SWITCH_MS
+#define TSYNC_CRSF_BAUD_SWITCH_MS 1000
+#endif
+// Must stay below EdgeTX's MODULE_ALIVE_TIMEOUT (500 ms, pulses/crossfire.cpp):
+// a module silent for longer is declared dead, and on its return the radio
+// re-sends the model ID.
 #ifndef TSYNC_CRSF_PERIOD_MS
-#define TSYNC_CRSF_PERIOD_MS 500
+#define TSYNC_CRSF_PERIOD_MS 250
 #endif
 
 // ---------------------------------------------------------------- Wi-Fi ----

@@ -27,17 +27,17 @@ static void test_crc8_single_bytes() {
 
 static void test_gps_time_frame_layout() {
   UtcTime t{};
-  t.year = 2026;
-  t.month = 12;
-  t.day = 12;
-  t.hour = 9;
-  t.minute = 5;
-  t.second = 7;
+  t.year = 2025;
+  t.month = 6;
+  t.day = 15;
+  t.hour = 12;
+  t.minute = 34;
+  t.second = 56;
   t.millis = 250;
   uint8_t f[kCrsfGpsTimeFrameLen];
   TEST_ASSERT_EQUAL(13u, buildCrsfGpsTime(f, sizeof f, t));
-  const uint8_t expected[12] = {0xEA, 0x0B, 0x03, 0x07, 0xEA, 0x0C, 0x0C,
-                                0x09, 0x05, 0x07, 0x00, 0xFA};
+  const uint8_t expected[12] = {0xEA, 0x0B, 0x03, 0x07, 0xE9, 0x06, 0x0F,
+                                0x0C, 0x22, 0x38, 0x00, 0xFA};
   TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, f, 12);
   // Length byte counts type + payload + crc; CRC covers type + payload.
   TEST_ASSERT_EQUAL(f[1] + 2, 13);
@@ -52,15 +52,73 @@ static void test_gps_time_frame_rejects() {
   TEST_ASSERT_EQUAL(0u, buildCrsfGpsTime(f, sizeof f, t));
 }
 
-// A radio channels frame (type 0x16, 22-byte payload) as EdgeTX sends it to a
-// CRSF module: C8 18 16 <22 bytes> CRC.
+// A channels frame as EdgeTX v2.12 sends it to an external CRSF module
+// (pulses/crossfire.cpp createCrossfireChannelsFrame): EE 19 16, 22 bytes of
+// channel data, one extra status byte, CRC: 27 bytes.
 static size_t makeChannelsFrame(uint8_t* out) {
-  out[0] = 0xC8;
-  out[1] = 24;
+  out[0] = 0xEE;
+  out[1] = 25;
   out[2] = 0x16;
-  for (int i = 0; i < 22; ++i) out[3 + i] = static_cast<uint8_t>(i * 7);
-  out[25] = crsfCrc8(&out[2], 23);
-  return 26;
+  for (int i = 0; i < 23; ++i) out[3 + i] = static_cast<uint8_t>(i * 7);
+  out[26] = crsfCrc8(&out[2], 24);
+  return 27;
+}
+
+// What the radio actually sends to a module that never answers its
+// DEVICE_INFO query (like ours): a device ping, C8 04 28 00 EA CRC
+// (createCrossfirePingFrame), every frame period.
+static size_t makePingFrame(uint8_t* out) {
+  out[0] = 0xC8;
+  out[1] = 4;
+  out[2] = 0x28;
+  out[3] = 0x00;
+  out[4] = 0xEA;
+  out[5] = crsfCrc8(&out[2], 3);
+  return 6;
+}
+
+static void test_scanner_sees_the_ping_frame() {
+  CrsfFrameScanner sc;
+  uint8_t fr[8];
+  const size_t n = makePingFrame(fr);
+  CrsfFrameScanner::Result r = CrsfFrameScanner::Result::None;
+  for (size_t i = 0; i < n; ++i) {
+    r = sc.feed(fr[i]);
+    if (i + 1 < n) TEST_ASSERT_TRUE(r == CrsfFrameScanner::Result::None);
+  }
+  TEST_ASSERT_TRUE(r == CrsfFrameScanner::Result::FrameOk);
+  TEST_ASSERT_EQUAL_HEX8(0x28, sc.lastType());
+}
+
+static void test_baud_hunter() {
+  CrsfBaudHunter h(400000, 115200, 1000);
+  h.start(5000);
+  TEST_ASSERT_EQUAL_UINT32(400000, h.baud());
+  TEST_ASSERT_FALSE(h.poll(5999));
+  TEST_ASSERT_TRUE(h.poll(6000));  // a second without a frame: try the other rate
+  TEST_ASSERT_EQUAL_UINT32(115200, h.baud());
+  TEST_ASSERT_FALSE(h.poll(6999));
+  TEST_ASSERT_TRUE(h.poll(7000));
+  TEST_ASSERT_EQUAL_UINT32(400000, h.baud());
+  TEST_ASSERT_TRUE(h.poll(8000));
+  // Frames arrive at 115200 every 16 ms: it locks and stays.
+  TEST_ASSERT_TRUE(h.onValidFrame(8010));  // first frame: worth a log line
+  TEST_ASSERT_TRUE(h.locked());
+  for (uint32_t t = 8026; t < 20000; t += 16) {
+    TEST_ASSERT_FALSE(h.onValidFrame(t));
+    TEST_ASSERT_FALSE(h.poll(t + 1));
+  }
+  TEST_ASSERT_EQUAL_UINT32(115200, h.baud());
+  // Across a millis() wrap.
+  CrsfBaudHunter w(400000, 115200, 1000);
+  w.start(0xFFFFFF00u);
+  TEST_ASSERT_FALSE(w.poll(0x00000100u));  // 512 ms later
+  TEST_ASSERT_TRUE(w.poll(0x000002E8u));   // 1000 ms later
+  // Alternate 0: never switches.
+  CrsfBaudHunter fixed(400000, 0, 1000);
+  fixed.start(0);
+  TEST_ASSERT_FALSE(fixed.poll(5000));
+  TEST_ASSERT_EQUAL_UINT32(400000, fixed.baud());
 }
 
 static void test_scanner_finds_frame_end() {
@@ -125,5 +183,7 @@ int main(int, char**) {
   RUN_TEST(test_scanner_finds_frame_end);
   RUN_TEST(test_scanner_resyncs_after_noise_and_bad_crc);
   RUN_TEST(test_gps_time_frame_passes_edgetx_checks);
+  RUN_TEST(test_scanner_sees_the_ping_frame);
+  RUN_TEST(test_baud_hunter);
   return UNITY_END();
 }

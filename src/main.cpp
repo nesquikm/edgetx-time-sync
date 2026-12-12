@@ -165,30 +165,51 @@ void crsfPinToRx() {
   esp_rom_gpio_connect_in_signal(TSYNC_TX_PIN, U1RXD_IN_IDX, true /* invert */);
 }
 
+// Sends one frame in the gap after a radio frame, then releases the line.
+void crsfSend(const uint8_t* frame, size_t len) {
+  crsfPinToTx();
+  RadioSerial.write(frame, len);
+  RadioSerial.flush();
+  // The pin stays an input too, so our own bytes echo into RX. flush() polls
+  // the TX-idle flag, which can lag the line on the C3; the echo cannot: the
+  // UART hands RX bytes over only after their stop bit plus ~2 idle symbols.
+  // So hold the line until the whole echo is in (~0.4 ms at 400k), with a
+  // timeout in case it never comes.
+  const uint32_t t0 = micros();
+  while (RadioSerial.available() < static_cast<int>(len) && micros() - t0 < 3000) {
+  }
+  crsfPinToRx();
+  while (RadioSerial.available() > 0) RadioSerial.read();  // drop the echo
+}
+
 void crsfTask(void*) {
   tsync::CrsfFrameScanner scanner;
+  tsync::CrsfBaudHunter hunter(TSYNC_CRSF_BAUD, TSYNC_CRSF_BAUD_ALT, TSYNC_CRSF_BAUD_SWITCH_MS);
   uint8_t frame[tsync::kCrsfGpsTimeFrameLen];
   uint32_t lastSentMs = 0;
+  hunter.start(millis());
   for (;;) {
-    bool frameEnded = false;
+    bool frameEnded = false;  // the LAST byte read ended a valid frame
     while (RadioSerial.available() > 0) {
       const auto r = scanner.feed(static_cast<uint8_t>(RadioSerial.read()));
-      frameEnded = frameEnded || r == tsync::CrsfFrameScanner::Result::FrameOk;
+      frameEnded = r == tsync::CrsfFrameScanner::Result::FrameOk;
+      if (frameEnded && hunter.onValidFrame(millis())) LOG("[crsf] radio frames at %lu baud\n", static_cast<unsigned long>(hunter.baud()));
     }
     const uint32_t now = millis();
-    if (frameEnded && RadioSerial.available() == 0 && now - lastSentMs >= TSYNC_CRSF_PERIOD_MS) {
+    if (hunter.poll(now)) {
+      RadioSerial.updateBaudRate(hunter.baud());
+      scanner.reset();
+      LOG("[crsf] no valid frame, trying %lu baud\n", static_cast<unsigned long>(hunter.baud()));
+      continue;
+    }
+    // Never answer while Wi-Fi is busy: the Wi-Fi tasks may then delay this
+    // one past the gap between radio frames.
+    if (frameEnded && RadioSerial.available() == 0 && !g_sync.radioActive() &&
+        now - lastSentMs >= TSYNC_CRSF_PERIOD_MS) {
       const UtcTime t = nowUtc();
       if (tsync::decideStatus(g_clockSynced, t) == FixStatus::Active &&
           tsync::buildCrsfGpsTime(frame, sizeof frame, t) == sizeof frame) {
-        crsfPinToTx();
-        RadioSerial.write(frame, sizeof frame);
-        RadioSerial.flush();  // waits until the last stop bit has left
-        crsfPinToRx();
-        // Our own bytes were echoed into RX. The UART hands bytes over only
-        // after ~2 idle symbols (50 us at 400k): wait well past that, then
-        // drop them and resync.
-        delayMicroseconds(200);
-        while (RadioSerial.available() > 0) RadioSerial.read();
+        crsfSend(frame, sizeof frame);
         scanner.reset();
         lastSentMs = now;
       }

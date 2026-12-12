@@ -50,4 +50,44 @@ class CrsfFrameScanner {
   uint8_t lastType_ = 0;
 };
 
+// Finds the model's CRSF baud rate. EdgeTX offers several rates per model
+// (115200 is the TX16S MK3 default, 400000 the recommended one); a UART at the
+// wrong rate never sees a valid frame. Starts at `primary`; while no valid
+// frame has arrived for `switchAfterMs`, it alternates between `primary` and
+// `alternate` (0 = never switch). Pure logic: the caller changes the UART.
+class CrsfBaudHunter {
+ public:
+  CrsfBaudHunter(uint32_t primary, uint32_t alternate, uint32_t switchAfterMs)
+      : primary_(primary), alternate_(alternate), switchAfterMs_(switchAfterMs), baud_(primary) {}
+
+  void start(uint32_t now) { lastEventMs_ = now; }
+  uint32_t baud() const { return baud_; }
+  bool locked() const { return locked_; }
+
+  // Call on every valid frame. Returns true when this frame is the first at
+  // the current rate (worth a log line).
+  bool onValidFrame(uint32_t now) {
+    lastEventMs_ = now;
+    const bool first = !locked_;
+    locked_ = true;
+    return first;
+  }
+
+  // Returns true if the caller must switch the UART to baud() now.
+  bool poll(uint32_t now) {
+    if (now - lastEventMs_ < switchAfterMs_) return false;
+    lastEventMs_ = now;
+    locked_ = false;
+    if (alternate_ == 0 || alternate_ == primary_) return false;
+    baud_ = baud_ == primary_ ? alternate_ : primary_;
+    return true;
+  }
+
+ private:
+  uint32_t primary_, alternate_, switchAfterMs_;
+  uint32_t baud_;
+  uint32_t lastEventMs_ = 0;
+  bool locked_ = false;
+};
+
 }  // namespace tsync
