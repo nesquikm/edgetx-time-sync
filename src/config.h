@@ -29,10 +29,15 @@
 #define TSYNC_LED_ACTIVE_LOW 1
 #endif
 
-// BOOT button (GPIO9, active low on both boards). Holding it during the first
-// seconds after power-up opens the Wi-Fi setup portal (bench use).
+// BOOT button (GPIO9, active low on both boards). PRESSING it during the
+// first seconds after power-up opens the Wi-Fi setup portal (bench use).
+// Don't hold it while powering up: GPIO9 is a strapping pin, and low at reset
+// starts the ROM bootloader instead of this firmware.
 #ifndef TSYNC_BOOT_BUTTON_PIN
 #define TSYNC_BOOT_BUTTON_PIN 9
+#endif
+#ifndef TSYNC_BOOT_BUTTON_WINDOW_MS
+#define TSYNC_BOOT_BUTTON_WINDOW_MS 3000
 #endif
 
 // ----------------------------------------------------------- NMEA output ----
@@ -40,11 +45,14 @@
 #ifndef TSYNC_NMEA_BAUD
 #define TSYNC_NMEA_BAUD 9600
 #endif
-// 5 Hz. EdgeTX v2.12 changes the GPS port baud rate after ~200 ms without
-// any byte and drops its NMEA lock after 500 ms without a GGA, so a 1 Hz
-// stream is NOT enough. One GGA+RMC pair is ~90 bytes = ~94 ms at 9600.
+// 10 Hz. EdgeTX v2.12 gpsWakeup() switches the GPS port to the next baud
+// rate whenever it has seen no byte for ~200 ms, locked or not; during
+// auto-detection it also wants GGA frames less than 500 ms apart. So a 1 Hz
+// stream is NOT enough: the line must never be silent for 200 ms. One
+// GGA+RMC pair is 79 bytes = ~82 ms at 9600 8N1, leaving ~18 ms of silence
+// per 100 ms period, far below 200 ms even with flash-write stalls.
 #ifndef TSYNC_NMEA_PERIOD_MS
-#define TSYNC_NMEA_PERIOD_MS 200
+#define TSYNC_NMEA_PERIOD_MS 100
 #endif
 
 // ----------------------------------------------------------- CRSF output ----
@@ -68,14 +76,17 @@
 #define TSYNC_NTP_TIMEOUT_S 15
 #endif
 // If a sync attempt fails, try again this much later, at most this often.
+// Defaults keep ALL Wi-Fi activity within ~2.5 minutes of power-up (attempt
+// 1 at 0-40 s, attempt 2 at ~100-140 s), i.e. before you normally fly.
 #ifndef TSYNC_RETRY_INTERVAL_S
-#define TSYNC_RETRY_INTERVAL_S 600
+#define TSYNC_RETRY_INTERVAL_S 60
 #endif
 #ifndef TSYNC_MAX_ATTEMPTS
-#define TSYNC_MAX_ATTEMPTS 3
+#define TSYNC_MAX_ATTEMPTS 2
 #endif
 // Re-sync every N hours while powered (0 = never; the ESP32's own clock
 // drifts far less than a second per hour, so one sync per power-up is plenty).
+// WARNING: a re-sync switches Wi-Fi on at an arbitrary moment, maybe mid-flight.
 #ifndef TSYNC_RESYNC_HOURS
 #define TSYNC_RESYNC_HOURS 0
 #endif

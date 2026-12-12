@@ -12,7 +12,7 @@ sensor. When *Adjust RTC* is on, that sensor calls `rtcAdjust()`, the same funct
 `UNIT_DATETIME`). The ESP32 sits in the back module bay and pretends to be a CRSF module that only ever reports the
 time.
 
-Frame (13 bytes, UTC; the radio adds its *Timezone*):
+Frame (13 bytes, UTC; the radio adds its *Time zone*):
 
 ```
 EA 0B 03  YY YY  MM  DD  hh  mm  ss  ms ms  CRC
@@ -38,23 +38,29 @@ during 00:00 or 23:59 UTC.
   module with an external Ghost module (✅ `areModulesConflicting()` in
   [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp)).
 - The bay's power is the raw 2S battery (6.6–8.4 V), so you need a **5 V buck converter**.
-- The S.Port line is **half-duplex**: the radio sends its channel frames on the same wire. The firmware listens,
-  and in the gap right after a complete radio frame it switches its pin to output, sends 13 bytes (about 0.33 ms at
-  400 kbaud) and switches back to input.
+- The S.Port line is **half-duplex and inverted** (idle low): the radio sends its channel frames on the same wire.
+  On the STM32H7, EdgeTX's "normal" CRSF polarity turns the USART's own pin inversion on, and it enables a
+  pull-down ([`hal/module_port.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/hal/module_port.cpp),
+  [`boards/generic_stm32/module_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/module_ports.cpp)
+  `_sport_set_inverted`, [`stm32_usart_driver.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/common/arm/stm32/stm32_usart_driver.cpp)).
+  The firmware therefore runs its pin inverted with a weak pull-down. It listens, and in the gap right after a
+  complete radio frame it switches its pin to output, sends 13 bytes (about 0.33 ms at 400 kbaud) and switches back
+  to input.
+- At 400 kbaud EdgeTX sends a channel frame every **4 ms** (`CROSSFIRE_FRAME_PERIODS` in
+  [`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h)). A
+  26-byte frame takes about 0.65 ms, which leaves a gap of about 3.3 ms. The firmware polls once per millisecond,
+  so its reply should fit in that gap. If a reply ever collides with a radio frame, the radio drops it (bad CRC) and
+  the next attempt comes 0.5 s later.
 
 ## What is uncertain
 
 - ❓ **Bay pin order** on the MK3. Measure: GND, VBAT (only live with an external module type set, 🟡) and the S.Port
   pin (idles at a logic level, and shows the radio's CRSF frames on a scope).
 - ❓ Whether the bay signal is the bare PA9 pin or passes through a resistor or buffer.
-- 🟡 EdgeTX configures PA9 with an internal **pull-down** in this mode (normal polarity, one-wire, STM32H7 code path).
-  While listening, the firmware enables the ESP32's weak internal **pull-up** so the line idles high, as a UART line
-  should. If the bay pin really is the bare MCU pin with only that pull-down, the idle level is set by two weak
-  resistors fighting each other. Check it with a scope or logic analyser before trusting this route.
-- ❓ The CRSF frame period that EdgeTX uses with no real module answering, and so how large the reply gap is. The
-  firmware polls once per millisecond. If its replies collide with radio frames, the radio just drops them (bad CRC)
-  and the next attempt comes 0.5 s later.
-- ❓ Baud rate: EdgeTX's default for an external CRSF module is 400 000 (index 1 of `CROSSFIRE_BAUDRATES` when the
+- ❓ Whether the MK3 has a board-level inverter or buffer on the bay pin. The firmware's pin definitions show none, so
+  the bay should carry the inverted, idle-low signal described above. Check with a scope or logic analyser: idle
+  low, with active-high pulses during the radio's frames.
+- 🟡 Baud rate: EdgeTX's default for an external CRSF module is 400 000 (index 1 of `CROSSFIRE_BAUDRATES` when the
   port supports it). Set the model's external module baud rate to **400K**, or rebuild with `-DTSYNC_CRSF_BAUD=...`.
 
 ## Wiring
@@ -68,11 +74,13 @@ during 00:00 or 23:59 UTC.
 ```
 
 Check the buck converter's output with a meter **before** connecting the ESP32. Fixed-output modules get mixed up.
+**Never plug USB into the ESP32 while the buck feeds it:** the board's 5V pad is its USB VBUS (see
+[electrical.md §1.5](electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 
 ## Radio setup (dedicated "Clock sync" model)
 
 1. Create a new model. *Internal RF*: off (or leave it; it doesn't matter). *External RF*: **CRSF**, baud **400K**.
-2. *SYS → Radio Setup → GPS*: **Adjust RTC = ON**, and set your *Timezone*.
+2. *SYS → Radio Setup → GPS*: **Adjust RTC = ON**, and set your *Time zone*.
 3. Power on the ESP32 (it gets power from the bay once the external module is enabled), wait for NTP, then
    *Telemetry → Discover new sensors* until a GPS date/time sensor appears. Stop discovery.
 4. From now on: select this model for about 2 minutes whenever you want the clock fixed. Remember that `rtcAdjust`

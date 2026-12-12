@@ -80,3 +80,96 @@ inline RadioAdjust radioAdjustFromRmc(const ParsedNmea& p) {
   r.accepted = !(r.year == 0 || (r.hour == 0 && r.min == 0) || (r.hour == 23 && r.min == 59));
   return r;
 }
+
+// Byte-stream model of the EdgeTX v2.12 NMEA receiver (gps_nmea.cpp), written
+// from its observable behaviour: '$' restarts a sentence (but does not clear a
+// pending checksum state); ',' and '*' end a field, ',' is part of the parity
+// and '*' starts the checksum field; CR or LF ends the sentence and, if a
+// checksum was given and matches, a GGA counts as a valid frame (the only
+// kind that drives auto-baud lock) and copies the fix flag to the radio's
+// GPS state, while an RMC with fix calls rtcAdjust(). The fix flag is shared
+// between GGA (quality > '0') and RMC (status 'A') while parsing, exactly as
+// in EdgeTX. Fields are truncated to 15 characters.
+struct EdgeTxNmeaStream {
+  // Observable results
+  int validGgaFrames = 0;      // what gpsNewFrameNMEA() reports as frameOK
+  int checksumErrors = 0;
+  int radioFix = 0;            // gpsData.fix as the radio would show it
+  int rtcAdjustCalls = 0;
+  int lastYear = 0, lastMon = 0, lastDay = 0, lastHour = 0, lastMin = 0, lastSec = 0;
+
+  // Parser state
+  int param = 0, offset = 0;
+  unsigned char parity = 0;
+  bool checksumParam = false;
+  int frame = 0;  // 0 none, 1 GGA, 2 RMC
+  char field[16] = {0};
+  int msgFix = 0;
+  unsigned long msgTime = 0, msgDate = 0;
+
+  static unsigned long intPart(const char* s) {
+    unsigned long v = 0;
+    for (; *s && *s != '.'; ++s)
+      if (*s >= '0' && *s <= '9') v = v * 10 + static_cast<unsigned long>(*s - '0');
+    return v;
+  }
+
+  void feed(char c) {
+    switch (c) {
+      case '$':
+        param = 0;
+        offset = 0;
+        parity = 0;
+        return;
+      case ',':
+      case '*':
+        field[offset] = 0;
+        if (param == 0) {
+          frame = 0;
+          if (field[0] == 'G' && field[2] == 'G' && field[3] == 'G' && field[4] == 'A') frame = 1;
+          else if (field[0] == 'G' && field[2] == 'R' && field[3] == 'M' && field[4] == 'C') frame = 2;
+        }
+        if (frame == 1 && param == 6) msgFix = field[0] > '0' ? 1 : 0;
+        if (frame == 2) {
+          if (param == 1) msgTime = intPart(field);
+          if (param == 2) msgFix = field[0] == 'A' ? 1 : 0;
+          if (param == 9) msgDate = intPart(field);
+        }
+        ++param;
+        offset = 0;
+        if (c == '*') checksumParam = true;
+        else parity ^= static_cast<unsigned char>(c);
+        return;
+      case '\r':
+      case '\n':
+        if (checksumParam) {
+          const int hi = hexVal(field[0]), lo = hexVal(field[1]);
+          if (hi >= 0 && lo >= 0 && (hi << 4 | lo) == parity) {
+            if (frame == 1) {
+              ++validGgaFrames;
+              radioFix = msgFix;
+            } else if (frame == 2 && msgFix) {
+              ++rtcAdjustCalls;
+              lastYear = static_cast<int>(msgDate % 100) + 2000;
+              lastMon = static_cast<int>((msgDate / 100) % 100);
+              lastDay = static_cast<int>(msgDate / 10000);
+              lastSec = static_cast<int>(msgTime % 100);
+              lastMin = static_cast<int>((msgTime / 100) % 100);
+              lastHour = static_cast<int>(msgTime / 10000);
+            }
+          } else {
+            ++checksumErrors;
+          }
+        }
+        checksumParam = false;
+        return;
+      default:
+        if (offset < 15) field[offset++] = c;
+        if (!checksumParam) parity ^= static_cast<unsigned char>(c);
+        return;
+    }
+  }
+  void feed(const char* s) {
+    while (*s) feed(*s++);
+  }
+};

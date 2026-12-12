@@ -105,20 +105,26 @@ void nmeaTask(void*) {
 
 // ------------------------------------------------------------- CRSF task --
 #if defined(TSYNC_MODE_CRSF)
-// One wire, half duplex. Normally the pin is an input routed to UART1 RX.
-// Right after a complete frame from the radio, we briefly route UART1 TX to
-// the same pin, send our 13-byte frame, and release the pin again.
+// One wire, half duplex, INVERTED. EdgeTX v2.12 on STM32H7 opens the bay's
+// S.Port USART for CRSF with polarity "normal", which on H7 means the USART's
+// own pin inversion is ON (boards/generic_stm32/module_ports.cpp
+// _sport_set_inverted), and it pulls the line down: idle = LOW. We mirror
+// that: UART1 runs inverted, and the pin has a weak pull-down while listening.
+// Normally the pin is an input routed to UART1 RX. Right after a complete
+// frame from the radio, we route UART1 TX to the same pin, send our 13-byte
+// frame, and release the pin again. Ordering avoids glitches: the signal is
+// connected before the output driver is enabled, and the driver is disabled
+// before the signal is disconnected (the inverted UART idles low, the same
+// level as the pull-down, so a hand-over at idle produces no edge).
 void crsfPinToTx() {
+  esp_rom_gpio_connect_out_signal(TSYNC_TX_PIN, U1TXD_OUT_IDX, true /* invert */, false);
   gpio_set_direction(static_cast<gpio_num_t>(TSYNC_TX_PIN), GPIO_MODE_INPUT_OUTPUT);
-  esp_rom_gpio_connect_out_signal(TSYNC_TX_PIN, U1TXD_OUT_IDX, false, false);
 }
 
 void crsfPinToRx() {
-  esp_rom_gpio_connect_out_signal(TSYNC_TX_PIN, SIG_GPIO_OUT_IDX, false, false);
   gpio_set_direction(static_cast<gpio_num_t>(TSYNC_TX_PIN), GPIO_MODE_INPUT);
-  // Weak (~45 kOhm) pull-up so the line idles high like a UART line should.
-  gpio_set_pull_mode(static_cast<gpio_num_t>(TSYNC_TX_PIN), GPIO_PULLUP_ONLY);
-  esp_rom_gpio_connect_in_signal(TSYNC_TX_PIN, U1RXD_IN_IDX, false);
+  gpio_set_pull_mode(static_cast<gpio_num_t>(TSYNC_TX_PIN), GPIO_PULLDOWN_ONLY);
+  esp_rom_gpio_connect_in_signal(TSYNC_TX_PIN, U1RXD_IN_IDX, true /* invert */);
 }
 
 void crsfTask(void*) {
@@ -140,8 +146,10 @@ void crsfTask(void*) {
         RadioSerial.write(frame, sizeof frame);
         RadioSerial.flush();  // waits until the last stop bit has left
         crsfPinToRx();
-        // Our own bytes were echoed into RX; drop them and resync.
-        delayMicroseconds(30);
+        // Our own bytes were echoed into RX. The UART hands bytes over only
+        // after ~2 idle symbols (50 us at 400k): wait well past that, then
+        // drop them and resync.
+        delayMicroseconds(200);
         while (RadioSerial.available() > 0) RadioSerial.read();
         scanner.reset();
         lastSentMs = now;
@@ -265,19 +273,39 @@ void wifiStep(uint32_t now) {
 }
 
 // ------------------------------------------------------------ setup portal --
-// Returns true if the user asked for the portal: BOOT held at power-up, or
-// TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row.
+// Returns true if the user asked for the portal: BOOT pressed during the
+// first TSYNC_BOOT_BUTTON_WINDOW_MS after power-up (not held AT power-up:
+// GPIO9 is a strapping pin and holding it at reset enters the ROM
+// bootloader), or TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row.
+// The NMEA/CRSF output already runs in its own task, so waiting here is fine.
 bool portalRequested(Preferences& prefs) {
-  pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
-  bool button = true;
-  for (int i = 0; i < 20 && button; ++i) {  // held for ~200 ms
-    button = digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW;
-    delay(10);
-  }
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
   const uint8_t boots = trig.onBoot(prefs.getUChar("boots", 0));
   const bool cycles = trig.shouldOpenPortal(boots);
   prefs.putUChar("boots", cycles ? 0 : boots);
+
+  bool button = false;
+  if (!cycles) {
+    pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
+    uint32_t heldSince = 0;
+    const uint32_t start = millis();
+    while (!button && millis() - start < TSYNC_BOOT_BUTTON_WINDOW_MS) {
+      const uint32_t now = millis();
+      if (digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW) {
+        if (heldSince == 0) heldSince = now | 1;
+        button = now - heldSince >= 100;  // debounce: held 100 ms
+      } else {
+        heldSince = 0;
+      }
+#if TSYNC_LED_PIN >= 0
+      ledWrite((now / 60) % 2);  // flicker: "press BOOT now for the portal"
+#endif
+      delay(10);
+    }
+#if TSYNC_LED_PIN >= 0
+    ledWrite(false);
+#endif
+  }
   LOG("[boot] quick boots: %u/%u, button: %d\n", boots, trig.threshold(), button);
   return button || cycles;
 }
@@ -318,6 +346,8 @@ void setup() {
   // Start the radio-side output first: from now on the radio sees a steady
   // stream (status V until NTP has synced), which keeps its GPS port locked.
 #if defined(TSYNC_MODE_CRSF)
+  // The pin is driven through the GPIO matrix with explicit inversion
+  // (crsfPinToTx/crsfPinToRx), so the UART itself runs non-inverted.
   RadioSerial.begin(TSYNC_CRSF_BAUD, SERIAL_8N1, TSYNC_TX_PIN, -1);
   crsfPinToRx();
   xTaskCreate(crsfTask, "crsf", 3072, nullptr, 3, nullptr);

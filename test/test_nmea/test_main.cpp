@@ -164,6 +164,60 @@ static void test_centiseconds_truncate() {
   TEST_ASSERT_EQUAL_STRING("000000.00", parseLikeEdgeTx(buf).fields[1].c_str());
 }
 
+// Stream test: feed many GGA+RMC pairs, byte by byte, into the EdgeTX model.
+static void test_stream_through_edgetx_model() {
+  EdgeTxNmeaStream radio;
+  char buf[kNmeaMaxSentence];
+  const int64_t t0 = 1781000000;  // 2026-06-09, mid-day UTC
+  // First 20 pairs before NTP sync (V), then 50 synced pairs (A), 10 Hz.
+  for (int i = 0; i < 70; ++i) {
+    const UtcTime t = utcFromUnix(t0 + i / 10, static_cast<uint16_t>((i % 10) * 100));
+    const bool synced = i >= 20;
+    buildGga(buf, sizeof buf, t);
+    radio.feed(buf);
+    buildRmc(buf, sizeof buf, t, decideStatus(synced, t));
+    radio.feed(buf);
+    TEST_ASSERT_EQUAL(0, radio.radioFix);  // never a (fake) GPS fix on screen
+  }
+  TEST_ASSERT_EQUAL(0, radio.checksumErrors);
+  TEST_ASSERT_EQUAL(70, radio.validGgaFrames);  // every GGA counts toward the baud lock
+  TEST_ASSERT_EQUAL(50, radio.rtcAdjustCalls);  // only the synced RMCs reach rtcAdjust
+  const UtcTime last = utcFromUnix(t0 + 69 / 10);
+  TEST_ASSERT_EQUAL(last.year, radio.lastYear);
+  TEST_ASSERT_EQUAL(last.month, radio.lastMon);
+  TEST_ASSERT_EQUAL(last.day, radio.lastDay);
+  TEST_ASSERT_EQUAL(last.hour, radio.lastHour);
+  TEST_ASSERT_EQUAL(last.minute, radio.lastMin);
+  TEST_ASSERT_EQUAL(last.second, radio.lastSec);
+}
+
+// Garbage on the line (e.g. the ESP32 ROM boot log at another baud rate)
+// must not stop the next sentences from being understood.
+static void test_stream_recovers_after_noise() {
+  EdgeTxNmeaStream radio;
+  radio.feed("\x13\xF0garbage*ZZ\r\nESP-ROM:esp32c3\r\n$GPG*1\n");
+  char buf[kNmeaMaxSentence];
+  const UtcTime t = utcFromUnix(1781000000);
+  buildGga(buf, sizeof buf, t);
+  radio.feed(buf);
+  buildRmc(buf, sizeof buf, t, FixStatus::Active);
+  radio.feed(buf);
+  TEST_ASSERT_EQUAL(1, radio.validGgaFrames);
+  TEST_ASSERT_EQUAL(1, radio.rtcAdjustCalls);
+}
+
+// Timing budget at 9600 8N1 (10 bits per byte): the longest GGA+RMC pair must
+// fit in the 100 ms period with room to spare, so the line is never silent for
+// 200 ms (EdgeTX's baud-hop timeout) and is not saturated either.
+static void test_pair_fits_10hz_at_9600() {
+  char buf[kNmeaMaxSentence];
+  const UtcTime t = T(2099, 12, 28, 23, 58, 59, 990);
+  const size_t pair = buildGga(buf, sizeof buf, t) + buildRmc(buf, sizeof buf, t, FixStatus::Active);
+  TEST_ASSERT_EQUAL(79u, pair);
+  const double ms = pair * 10.0 * 1000.0 / 9600.0;
+  TEST_ASSERT_TRUE(ms < 90.0);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_checksum_reference_sentence);
@@ -178,5 +232,8 @@ int main(int, char**) {
   RUN_TEST(test_every_sentence_fits_nmea_limit_and_edgetx_buffers);
   RUN_TEST(test_builders_reject_bad_input);
   RUN_TEST(test_centiseconds_truncate);
+  RUN_TEST(test_stream_through_edgetx_model);
+  RUN_TEST(test_stream_recovers_after_noise);
+  RUN_TEST(test_pair_fits_10hz_at_9600);
   return UNITY_END();
 }

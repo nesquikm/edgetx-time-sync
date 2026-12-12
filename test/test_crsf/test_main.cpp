@@ -96,6 +96,26 @@ static void test_scanner_resyncs_after_noise_and_bad_crc() {
   TEST_ASSERT_EQUAL_HEX8(kCrsfTypeGpsTime, sc.lastType());
 }
 
+// EdgeTX's acceptance rules for a received CRSF chunk (pulses/crossfire.cpp
+// _validHdr / _lenIsSane / _checkFrameCRC, TELEMETRY_RX_PACKET_SIZE = 128).
+static void test_gps_time_frame_passes_edgetx_checks() {
+  uint8_t f[kCrsfGpsTimeFrameLen];
+  buildCrsfGpsTime(f, sizeof f, utcFromUnix(1781000000));
+  TEST_ASSERT_TRUE(f[0] == 0xEA || f[0] == 0xC8);
+  const unsigned pktLen = f[1] + 2u;
+  TEST_ASSERT_TRUE(pktLen > 2 && pktLen < 128 - 1);
+  TEST_ASSERT_EQUAL(sizeof f, pktLen);
+  TEST_ASSERT_EQUAL_HEX8(crsfCrc8(&f[2], f[1] - 1), f[f[1] + 1]);
+  // Payload decodes to the same calendar time the radio would use.
+  const UtcTime t = utcFromUnix(1781000000);
+  TEST_ASSERT_EQUAL(t.year, (f[3] << 8) | f[4]);
+  TEST_ASSERT_EQUAL(t.month, f[5]);
+  TEST_ASSERT_EQUAL(t.day, f[6]);
+  TEST_ASSERT_EQUAL(t.hour, f[7]);
+  TEST_ASSERT_EQUAL(t.minute, f[8]);
+  TEST_ASSERT_EQUAL(t.second, f[9]);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc8_check_value);
@@ -104,5 +124,6 @@ int main(int, char**) {
   RUN_TEST(test_gps_time_frame_rejects);
   RUN_TEST(test_scanner_finds_frame_end);
   RUN_TEST(test_scanner_resyncs_after_noise_and_bad_crc);
+  RUN_TEST(test_gps_time_frame_passes_edgetx_checks);
   return UNITY_END();
 }
