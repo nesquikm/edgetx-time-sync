@@ -13,15 +13,16 @@ This page is the **specification**. Three implementations follow it and are test
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), glue in `src/main.cpp` | `test/test_lua_link` (native) |
 | Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
-| Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero, the Companion simulator) | `tools/lua_link.py --self-test`, `test/python/` |
+| Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero, the Companion simulator via its Tools → Serial Ports menu) | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
 
-- AUX2 in EdgeTX mode **LUA**: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's fixed default for LUA
-  ports; the script never changes it).
+- AUX2 in EdgeTX mode **LUA**: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's default for LUA ports,
+  `LUA_DEFAULT_BAUDRATE`; a script could change it with `setSerialBaudrate()`, and this one never does).
 - The ESP32 uses its **UART0**, routed through the GPIO matrix to RX = GPIO20 (XIAO `D7`) and TX = GPIO6 (XIAO `D4`)
-  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to AUX2: GND; ESP32 TX → 1 kΩ →
-  radio RX; radio TX → small-signal Schottky (band towards the radio) → ESP32 RX. **Never AUX2's 5V.** The diode
+  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to AUX2 (a 5-pin header: GND, 5V,
+  RX, TX, CS): GND; ESP32 TX → 1 kΩ → radio RX; radio TX → 1 kΩ → small-signal Schottky (band towards the radio) →
+  ESP32 RX. **Never AUX2's 5V or CS.** The diode
   stops the radio's idle-high TX from back-powering an unpowered ESP32; the internal pull-up on RX makes the high
   level, so an unconnected RX idles high and reads nothing.
 - The link is **optional**: with nothing wired, the firmware behaves as before. It only ever speaks in reply to a
@@ -50,7 +51,8 @@ Why these choices:
 - **LF only.** EdgeTX's `serialRead()` returns at the first `\n` *or* `\r` (`lua/api_general.cpp`); a CR would split
   a line in two. Receivers treat a CR like an LF (an empty line is ignored), senders never send one.
 - **Replies ≤ 200 bytes, one request at a time.** The AUX2 receive buffer on the radio is a 512-byte ring with no
-  overflow detection, and it fills even while no script reads it. The ESP32 never sends anything unasked, so at most
+  overflow detection (filled by circular DMA: more than 512 unread bytes are silently overwritten,
+  [electrical.md §3.1](electrical.md#31-what-the-radio-offers)), and it fills even while no script reads it. The ESP32 never sends anything unasked, so at most
   one reply is ever in flight; lists are read one entry per request.
 - **CRC-16, not CRC-32.** EdgeTX 2.12 runs Lua 5.3 with 32-bit integers and single-precision floats
   (`LUA_32BITS`); a 16-bit CRC needs no sign or precision tricks there.
