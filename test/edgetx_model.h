@@ -2,10 +2,10 @@
 // Written from the behaviour of radio/src/gps_nmea.cpp and rtc.cpp (not
 // copied): checksum = XOR of the characters between '$' and '*', compared
 // against two UPPERCASE hex digits; the sentence type is recognised from
-// characters 0 and 2..4 of the first field ("G?GGA" / "G?RMC"); each field
-// must fit a 15-byte buffer (at most 14 characters plus NUL); RMC time is field 1, status field 2, date field 9;
+// characters 0 and 2..4 of the first field ("G?GGA" / "G?RMC"); fields go
+// into a `char string[15]`; RMC time is field 1, status field 2, date field 9;
 // GGA fix quality is field 6. rtcAdjust() gets year = 2000 + yy and skips the
-// minutes 00:00 and 23:59.
+// minutes 00:00 and 23:59. Line numbers below are gps_nmea.cpp at v2.12.6.
 //
 // parseLikeEdgeTx() is deliberately STRICTER than EdgeTX v2.12.6
 // gps_nmea.cpp gpsNewFrameNMEA(), which:
@@ -14,13 +14,17 @@
 //  - checks only characters 0 and 2..4 of the sentence id, not its length
 //    (the model wants exactly 5);
 //  - decodes checksum digits with no range check (the model rejects non-hex);
-//  - silently truncates a field to its 15-byte buffer (the model rejects a
-//    field over 14 characters).
+//  - keeps up to 15 characters of a field in `static char string[15]`
+//    (line 140; lines 294-295: `if (offset < 15) string[offset++] = c;`) and
+//    then writes the NUL at string[offset] (line 151), i.e. string[15], one
+//    past the array: a 15-character field is taken (with that out-of-bounds
+//    write), a longer one is truncated to 15 (same write). The model rejects
+//    any field over 14 characters. Our longest field is 9 ("hhmmss.ss").
 // radioAdjustFromRmc() also ignores the g_eeGeneral.adjustRTC gate
 // (gps_nmea.cpp: `if (g_eeGeneral.adjustRTC && gps_Msg.fix)`): it models a
 // radio with "Adjust RTC" ON, the setting the README requires.
-// Why that is safe: every difference makes the model reject what EdgeTX would
-// take, so "the model accepts" implies "EdgeTX accepts". A test that expects
+// Why that is safe: every difference above makes the model reject what EdgeTX
+// would take, so "the model accepts" implies "EdgeTX accepts". A test that expects
 // the radio to ignore a sentence first asserts that the model parsed it
 // (p.ok) and then relies on the status / skip-minute rules, which are mirrored
 // exactly; so strictness can't make such a test pass falsely either.
@@ -63,7 +67,7 @@ inline ParsedNmea parseLikeEdgeTx(const char* s) {
   while (true) {
     size_t comma = body.find(',', start);
     std::string f = body.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-    if (f.size() > 14) return p;  // would overflow EdgeTX's 15-byte field buffer
+    if (f.size() > 14) return p;  // EdgeTX's NUL would land past string[15] (see top)
     p.fields.push_back(f);
     if (comma == std::string::npos) break;
     start = comma + 1;
@@ -89,7 +93,9 @@ inline RadioAdjust radioAdjustFromRmc(const ParsedNmea& p) {
   RadioAdjust r;
   if (!p.ok || strcmp(p.type, "RMC") != 0 || p.fields.size() < 10) return r;
   if (p.fields[2].empty() || p.fields[2][0] != 'A') return r;
-  const long t = strtol(p.fields[1].c_str(), nullptr, 10);  // integer part only
+  // Integer part only. strtol is more lenient than EdgeTX's grab_fields
+  // (gps_nmea.cpp lines 99-118), see EdgeTxNmeaStream::intPart below.
+  const long t = strtol(p.fields[1].c_str(), nullptr, 10);
   const long d = strtol(p.fields[9].c_str(), nullptr, 10);
   r.called = true;
   r.year = static_cast<int>(d % 100) + 2000;
@@ -110,7 +116,9 @@ inline RadioAdjust radioAdjustFromRmc(const ParsedNmea& p) {
 // kind that drives auto-baud lock) and copies the fix flag to the radio's
 // GPS state, while an RMC with fix calls rtcAdjust(). The fix flag is shared
 // between GGA (quality > '0') and RMC (status 'A') while parsing, exactly as
-// in EdgeTX. Fields are truncated to 15 characters.
+// in EdgeTX. Fields are truncated to 15 characters; the buffer here is 16
+// bytes so the NUL after a 15-character field stays in bounds (EdgeTX's
+// string[15] does not, see top).
 struct EdgeTxNmeaStream {
   // Observable results
   int validGgaFrames = 0;      // what gpsNewFrameNMEA() reports as frameOK
@@ -128,6 +136,12 @@ struct EdgeTxNmeaStream {
   int msgFix = 0;
   unsigned long msgTime = 0, msgDate = 0;
 
+  // grab_fields(s, 0) in EdgeTX (lines 99-118) multiplies by 10 for EVERY
+  // character before the '.', digit or not, and returns 0 once the index
+  // reaches 15; this skips non-digits and has no length limit (strtol above
+  // stops at the first non-digit). They agree on what we send: time and date
+  // fields are only digits plus at most one '.', at most 9 characters
+  // (test_nmea checks the exact text), so the difference is unreachable.
   static unsigned long intPart(const char* s) {
     unsigned long v = 0;
     for (; *s && *s != '.'; ++s)

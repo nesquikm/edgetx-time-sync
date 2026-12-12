@@ -160,6 +160,11 @@ Result run(const Scenario& sc) {
         b = static_cast<uint8_t>(junk.next());
         if (b == 0xB5) b = 0xB4;
       }
+      // On overflow this drops the NEWEST bytes. The MK3's AUX ports read
+      // through RX DMA (v2.12.6 targets/tx16smk3/hal.h lines 563, 577) in
+      // LL_DMA_MODE_CIRCULAR (stm32_usart_driver.cpp line 347), which
+      // overwrites the OLDEST unread ones instead. Harmless here: no scenario
+      // comes near a full buffer (asserted at the end of run()).
       if (rx.size() < radio::kRxBufferBytes) rx.push_back(b);
       else ++r.overflowBytes;
     }
@@ -185,6 +190,7 @@ Result run(const Scenario& sc) {
     nowMs += sc.pollMinMs + static_cast<int>(rng.next() % static_cast<uint32_t>(sc.pollMaxMs - sc.pollMinMs + 1));
     if (rng.next() % static_cast<uint32_t>(sc.stallOneIn) == 0) nowMs += sc.stallMs;
   }
+  TEST_ASSERT_EQUAL_MESSAGE(0, r.overflowBytes, "RX buffer overflow: drop policy differs from the radio");
   r.nmeaAtEnd = port.mode() == radio::GpsPort::Mode::Nmea;
   r.validGga = port.validGga();
   r.errorAtEndMs = (r.rtc.localBaseMs + prevMs) - (sc.utcAtBootMs + prevMs + tzMs);
