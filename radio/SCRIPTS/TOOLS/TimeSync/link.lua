@@ -19,6 +19,7 @@ M.MAX_REPLY_LINE = 200   -- bytes, LF included
 M.MAX_REQUEST_FIELDS = 4
 M.MAX_REPLY_FIELDS = 12
 M.MAX_FIELD = 128
+M.MAX_DATA_FIELD = 208   -- UDATA's data field (its 2nd), spec §7.2: base64 of a 156-byte chunk
 M.TIMEOUT = 100          -- ticks of 10 ms: 1 s
 M.MAX_TRIES = 3          -- sends of the same line before giving up
 M.RATE_DELAY = 100       -- ER RATE: re-send after 1 s
@@ -51,11 +52,11 @@ end
 -- ---------------------------------------------------------------------------------------------
 -- Fields
 
--- A field: 1..128 bytes of 0x21..0x7E except '*'.
-function M.is_field(f)
+-- A field: 1..max (default 128) bytes of 0x21..0x7E except '*'.
+function M.is_field(f, max)
   if type(f) ~= "string" then return false end
   local n = #f
-  if n < 1 or n > M.MAX_FIELD then return false end
+  if n < 1 or n > (max or M.MAX_FIELD) then return false end
   for i = 1, n do
     local b = byte(f, i)
     if b < 0x21 or b > 0x7E or b == 0x2A then return false end
@@ -114,6 +115,12 @@ function M.dec_int(f, lo, hi)
   return v
 end
 
+-- The longest field i (1-based) of request cmd may be: only UDATA's data field is longer.
+function M.field_max(cmd, i)
+  if cmd == "UDATA" and i == 2 then return M.MAX_DATA_FIELD end
+  return M.MAX_FIELD
+end
+
 local function is_hex4(s)
   return #s == 4 and match(s, "^[0-9A-F][0-9A-F][0-9A-F][0-9A-F]$") ~= nil
 end
@@ -135,7 +142,7 @@ function M.encode_request(id, cmd, fields)
   if #fields > M.MAX_REQUEST_FIELDS then return nil, "fields" end
   local tokens = { cmd }
   for i = 1, #fields do
-    if not M.is_field(fields[i]) then return nil, "field" end
+    if not M.is_field(fields[i], M.field_max(cmd, i)) then return nil, "field" end
     tokens[i + 1] = fields[i]
   end
   local line = M.encode_frame(id, tokens)
@@ -191,7 +198,7 @@ function M.parse(line, kind)
   if #tokens - 3 > maxfields then return nil, "fields" end
   local fields = {}
   for i = 4, #tokens do
-    if not M.is_field(tokens[i]) then return nil, "field" end
+    if not M.is_field(tokens[i], M.field_max(word, i - 3)) then return nil, "field" end -- word OK/ER: 128
     fields[#fields + 1] = tokens[i]
   end
   return { id = tonumber(tokens[2], 16), word = word, fields = fields }
@@ -254,6 +261,16 @@ local SCHEMA = {
   PPWCLR = { {} },
   WIPE = { {} },
   PORTAL = { {} }, -- PORTAL OPEN -> OK; the ESP32 then opens its setup portal
+  -- firmware update (spec §7.2)
+  UINFO = { {
+    { "fw", T.field }, { "board", enum("XIAO", "SUPERMINI", "OTHER") }, { "variant", enum("NMEA", "CRSF") },
+    { "max", T.uint }, { "boot", enum("NEW", "RB", "-") }, { "sess", enum("IDLE", "RECV", "READY") },
+  } },
+  UBEGIN = { { { "chunk", T.uint }, { "count", T.uint } } },
+  UDATA = { { { "next", T.uint } } },
+  UEND = { {} },
+  UAPPLY = { {} },
+  UABORT = { {} },
 }
 M.COMMANDS = SCHEMA
 

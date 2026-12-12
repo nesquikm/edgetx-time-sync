@@ -211,6 +211,49 @@ eq(L.decode("NET", L.encode_frame(8, { "ER", "R1" })), nil, "ER code must be let
 eq(L.decode("NET", L.encode_frame(8, { "ER", "RANGE", "a", "b" })), nil, "ER takes <= 2 fields")
 eq(L.decode("NOSUCHCMD", L.encode_frame(8, { "OK" })), nil, "unknown command not decoded")
 
+-- UDATA's data field (its 2nd) may be 1..208 bytes; every other field stays <= 128 (spec §2, §7.2)
+do
+  local d208, d209 = string.rep("A", 208), string.rep("A", 209)
+  local l = L.encode_request(1, "UDATA", { "5993", d208 })
+  eq(l and #l, 234, "UDATA: the longest line is 234 bytes")
+  check(L.parse(l or "", "request") ~= nil, "UDATA: 208-byte data field parses")
+  eq(L.encode_request(1, "UDATA", { "5993", d209 }), nil, "UDATA: 209-byte data field refused")
+  eq(L.parse(L.encode_frame(1, { "UDATA", "0", d209 }), "request"), nil, "UDATA: 209 refused by the parser")
+  eq(L.encode_request(1, "UDATA", { d208, "0" }), nil, "UDATA: only the 2nd field is long")
+  eq(L.parse(L.encode_frame(1, { "UDATA", string.rep("1", 129), "0" }), "request"), nil,
+    "UDATA: a 129-byte 1st field refused by the parser")
+  eq(L.encode_request(1, "UDATA", { "0", "A", d208 }), nil, "UDATA: a long 3rd field refused")
+  eq(L.parse(L.encode_frame(1, { "UDATA", "0", "A", string.rep("B", 129) }), "request"), nil,
+    "UDATA: a long 3rd field refused by the parser")
+  eq(L.encode_request(1, "UBEGIN", { "1000", string.rep("A", 129) }), nil, "UBEGIN: 2nd field stays <= 128")
+  eq(L.parse(L.encode_frame(1, { "UBEGIN", "1000", string.rep("A", 129) }), "request"), nil,
+    "UBEGIN: 129-byte 2nd field refused by the parser")
+  check(L.encode_request(1, "UBEGIN", { "1000", string.rep("A", 128) }) ~= nil, "UBEGIN: 128 ok")
+  eq(L.parse_reply(L.encode_frame(1, { "OK", "1", string.rep("A", 129) })), nil, "replies: fields stay <= 128")
+  eq(L.field_max("UDATA", 2), 208, "field_max UDATA 2")
+  eq(L.field_max("UDATA", 1), 128, "field_max UDATA 1")
+  eq(L.field_max("UDATA", 3), 128, "field_max UDATA 3")
+  eq(L.field_max("ADD", 2), 128, "field_max ADD 2")
+  eq(L.is_field(d208), false, "is_field default max 128")
+  eq(L.is_field(d208, 208), true, "is_field max 208")
+  eq(L.is_field(d209, 208), false, "is_field 209 > 208")
+end
+-- update replies: every shape, ER for each update command, CRSF variant
+do
+  local u = L.decode("UINFO", L.encode_frame(5, { "OK", "2.0.0", "XIAO", "CRSF", "1310720", "-", "IDLE" }))
+  eq(u and u.variant, "CRSF", "UINFO: variant CRSF decodes")
+  eq(L.decode("UINFO", L.encode_frame(5, { "OK", "2.0.0", "XIAO", "NMEA", "1310720", "-", "idle" })), nil,
+    "UINFO: lowercase sess refused")
+  for _, cmd in ipairs({ "UINFO", "UBEGIN", "UDATA", "UEND", "UAPPLY", "UABORT" }) do
+    check(L.COMMANDS[cmd] ~= nil, "schema for " .. cmd)
+    local e = L.decode(cmd, L.encode_frame(6, { "ER", "NOSESS" }))
+    eq(e and e.err, "NOSESS", "ER decodes for " .. cmd)
+  end
+  eq(L.decode("UEND", L.encode_frame(6, { "OK" })).ok, "1", "UEND OK")
+  eq(L.decode("UBEGIN", L.encode_frame(6, { "OK", "156", "-1" })), nil, "UBEGIN: negative count refused")
+  eq(L.decode("UDATA", L.encode_frame(6, { "ER", "GAP", "12" })).detail, "12", "GAP detail")
+end
+
 -- civil time
 eq(L.fmt_utc(0), "1970-01-01 00:00:00", "epoch")
 eq(L.fmt_utc(1765000000), "2025-12-06 05:46:40", "fixture utc")
