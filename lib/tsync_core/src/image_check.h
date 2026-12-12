@@ -45,7 +45,7 @@ const char* checkWord(Check c);
 
 struct Desc {
   char board[12];                 // XIAO, SUPERMINI, OTHER
-  char variant[8];                // NMEA, CRSF
+  char variant[8];                // NMEA, CRSF, NOLINK
   char version[kMaxVersion + 1];  // 1..32 bytes of 0x21..0x7E except '*'
 };
 

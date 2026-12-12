@@ -164,6 +164,13 @@ static void test_board_and_variant() {
   TEST_ASSERT_TRUE(check(realHead(), "XIAO ", "NMEA") == Check::Board);
   TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 SUPERMINI CRSF 2"), "SUPERMINI", "CRSF", &d) == Check::Ok);
   TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 OTHER NMEA 2"), "OTHER", "NMEA") == Check::Ok);
+  // A build without the link (NOLINK) parses, and is refused by every
+  // firmware that runs the link (NMEA): it could never be confirmed.
+  TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 XIAO NOLINK 2"), "XIAO", "NMEA", &d) == Check::Variant);
+  TEST_ASSERT_EQUAL_STRING("NOLINK", d.variant);
+  TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 XIAO NOLINK 2"), "XIAO", "CRSF") == Check::Variant);
+  TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 XIAO NOLINK 2"), "XIAO", "NOLINK") == Check::Ok);  // pure function
+  TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 XIAO NMEA 2"), "XIAO", "NOLINK") == Check::Variant);
   TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 OTHER NMEA 2"), "XIAO", "NMEA") == Check::Board);
   // A bad descriptor is Desc, whatever the board: nothing to compare.
   TEST_ASSERT_TRUE(check(realHead("TSYNC-IMAGE 1 PICO NMEA 2"), "XIAO", "NMEA", &d) == Check::Desc);
@@ -192,6 +199,8 @@ static void test_desc_grammar() {
       "TSYNC-IMAGE 1 SUPERMINI CRSF 1.1.0",
       "TSYNC-IMAGE 1 OTHER NMEA !~",
       "TSYNC-IMAGE 1 SUPERMINI NMEA 12345678901234567890123456789012",  // 32: the longest version
+      "TSYNC-IMAGE 1 XIAO NOLINK 1.1.0",
+      "TSYNC-IMAGE 1 SUPERMINI NOLINK 12345678901234567890123456789012",  // 63 bytes: the longest text
   };
   for (const char* g : good) {
     Desc d;
@@ -220,6 +229,9 @@ static void test_desc_grammar() {
       "TSYNC-IMAGE 1 SUPERMINIXYZW NMEA 1",
       "TSYNC-IMAGE 1 XIAO NMEAX 1",
       "TSYNC-IMAGE 1 XIAO CRSFNMEA 1",
+      "TSYNC-IMAGE 1 XIAO NOLINKX 1",
+      "TSYNC-IMAGE 1 XIAO NOLIN 1",
+      "TSYNC-IMAGE 1 XIAO nolink 1",
       "TSYNC-IMAGE 1 XIAO NMEA 1*2",
       "TSYNC-IMAGE 1 XIAO NMEA 1\x7F",
       "TSYNC-IMAGE 1 XIAO NMEA 1\x80",

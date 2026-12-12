@@ -45,7 +45,10 @@ bool oneOf(const char* s, const char* const* list, size_t count) {
 }
 
 const char* const kBoards[] = {"XIAO", "SUPERMINI", "OTHER"};
-const char* const kVariants[] = {"NMEA", "CRSF"};
+// NOLINK: an NMEA build without the Lua link. Its descriptor parses, but no
+// firmware that runs the link has that variant, so checkHead() refuses it
+// (it could never be confirmed over the link nor update itself back).
+const char* const kVariants[] = {"NMEA", "CRSF", "NOLINK"};
 
 bool sameText(const char* a, const char* b) { return a != nullptr && b != nullptr && strcmp(a, b) == 0; }
 
@@ -92,7 +95,7 @@ bool parseDesc(const uint8_t* d, size_t len, Desc& out) {
   if (!word(d, end, &pos, r.board, sizeof r.board) || !oneOf(r.board, kBoards, 3)) return false;
   if (pos >= end || d[pos] != ' ') return false;
   ++pos;
-  if (!word(d, end, &pos, r.variant, sizeof r.variant) || !oneOf(r.variant, kVariants, 2)) return false;
+  if (!word(d, end, &pos, r.variant, sizeof r.variant) || !oneOf(r.variant, kVariants, 3)) return false;
   if (pos >= end || d[pos] != ' ') return false;
   ++pos;
   if (!word(d, end, &pos, r.version, sizeof r.version) || pos != end) return false;
