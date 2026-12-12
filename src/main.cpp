@@ -251,6 +251,42 @@ void sntpStopInLwip(void*) {
 }
 
 // ------------------------------------------------------------------ Wi-Fi --
+// The TX power cap in esp_wifi_set_max_tx_power units (0.25 dBm: 34 = 8.5 dBm).
+// The IDF accepts 8..84 (2..20 dBm) and rounds down to its own steps.
+constexpr int8_t kTxPowerCap = static_cast<int8_t>(TSYNC_WIFI_TX_POWER);
+static_assert(TSYNC_WIFI_TX_POWER >= 8 && TSYNC_WIFI_TX_POWER <= 84,
+              "TSYNC_WIFI_TX_POWER: 8..84 (0.25 dBm units, e.g. WIFI_POWER_8_5dBm = 34)");
+
+// Re-applies the cap whenever the driver starts an interface or joins a
+// network: the blob doesn't document whether a mode change, an AP config or a
+// country change (a join may bring one) resets max_tx_power. Runs in the
+// core's "arduino_events" task, which the core itself uses for driver calls
+// (esp_wifi_set_ps on STA_START), so it also covers the scans and joins that
+// WiFiManager runs blocking inside process(). Hooked only to events that
+// bring the radio up, never to the stop/disconnect events that wifiOff()
+// causes on its way to esp_wifi_deinit(). If the driver is already stopped,
+// the call just fails.
+void recapTxPower(arduino_event_id_t) { esp_wifi_set_max_tx_power(kTxPowerCap); }
+
+// Registered once, in setup(), before the first WiFi.mode() call.
+void hookTxPowerCap() {
+  for (const arduino_event_id_t e :
+       {ARDUINO_EVENT_WIFI_STA_START, ARDUINO_EVENT_WIFI_AP_START, ARDUINO_EVENT_WIFI_STA_CONNECTED}) {
+    WiFi.onEvent(recapTxPower, e);
+  }
+}
+
+// True if the driver's max TX power is at or below the cap, re-capping first
+// if it isn't; false if it can't be read or brought down.
+bool txPowerWithinCap() {
+  int8_t p = 0;
+  if (esp_wifi_get_max_tx_power(&p) != ESP_OK) return false;
+  if (p <= kTxPowerCap) return true;
+  LOG("[wifi] TX power %d (0.25 dBm) above the cap: re-capping\n", p);
+  return esp_wifi_set_max_tx_power(kTxPowerCap) == ESP_OK && esp_wifi_get_max_tx_power(&p) == ESP_OK &&
+         p <= kTxPowerCap;
+}
+
 // Caps the transmit power; false if that failed. The driver must have
 // started first: WiFi.mode() returns before it has (STA_STARTED_BIT /
 // AP_STARTED_BIT come from its start event), and until then setTxPower()
@@ -455,10 +491,21 @@ bool portalGuardHolds() {
 }
 
 #ifdef TSYNC_PORTAL_PASSWORD
+// A string literal, so that its length is known here (sizeof of a pointer
+// would make the length check below meaningless).
+static_assert(std::is_array<std::remove_reference_t<decltype(TSYNC_PORTAL_PASSWORD)>>::value,
+              "TSYNC_PORTAL_PASSWORD must be a string literal: #define TSYNC_PORTAL_PASSWORD \"...\"");
 // WiFiManager refuses to start the AP with any other length (validApPassword).
-static_assert(sizeof(TSYNC_PORTAL_PASSWORD) - 1 >= 8 && sizeof(TSYNC_PORTAL_PASSWORD) - 1 <= 63,
+static_assert(!std::is_array<std::remove_reference_t<decltype(TSYNC_PORTAL_PASSWORD)>>::value ||
+                  (sizeof(TSYNC_PORTAL_PASSWORD) - 1 >= 8 && sizeof(TSYNC_PORTAL_PASSWORD) - 1 <= 63),
               "TSYNC_PORTAL_PASSWORD must be 8-63 characters");
 #endif
+
+// The portal closes TSYNC_PORTAL_TIMEOUT_S after the last page load
+// (WiFiManager), and at the latest after twice that (runPortal), even if a
+// client keeps loading pages.
+static_assert(TSYNC_PORTAL_TIMEOUT_S >= 10 && TSYNC_PORTAL_TIMEOUT_S <= 3600, "TSYNC_PORTAL_TIMEOUT_S: 10..3600");
+constexpr uint32_t kPortalHardLimitMs = 2UL * TSYNC_PORTAL_TIMEOUT_S * 1000UL;
 
 // Runs inside WiFiManager::setupHTTPServer, after it creates the web server
 // and BEFORE it registers its own pages. The ESP32 WebServer hands a request
@@ -498,18 +545,48 @@ bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
          memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
 }
 
+// Logs the network the next boots will use. On an open portal, anyone in
+// range could have saved theirs: check this line after every portal session.
+void logSavedStation() {
+  wifi_config_t conf;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK) {
+    LOG("[portal] could not read the saved network\n");
+    return;
+  }
+  char ssid[33];
+  memcpy(ssid, conf.sta.ssid, 32);
+  ssid[32] = 0;
+  LOG("[portal] saved network, used from the next boot: %s\n", ssid[0] ? ssid : "(none)");
+}
+
+// The way out when the TX power cap can't be kept: radio off and restart at
+// once. WiFiManager's own shutdown would keep the AP up for another second
+// and then reconnect the station. A network that failed to join during this
+// session stays saved (as when the power is cut).
+[[noreturn]] void abortPortal(const char* why) {
+  LOG("[portal] %s: radio off, restarting\n", why);
+  wifiOff();
+  delay(200);  // let the log line out
+  esp_restart();
+}
+
 // Returns only if the portal never started (the guard refused, or the TX
 // power cap failed). Once WiFiManager has run, it ends in a reboot (see the
 // end).
 void runPortal() {
   if (!portalGuardHolds()) return;
   g_portalRunning = true;
-  LOG("[portal] AP \"%s\", closes after %u s without activity\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
+  LOG("[portal] AP \"%s\", closes after %u s without activity, %u s at most\n", TSYNC_PORTAL_SSID,
+      TSYNC_PORTAL_TIMEOUT_S, 2 * TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
-  // Start the radio at low power before the AP comes up, and again after
-  // (mode changes inside WiFiManager may reset it). No portal at full power:
-  // if the cap fails now, give up before the AP starts.
-  if (!WiFi.mode(WIFI_AP_STA) || !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
+  // Start the radio at low power as a station first (it doesn't transmit
+  // until it scans or joins), and only then add the AP, which beacons from
+  // its start: so the AP never starts at the default ~20 dBm. Cap again once
+  // it runs; the event hooks (hookTxPowerCap) re-cap on every later start or
+  // join, inside WiFiManager too. No portal at full power: if the cap fails
+  // now, give up before the AP starts.
+  if (!WiFi.mode(WIFI_STA) || !capTxPower(STA_STARTED_BIT) || !WiFi.mode(WIFI_AP_STA) ||
+      !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
     LOG("[portal] not opened: the TX power cap failed\n");
     wifiOff();
     g_portalRunning = false;
@@ -542,25 +619,40 @@ void runPortal() {
 #endif
   // Non-blocking, startConfigPortal() returns false even on success.
   if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");
-  if (wm.getConfigPortalActive() && !capTxPower(AP_STARTED_BIT)) {
-    LOG("[portal] closing: the TX power cap failed\n");
-    wm.stopConfigPortal();
+  if (wm.getConfigPortalActive() && !(capTxPower(AP_STARTED_BIT) && txPowerWithinCap())) {
+    abortPortal("the TX power cap failed");
   }
   bool joined = false;
+  const uint32_t opened = millis();
+  uint32_t checked = opened;
   while (wm.getConfigPortalActive()) {
+    const uint32_t now = millis();
+    // WiFiManager's timeout restarts with every page load, so a client that
+    // keeps loading pages would keep the portal open forever.
+    if (now - opened >= kPortalHardLimitMs) {
+      LOG("[portal] open for %u s: closing\n", 2 * TSYNC_PORTAL_TIMEOUT_S);
+      break;
+    }
+    // Belt and braces for the event hooks.
+    if (now - checked >= 250) {
+      checked = now;
+      if (!txPowerWithinCap()) abortPortal("TX power above the cap");
+    }
     if (wm.process()) {  // true once credentials were saved and joined
       joined = true;
       break;
     }
     delay(10);
   }
-  // Every exit above (timeout, Exit button, save) has already shut the portal
-  // down; a second shutdown would call into its web server, already reset to null.
+  // WiFiManager's exits (timeout, Exit button, save) have already shut the
+  // portal down; a second shutdown would call into its web server, already
+  // reset to null. Only our hard limit leaves it running here.
   if (wm.getConfigPortalActive()) wm.stopConfigPortal();
   if (!joined && haveBefore) {
     wifi_config_t now;
     if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) restoreStation(before);
   }
+  logSavedStation();
   // Reboot rather than return: a form POST can carry a static IP, gateway and
   // DNS server (WiFiManager handleWifiSave, even with the fields hidden), and
   // WiFiManager applies them with WiFi.config() before the join. The core
@@ -608,6 +700,7 @@ void setup() {
   xTaskCreate(ledTask, "led", 2048, nullptr, 1, nullptr);
 #endif
   sntp_set_time_sync_notification_cb(onTimeSync);
+  hookTxPowerCap();  // before anything starts the radio
   WiFi.persistent(true);  // let the portal save credentials in NVS
 
   Preferences prefs;

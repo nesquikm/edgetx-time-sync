@@ -154,7 +154,7 @@ attach a locally built `.bin` to a GitHub release, because it embeds paths from 
 Pick either option, or both:
 
 **A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
-5 minutes without use. Connect to it with a phone, choose your network and enter the password. It is stored in the
+5 minutes without use, and after 10 minutes in any case. Connect to it with a phone, choose your network and enter the password. It is stored in the
 ESP32's flash. When the portal closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as
 after any power-up (the restart doesn't count towards the three quick power-ups).
 
@@ -168,9 +168,13 @@ after any power-up (the restart doesn't count towards the three quick power-ups)
 >   (`lib/DNSServer`; the stock arduino-esp32 one overflows a heap buffer on a single crafted packet);
 > - the ESP32 restarts after the portal, which drops any static IP, gateway or DNS server a visitor typed in.
 >
-> What remains: a visitor can save a network of their choice, and the ESP32 then takes its time from it, so a fake
-> NTP answer there would set a **wrong radio clock** (at the radio's next once-a-minute check, if it is more than
-> 20 s off). The Wi-Fi page shows the name (SSID) of the network saved now, never its password. And the web server
+> What remains: a visitor can save a network of their choice. If the ESP32 joins it, it **stays saved** after the
+> portal closes, replacing yours, even if the visitor did this during *your* portal session, and the ESP32 then
+> takes its time from it at every power-up, so a fake NTP answer there would set a **wrong radio clock** (at the
+> radio's next once-a-minute check, if it is more than 20 s off). After every portal session, check the USB log: it
+> prints `[portal] saved network, used from the next boot: <SSID>` as the portal closes, and
+> `[wifi] network from the portal: <SSID>` at every boot. With `TSYNC_PORTAL_PASSWORD` set, only people who know the
+> password can do this. The Wi-Fi page shows the name (SSID) of the network saved now, never its password. And the web server
 > and Wi-Fi stack underneath are third-party code that this project has not audited line by line: a flaw there
 > would be reachable by anyone in range while the portal runs.
 
@@ -181,13 +185,14 @@ To open the portal:
   Leave each OFF for **at least 2 s** (so the ESP32 really loses power), and each ON for **at least 1 s** (so the
   ESP32 gets to save the count) but switch back OFF **within 2 s** (before the ESP32 starts Wi-Fi, ~3 s); the third
   ON opens the portal. A reset loop caused by Wi-Fi (brownout)
-  or a crash never opens it. 🟡 Untested on a radio: the USB log prints the reset reason and the count if it
+  or a crash never opens it. Three quick presses of the board's RESET (EN) button count too: the ESP32-C3 reports
+  them as power-ups. 🟡 Untested on a radio: the USB log prints the reset reason and the count if it
   doesn't trigger. This relies on the header's 5 V following that switch, so check it once with a meter.
 
 The portal only opens on one of those two triggers, but the second one can happen **by accident**: any three quick
 power-ups in a row count, e.g. switching the radio on and off quickly three times (🟡 depends on how fast the header
 5 V follows the radio's power, not measured), or, with the CRSF build, three quick model switches (the bay power
-follows the external module). The portal then runs until 5 minutes after the last page load, as
+follows the external module). The portal then runs until 5 minutes after the last page load (10 minutes at most), as
 an **open** access point unless you set `TSYNC_PORTAL_PASSWORD`. A 2.4 GHz access point next to your ELRS module at
 the field would be a bad idea: set the password, and don't flick the power on and off before a flight.
 

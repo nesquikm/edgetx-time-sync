@@ -81,7 +81,8 @@
 #endif
 
 // ---------------------------------------------------------------- Wi-Fi ----
-// Transmit power, in arduino-esp32 wifi_power_t units. 8.5 dBm keeps the
+// Transmit power, in arduino-esp32 wifi_power_t units (0.25 dBm, 8..84;
+// re-applied after every Wi-Fi start and join). 8.5 dBm keeps the
 // 2.4 GHz noise near the ELRS module low and the current peaks small.
 #ifndef TSYNC_WIFI_TX_POWER
 #define TSYNC_WIFI_TX_POWER WIFI_POWER_8_5dBm
@@ -143,10 +144,17 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 // blocked (portal_guard.h); the DNS server is our bounds-checked one
 // (lib/DNSServer); the restart drops any static IP/DNS set through the form.
 // Still possible: saving a network whose NTP answer (or a fake one) then sets
-// the radio's clock; seeing the saved SSID (not its password) on the Wi-Fi
-// page; and any flaw in the unaudited web server or Wi-Fi stack. So set a
-// password if you build yourself, and keep portal sessions short.
+// the radio's clock. A network someone else saves during YOUR portal session
+// stays saved once the ESP32 has joined it, replacing yours, and can feed a
+// false time at every later power-up: check the saved network on the USB log
+// after each session ("[portal] saved network, used from the next boot").
+// Also possible: seeing the saved SSID (not its password) on the Wi-Fi page,
+// and any flaw in the unaudited web server or Wi-Fi stack. So set a password
+// if you build yourself, and keep portal sessions short.
 // #define TSYNC_PORTAL_PASSWORD "..."
+// The portal closes this long after the last page load, and at the latest
+// twice this long after it opened (a client that keeps loading pages can't
+// hold it open). 10..3600.
 #ifndef TSYNC_PORTAL_TIMEOUT_S
 #define TSYNC_PORTAL_TIMEOUT_S 300
 #endif
