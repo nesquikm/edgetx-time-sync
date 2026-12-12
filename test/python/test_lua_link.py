@@ -193,6 +193,9 @@ class FakeESP:
         self.portal, self.ppw = [], b""
         return ["OK"]
 
+    def c_DIAG(self):
+        return ["OK", "2", "RUN", "2", "3", "1", "2", "1", "-61", h(b"home"), "JOIN", "PASS", "15"]
+
     # Firmware update (section 7) as far as the fixture goes: no session is ever started.
     def c_UINFO(self):
         return ["OK", "1.0.0", "XIAO", "NMEA", "1310720", "-", "IDLE"]
