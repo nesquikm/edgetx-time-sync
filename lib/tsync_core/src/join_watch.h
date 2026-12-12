@@ -15,6 +15,9 @@
 //     it was handled: each begin() starts a new generation, so a failure
 //     handled for an older join can't fail the next one, even on the same
 //     access point (the same SSID with another password is tried next).
+//   - The driver's reason of the disconnect that failed the current join is
+//     kept for the diagnosis (failReason()). It is written before the
+//     failure is published, so a loop that sees failed() sees its reason.
 #pragma once
 
 #include <stddef.h>
@@ -29,10 +32,14 @@ class JoinWatch {
   // A new join, to this access point (nullptr: not pinned, any counts).
   void begin(const uint8_t* bssid);
   // A station disconnect. ownLeave: the reason is ASSOC_LEAVE (ours).
-  void onDisconnect(bool ownLeave, const uint8_t* bssid);
+  // reason: the driver's (wifi_err_reason_t), kept if this one counts.
+  void onDisconnect(bool ownLeave, const uint8_t* bssid, uint16_t reason = 0);
 
   // The current join has failed for good.
   bool failed() const { return failedGen_ == gen_; }
+  // The driver's reason of the disconnect that failed the current join; 0
+  // while it hasn't failed (a join that only times out never has one).
+  uint16_t failReason() const { return failed() ? reason_ : 0; }
   // How many of our own disconnects have been handled so far.
   uint32_t leaves() const { return leaves_; }
 
@@ -40,6 +47,7 @@ class JoinWatch {
   volatile uint32_t gen_;
   volatile uint32_t failedGen_;
   volatile uint32_t leaves_;
+  volatile uint16_t reason_;
   volatile bool coreRetryPending_;
   volatile bool pinned_;
   volatile uint8_t bssid_[6];

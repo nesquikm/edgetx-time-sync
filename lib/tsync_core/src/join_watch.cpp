@@ -2,7 +2,8 @@
 
 namespace tsync {
 
-JoinWatch::JoinWatch() : gen_(0), failedGen_(0xFFFFFFFFu), leaves_(0), coreRetryPending_(true), pinned_(false) {
+JoinWatch::JoinWatch()
+    : gen_(0), failedGen_(0xFFFFFFFFu), leaves_(0), reason_(0), coreRetryPending_(true), pinned_(false) {
   for (int k = 0; k < 6; ++k) bssid_[k] = 0;
 }
 
@@ -14,7 +15,7 @@ void JoinWatch::begin(const uint8_t* bssid) {
   gen_ = gen_ + 1;
 }
 
-void JoinWatch::onDisconnect(bool ownLeave, const uint8_t* bssid) {
+void JoinWatch::onDisconnect(bool ownLeave, const uint8_t* bssid, uint16_t reason) {
   if (ownLeave) {
     leaves_ = leaves_ + 1;
     return;
@@ -30,6 +31,7 @@ void JoinWatch::onDisconnect(bool ownLeave, const uint8_t* bssid) {
       if (bssid[k] != bssid_[k]) return;
     }
   }
+  reason_ = reason;  // before the failure: see failReason()
   failedGen_ = gen;
 }
 

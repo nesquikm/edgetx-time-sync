@@ -957,6 +957,48 @@ static void test_watch_new_join_starts_clean() {
   TEST_ASSERT_EQUAL_UINT32(0, fresh.leaves());
 }
 
+// The driver's reason of the disconnect that failed the current join: kept
+// only for one that counts, only for that join.
+static void test_watch_keeps_the_failing_reason() {
+  JoinWatch w;
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.begin(kApA);
+  w.onDisconnect(false, kApA, 15);  // the core retries this one: not counted
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(true, kApA, 8);  // ours (ASSOC_LEAVE)
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(false, kApB, 201);  // another access point: not counted
+  TEST_ASSERT_FALSE(w.failed());
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(false, nullptr, 200);
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(false, kApA, 202);  // counts
+  TEST_ASSERT_TRUE(w.failed());
+  TEST_ASSERT_EQUAL_UINT16(202, w.failReason());
+  w.onDisconnect(false, kApB, 201);  // not counted: the reason stays
+  TEST_ASSERT_EQUAL_UINT16(202, w.failReason());
+  w.onDisconnect(true, kApA, 8);
+  TEST_ASSERT_EQUAL_UINT16(202, w.failReason());
+  w.onDisconnect(false, kApA, 204);  // the same join, counted again: the latest
+  TEST_ASSERT_EQUAL_UINT16(204, w.failReason());
+  // A new join (the next generation): nothing until it fails itself.
+  w.begin(kApA);
+  TEST_ASSERT_FALSE(w.failed());
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(false, kApA, 15);
+  TEST_ASSERT_EQUAL_UINT16(15, w.failReason());
+  // Unpinned: any counts, with its reason.
+  w.begin(nullptr);
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+  w.onDisconnect(false, kApB, 2);
+  TEST_ASSERT_EQUAL_UINT16(2, w.failReason());
+  // The 2-argument form (no reason known) counts as before, reason 0.
+  w.begin(kApA);
+  w.onDisconnect(false, kApA);
+  TEST_ASSERT_TRUE(w.failed());
+  TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -1000,5 +1042,6 @@ int main(int, char**) {
   RUN_TEST(test_watch_only_the_joined_access_point);
   RUN_TEST(test_watch_unpinned_counts_any);
   RUN_TEST(test_watch_new_join_starts_clean);
+  RUN_TEST(test_watch_keeps_the_failing_reason);
   return UNITY_END();
 }

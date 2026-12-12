@@ -104,6 +104,9 @@ class SyncMachine {
 
   SyncState state() const { return state_; }
   uint8_t attempts() const { return attempts_; }
+  // Sync windows opened since construction (begin(), requestSync(), the
+  // first network after NoNetworks, each periodic re-sync); 0 = none yet.
+  uint32_t windows() const { return windows_; }
   // The candidate being joined (valid while Connecting) and their count.
   uint8_t candidate() const { return cand_; }
   uint8_t candidates() const { return candCount_; }
@@ -133,6 +136,7 @@ class SyncMachine {
   volatile SyncState state_ = SyncState::Idle;  // read by other tasks (LED, CRSF)
   uint32_t sinceMs_ = 0;
   uint8_t attempts_ = 0;
+  uint32_t windows_ = 0;
   uint32_t nextAttemptMs_ = 0;
   uint32_t windowEndMs_ = 0;
   uint32_t connectEndMs_ = 0;

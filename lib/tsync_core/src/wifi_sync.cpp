@@ -12,6 +12,7 @@ void SyncMachine::begin(bool haveNetworks) {
 }
 
 void SyncMachine::openWindow(uint32_t now) {
+  ++windows_;
   attempts_ = 0;
   nextAttemptMs_ = now;
   windowEndMs_ = now + cfg_.windowMs;
