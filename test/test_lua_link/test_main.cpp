@@ -531,6 +531,19 @@ static void test_line_reader_limits() {
   TEST_ASSERT_EQUAL_STRING("x", r.line());
 }
 
+static void test_line_reader_partial() {
+  LineReader r;
+  TEST_ASSERT_FALSE(r.partial());
+  r.push('a');
+  TEST_ASSERT_TRUE(r.partial());
+  TEST_ASSERT_TRUE(r.push('\n'));
+  TEST_ASSERT_FALSE(r.partial());  // a complete line isn't partial
+  for (size_t i = 0; i < kMaxRequestLine + 5; ++i) r.push('b');
+  TEST_ASSERT_TRUE(r.partial());  // dropping a too-long one
+  r.push('\n');
+  TEST_ASSERT_FALSE(r.partial());
+}
+
 static void test_line_reader_wipe() {
   LineReader r;
   for (char c : std::string("secret")) r.push(static_cast<uint8_t>(c));
@@ -817,6 +830,76 @@ static void test_secret_lines_wiped() {
     TEST_ASSERT_EQUAL_STRING("", rig.send(l).c_str());
     TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
   }
+}
+
+// Bytes fed one at a time; returns the reply ("" = none).
+static std::string feedAll(Handler& h, const std::string& bytes) {
+  std::string out;
+  for (unsigned char c : bytes) {
+    const size_t k = h.feed(c);
+    if (k) out.assign(h.reply(), k);
+  }
+  return out;
+}
+
+// A line whose bytes stop for kLineIdleMs before its LF is dropped: what
+// follows starts a new line.
+static void test_partial_line_dropped_after_gap() {
+  const std::string ok = "OK 1 1.0.0 XIAO 5";
+  const std::string l = req(1, "HELLO");
+  for (uint32_t start : {100000u, 0xFFFFFF00u}) {
+    Rig rig;
+    rig.host.now = start;
+    TEST_ASSERT_EQUAL_STRING("", feedAll(rig.h, l.substr(0, 12)).c_str());
+    rig.host.now += 999;  // not yet
+    TEST_ASSERT_TRUE(replyIs(feedAll(rig.h, l.substr(12)), 1, ok));
+    TEST_ASSERT_EQUAL_STRING("", feedAll(rig.h, l.substr(0, 12)).c_str());
+    rig.host.now += 1000;  // the head is gone; the tail alone is noise
+    TEST_ASSERT_EQUAL_STRING("", feedAll(rig.h, l.substr(12)).c_str());
+    TEST_ASSERT_TRUE(replyIs(feedAll(rig.h, req(2, "HELLO")), 2, ok));
+  }
+  // The gap counts from the LAST byte, not the first.
+  Rig r2;
+  std::string got;
+  for (size_t i = 0; i < l.size(); ++i) {
+    r2.host.now += 900;
+    got = feedAll(r2.h, l.substr(i, 1));
+  }
+  TEST_ASSERT_TRUE(replyIs(got, 1, ok));
+  // A too-long line being dropped ends at a gap too: the next line is heard.
+  Rig big;
+  TEST_ASSERT_EQUAL_STRING("", feedAll(big.h, std::string(kMaxRequestLine + 10, 'A')).c_str());
+  big.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(feedAll(big.h, req(3, "HELLO")), 3, ok));
+  // ...and without a gap it stays dropped up to its LF.
+  Rig big2;
+  feedAll(big2.h, std::string(kMaxRequestLine + 10, 'A'));
+  big2.host.now += 999;
+  TEST_ASSERT_EQUAL_STRING("", feedAll(big2.h, req(3, "HELLO")).c_str());
+}
+
+// idle() zeroes a half-received line (a password, maybe) once the gap is
+// over, with no further byte needed; before that it keeps it.
+static void test_idle_wipes_partial_line() {
+  const std::string pw = "password1";
+  const std::string l = req(1, "ADD " + hex("lab") + " " + hex(pw));
+  Rig rig;
+  feedAll(rig.h, l.substr(0, l.size() - 6));  // up to the CRC
+  rig.host.now += 999;
+  rig.h.idle();
+  TEST_ASSERT_TRUE(handlerHolds(rig.h, hex(pw)));
+  rig.host.now += 1;
+  rig.h.idle();
+  TEST_ASSERT_FALSE(handlerHolds(rig.h, hex(pw)));
+  // The rest of it is noise now; nothing was stored.
+  TEST_ASSERT_EQUAL_STRING("", feedAll(rig.h, l.substr(l.size() - 6)).c_str());
+  TEST_ASSERT_EQUAL_INT(3, static_cast<int>(rig.nets.list().size()));
+  // idle() with no partial line, or a complete one handled: harmless.
+  rig.host.now += 5000;
+  rig.h.idle();
+  TEST_ASSERT_TRUE(replyIs(feedAll(rig.h, req(2, "HELLO")), 2, "OK 1 1.0.0 XIAO 5"));
+  rig.h.idle();
+  TEST_ASSERT_TRUE(replyIs(feedAll(rig.h, req(3, "HELLO")), 3, "OK 1 1.0.0 XIAO 5"));
 }
 
 static void test_status_worst_case_fits() {
@@ -1340,6 +1423,7 @@ int main(int, char**) {
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);
   RUN_TEST(test_line_reader_wipe);
+  RUN_TEST(test_line_reader_partial);
   RUN_TEST(test_rate_limit);
   RUN_TEST(test_rate_limit_slides);
   RUN_TEST(test_rate_limit_counts_only_frames_let_through);
@@ -1349,6 +1433,8 @@ int main(int, char**) {
   RUN_TEST(test_portal_answers_portal_only);
   RUN_TEST(test_password_never_echoed);
   RUN_TEST(test_secret_lines_wiped);
+  RUN_TEST(test_partial_line_dropped_after_gap);
+  RUN_TEST(test_idle_wipes_partial_line);
   RUN_TEST(test_status_worst_case_fits);
   RUN_TEST(test_status_field_rules);
   RUN_TEST(test_portal_password_states);

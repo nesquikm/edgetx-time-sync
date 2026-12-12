@@ -28,6 +28,10 @@ namespace tsync {
 namespace link {
 
 constexpr uint32_t kRateWindowMs = 1000;
+// A line whose bytes stop this long before its LF is dropped (and zeroed):
+// a sender writes a whole line at once (~21 ms at 115200 baud), and a client
+// re-sends the whole line after 1 s without a reply anyway.
+constexpr uint32_t kLineIdleMs = 1000;
 constexpr uint8_t kRateMax = 10;          // accepted requests in any kRateWindowMs span
 constexpr uint32_t kReplayMs = 5000;      // how long a changing request's reply is kept for a retry
 constexpr uint32_t kWritePacingMs = 500;  // between changing requests
@@ -101,6 +105,10 @@ class Handler {
   // One received byte. Returns the length of the reply to send (in reply()),
   // or 0 when there is nothing to send.
   size_t feed(uint8_t byte);
+  // Call often (every loop) when no byte arrives: drops a partial line once
+  // kLineIdleMs passed since its last byte, so a half-received password
+  // doesn't sit in RAM. feed() checks the same gap before each byte.
+  void idle();
   // One whole line without its terminator (feed() calls this).
   size_t handleLine(const char* line, size_t len);
   const char* reply() const { return reply_; }
@@ -143,6 +151,7 @@ class Handler {
   size_t builtInCount_;
   LinkInfo info_;
   LineReader reader_;
+  uint32_t lastByteMs_;  // when feed() got the last byte
   ReplyBuilder out_;
   // The rate limit: the last kRateMax accepted requests' times, a ring.
   uint32_t rateMs_[kRateMax];

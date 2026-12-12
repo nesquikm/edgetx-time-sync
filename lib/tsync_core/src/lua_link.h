@@ -44,6 +44,8 @@ class LineReader {
   // True when a complete line is ready: line()/length() until the next push().
   bool push(uint8_t byte);
   const char* line() const { return buf_; }
+  // Part of a line (or of a too-long one being dropped) is in: no LF yet.
+  bool partial() const { return !complete_ && (len_ > 0 || overflow_); }
   size_t length() const { return len_; }
   void reset() {
     len_ = 0;

@@ -95,6 +95,7 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       builtIn_(builtIn),
       builtInCount_(builtIn != nullptr ? builtInCount : 0),
       info_(info),
+      lastByteMs_(0),
       rateNext_(0),
       rateFill_(0),
       wrote_(false),
@@ -111,7 +112,13 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
   memset(rateMs_, 0, sizeof rateMs_);
 }
 
+void Handler::idle() {
+  if (reader_.partial() && host_.nowMs() - lastByteMs_ >= kLineIdleMs) reader_.wipe();
+}
+
 size_t Handler::feed(uint8_t byte) {
+  idle();  // a stale partial line doesn't get this byte glued on
+  lastByteMs_ = host_.nowMs();
   if (!reader_.push(byte)) return 0;
   const size_t n = handleLine(reader_.line(), reader_.length());
   reader_.wipe();  // the reply is built: the line (maybe a password) can go
