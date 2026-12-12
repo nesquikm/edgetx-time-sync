@@ -89,6 +89,8 @@ class Session {
   bool active() const { return state_ != State::Idle; }
   uint32_t next() const { return next_; }
   uint32_t chunks() const { return chunks_; }
+  // The largest image begin() takes: Flash::capacity(), but at most
+  // kMaxChunks chunks (UINFO max, ER SIZE's detail).
   uint32_t capacity() const;
   bool flushed() const { return flushed_; }
   image::Check imageError() const { return imageError_; }

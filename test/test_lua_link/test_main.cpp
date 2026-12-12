@@ -1621,8 +1621,13 @@ static void test_uinfo() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UINFO")), 1, "OK 1.0.0 XIAO NMEA 1310720 - IDLE"));
   TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UINFO 1")), 2, "ER ARGS"));
   rig.host.boot = "NEW";
-  rig.flash.cap = 0xFFFFFFFF;  // clamped to int32
-  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UINFO")), 3, "OK 1.0.0 XIAO NMEA 2147483647 NEW IDLE"));
+  rig.flash.cap = 0xFFFFFFFF;  // capped at what UBEGIN takes: 9999 chunks of 156
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UINFO")), 3, "OK 1.0.0 XIAO NMEA 1559844 NEW IDLE"));
+  const std::string sha64(64, 'A');
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN 1559845 " + sha64)), 3, "ER SIZE 1559844"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UBEGIN 1559844 " + sha64)), 3, "OK 156 9999"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "UABORT")), 3, "OK"));
+  rig.host.now += 1000;
   rig.host.boot = "RB";
   rig.flash.cap = 0;
   TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "UINFO")), 4, "OK 1.0.0 XIAO NMEA 0 RB IDLE"));
@@ -1649,7 +1654,7 @@ static void test_uinfo() {
   host.now += 2000;
   TEST_ASSERT_TRUE(replyIs(feedAll(h2, req(8, "UBEGIN 1000 " + sha)), 8, "OK 156 7"));
   const std::string r = feedAll(h2, req(0xFFFF, "UINFO"));
-  TEST_ASSERT_TRUE(replyIs(r, 0xFFFF, "OK " + fw + " SUPERMINI NMEA 2147483647 NEW RECV"));
+  TEST_ASSERT_TRUE(replyIs(r, 0xFFFF, "OK " + fw + " SUPERMINI NMEA 1559844 NEW RECV"));
   TEST_ASSERT_TRUE(r.size() <= kMaxReplyLine);
 }
 

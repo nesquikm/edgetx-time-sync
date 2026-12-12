@@ -270,6 +270,12 @@ static void test_begin_errors() {
     // At most kMaxChunks chunks (seq has 4 digits), whatever the slot holds.
     Rig r;
     r.flash.cap = 4000000;
+    TEST_ASSERT_EQUAL_UINT32(1559844, r.s.capacity());  // = kMaxChunks * kChunk, not the slot's size
+    r.flash.cap = 1559845;
+    TEST_ASSERT_EQUAL_UINT32(1559844, r.s.capacity());
+    r.flash.cap = 1559843;
+    TEST_ASSERT_EQUAL_UINT32(1559843, r.s.capacity());
+    r.flash.cap = 4000000;
     TEST_ASSERT_TRUE(r.s.begin(kMaxChunks * kChunk, tailOf(img), 0) == Result::Ok);
     TEST_ASSERT_EQUAL_UINT32(kMaxChunks, r.s.chunks());
     TEST_ASSERT_TRUE(r.s.begin(kMaxChunks * kChunk + 1, tailOf(img), 0) == Result::Size);

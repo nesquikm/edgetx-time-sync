@@ -30,7 +30,11 @@ Session::Session(Flash* flash, const char* board, const char* variant)
   memset(sector_, 0, sizeof sector_);
 }
 
-uint32_t Session::capacity() const { return flash_ != nullptr ? flash_->capacity() : 0; }
+uint32_t Session::capacity() const {
+  const uint32_t cap = flash_ != nullptr ? flash_->capacity() : 0;
+  const uint32_t most = static_cast<uint32_t>(kMaxChunks * kChunk);  // seq has at most 4 digits
+  return cap < most ? cap : most;
+}
 
 bool Session::sectorChunk(uint32_t seq, uint32_t size) {
   const uint32_t count = chunkCount(size);
