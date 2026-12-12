@@ -70,8 +70,14 @@ CrsfFrameScanner::Result CrsfFrameScanner::feed(uint8_t b) {
 }
 
 bool CrsfResponder::onByte(uint8_t b, uint32_t now) {
-  frameEnded_ = scanner_.feed(b) == CrsfFrameScanner::Result::FrameOk;
-  return frameEnded_ && hunter_.onValidFrame(now);
+  const CrsfFrameScanner::Result res = scanner_.feed(b);
+  if (res == CrsfFrameScanner::Result::None) {
+    frameEnded_ = false;
+    return false;
+  }
+  const bool lockedNow = hunter_.onFrame(res == CrsfFrameScanner::Result::FrameOk, now);
+  frameEnded_ = hunter_.confirmed();
+  return lockedNow;
 }
 
 CrsfResponder::Action CrsfResponder::poll(uint32_t now, bool rxIdle, bool mayTransmit) {

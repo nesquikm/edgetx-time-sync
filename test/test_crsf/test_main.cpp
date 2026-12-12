@@ -184,11 +184,13 @@ static void test_baud_hunter() {
   TEST_ASSERT_TRUE(h.poll(7000));
   TEST_ASSERT_EQUAL_UINT32(400000, h.baud());
   TEST_ASSERT_TRUE(h.poll(8000));
-  // Frames arrive at 115200 every 16 ms: it locks and stays.
-  TEST_ASSERT_TRUE(h.onValidFrame(8010));  // first frame: worth a log line
+  // Frames arrive at 115200 every 16 ms: the second good one locks, and it stays.
+  TEST_ASSERT_FALSE(h.onFrame(true, 8010));
+  TEST_ASSERT_FALSE(h.locked());
+  TEST_ASSERT_TRUE(h.onFrame(true, 8026));  // the lock: worth a log line
   TEST_ASSERT_TRUE(h.locked());
-  for (uint32_t t = 8026; t < 20000; t += 16) {
-    TEST_ASSERT_FALSE(h.onValidFrame(t));
+  for (uint32_t t = 8042; t < 20000; t += 16) {
+    TEST_ASSERT_FALSE(h.onFrame(true, t));
     TEST_ASSERT_FALSE(h.poll(t + 1));
   }
   TEST_ASSERT_EQUAL_UINT32(115200, h.baud());
@@ -204,10 +206,13 @@ static void test_baud_hunter() {
   // Silence after a lock unlocks; the next frame is "first" again.
   CrsfBaudHunter un(400000, 115200, 1000);
   un.start(0);
-  un.onValidFrame(10);
+  un.onFrame(true, 8);
+  un.onFrame(true, 10);
+  TEST_ASSERT_TRUE(un.locked());
   TEST_ASSERT_TRUE(un.poll(2000));
   TEST_ASSERT_FALSE(un.locked());
-  TEST_ASSERT_TRUE(un.onValidFrame(2010));
+  TEST_ASSERT_FALSE(un.onFrame(true, 2010));  // the count restarted with the switch
+  TEST_ASSERT_TRUE(un.onFrame(true, 2026));
   // Alternate 0: never switches.
   CrsfBaudHunter fixed(400000, 0, 1000);
   fixed.start(0);
@@ -268,9 +273,82 @@ static void test_gps_time_frame_passes_edgetx_checks() {
   TEST_ASSERT_EQUAL(t.second, f[9]);
 }
 
+// A lone CRC match (garbage at the wrong rate) neither locks nor holds off
+// the switch; a bad frame between two good ones restarts the count.
+static void test_baud_hunter_needs_good_frames_in_a_row() {
+  CrsfBaudHunter h(400000, 115200, 1000);
+  h.start(0);
+  for (uint32_t t = 100; t < 1000; t += 100) {
+    TEST_ASSERT_FALSE(h.onFrame(true, t));   // a fluke
+    TEST_ASSERT_FALSE(h.onFrame(false, t));  // then garbage again
+    TEST_ASSERT_FALSE(h.confirmed());
+    TEST_ASSERT_FALSE(h.locked());
+  }
+  TEST_ASSERT_TRUE(h.poll(1000));  // switched on time despite nine flukes
+  TEST_ASSERT_EQUAL_UINT32(115200, h.baud());
+  // Good frames in a row: from the second on, each one confirms.
+  TEST_ASSERT_FALSE(h.onFrame(true, 1010));
+  TEST_ASSERT_FALSE(h.confirmed());
+  TEST_ASSERT_TRUE(h.onFrame(true, 1026));
+  TEST_ASSERT_TRUE(h.confirmed());
+  TEST_ASSERT_FALSE(h.onFrame(true, 1042));
+  TEST_ASSERT_TRUE(h.confirmed());
+  // Once locked, a noisy frame doesn't unlock, but the next good one alone
+  // doesn't confirm (or refresh the timeout): two in a row again.
+  TEST_ASSERT_FALSE(h.onFrame(false, 1058));
+  TEST_ASSERT_TRUE(h.locked());
+  TEST_ASSERT_FALSE(h.onFrame(true, 1074));
+  TEST_ASSERT_FALSE(h.confirmed());
+  TEST_ASSERT_FALSE(h.onFrame(true, 1090));
+  TEST_ASSERT_TRUE(h.confirmed());
+  TEST_ASSERT_FALSE(h.poll(2089));  // 1090 refreshed the timeout
+  TEST_ASSERT_TRUE(h.poll(2090));
+}
+
+// The echo timeout scales with the baud: 13 bytes + 3 at 10 bits, + 300 us.
+static void test_echo_wait_follows_the_baud() {
+  TEST_ASSERT_EQUAL_UINT32(700, crsfEchoWaitUs(kCrsfGpsTimeFrameLen, 400000));
+  TEST_ASSERT_EQUAL_UINT32(1688, crsfEchoWaitUs(kCrsfGpsTimeFrameLen, 115200));  // 1388.9 truncated
+  TEST_ASSERT_EQUAL_UINT32(16966, crsfEchoWaitUs(kCrsfGpsTimeFrameLen, 9600));
+  TEST_ASSERT_EQUAL_UINT32(0, crsfEchoWaitUs(kCrsfGpsTimeFrameLen, 0));
+  // Always longer than the frame itself takes on the wire.
+  for (uint32_t baud : {115200u, 400000u, 921600u, 1870000u}) {
+    TEST_ASSERT_TRUE(crsfEchoWaitUs(kCrsfGpsTimeFrameLen, baud) > kCrsfGpsTimeFrameLen * 10 * 1000000ull / baud);
+  }
+}
+
 // The bay-side reply logic main.cpp's crsfTask runs (CrsfResponder).
 static void feedFrame(CrsfResponder& r, const uint8_t* f, size_t n, uint32_t now) {
   for (size_t i = 0; i < n; ++i) r.onByte(f[i], now);
+}
+
+// One good frame, so the next one confirms the lock (kCrsfLockFrames = 2).
+static void prime(CrsfResponder& r, uint32_t now) {
+  uint8_t ping[8];
+  const size_t n = makePingFrame(ping);
+  feedFrame(r, ping, n, now);
+  TEST_ASSERT_TRUE(r.poll(now, true, true) == CrsfResponder::Action::None);
+}
+
+// A single valid frame is never answered: it might be a CRC fluke.
+static void test_responder_needs_two_good_frames() {
+  CrsfResponder r(400000, 115200, 1000, 250);
+  r.start(0);
+  uint8_t ping[8];
+  const size_t n = makePingFrame(ping);
+  feedFrame(r, ping, n, 4);
+  TEST_ASSERT_TRUE(r.poll(4, true, true) == CrsfResponder::Action::None);
+  // A bad frame in between: still nothing.
+  uint8_t bad[8];
+  memcpy(bad, ping, n);
+  bad[n - 1] ^= 1;
+  feedFrame(r, bad, n, 8);
+  TEST_ASSERT_TRUE(r.poll(8, true, true) == CrsfResponder::Action::None);
+  feedFrame(r, ping, n, 12);
+  TEST_ASSERT_TRUE(r.poll(12, true, true) == CrsfResponder::Action::None);
+  // The second good one in a row: answered.
+  feedFrame(r, ping, n, 16);
+  TEST_ASSERT_TRUE(r.poll(16, true, true) == CrsfResponder::Action::Send);
 }
 
 static void test_responder_answers_right_after_a_frame() {
@@ -280,6 +358,7 @@ static void test_responder_answers_right_after_a_frame() {
   const size_t n = makePingFrame(ping);
   // Nothing received: nothing to answer.
   TEST_ASSERT_TRUE(r.poll(1, true, true) == CrsfResponder::Action::None);
+  prime(r, 2);
   feedFrame(r, ping, n, 4);
   TEST_ASSERT_TRUE(r.poll(4, true, true) == CrsfResponder::Action::Send);
   r.onSent(4);
@@ -298,6 +377,7 @@ static void test_responder_holds_back() {
   uint8_t ping[8], ch[32];
   const size_t n = makePingFrame(ping);
   const size_t m = makeChannelsFrame(ch);
+  prime(r, 2);
   // More bytes waiting in the receive buffer: the radio is still talking.
   feedFrame(r, ping, n, 4);
   TEST_ASSERT_TRUE(r.poll(4, false, true) == CrsfResponder::Action::None);
@@ -316,6 +396,7 @@ static void test_responder_holds_back() {
   ch[10] ^= 1;
   feedFrame(r, ch, m, 300);
   TEST_ASSERT_TRUE(r.poll(300, true, true) == CrsfResponder::Action::None);
+  prime(r, 302);  // (it also restarted the good-frame count)
   // poll() consumes the "frame ended" flag: a second poll doesn't send again.
   feedFrame(r, ping, n, 304);
   TEST_ASSERT_TRUE(r.poll(304, true, false) == CrsfResponder::Action::None);
@@ -335,6 +416,9 @@ static void test_responder_hunts_and_reports_lock() {
   TEST_ASSERT_TRUE(r.poll(2000, true, true) == CrsfResponder::Action::SwitchBaud);
   TEST_ASSERT_EQUAL_UINT32(400000, r.baud());
   bool lockReported = false;
+  for (size_t i = 0; i < n; ++i) lockReported |= r.onByte(ping[i], 2002);
+  TEST_ASSERT_FALSE(lockReported);  // one frame isn't a lock yet
+  TEST_ASSERT_TRUE(r.poll(2002, true, true) == CrsfResponder::Action::None);
   for (size_t i = 0; i < n; ++i) lockReported |= r.onByte(ping[i], 2004);
   TEST_ASSERT_TRUE(lockReported);
   TEST_ASSERT_TRUE(r.poll(2004, true, true) == CrsfResponder::Action::Send);
@@ -353,6 +437,7 @@ static void test_responder_period_is_exact_and_wrap_safe() {
     r.start(t0);
     uint8_t ping[8];
     const size_t n = makePingFrame(ping);
+    prime(r, t0);
     feedFrame(r, ping, n, t0);
     TEST_ASSERT_TRUE(r.poll(t0, true, true) == CrsfResponder::Action::Send);
     r.onSent(t0);
@@ -380,6 +465,9 @@ int main(int, char**) {
   RUN_TEST(test_gps_time_frame_passes_edgetx_checks);
   RUN_TEST(test_scanner_sees_the_ping_frame);
   RUN_TEST(test_baud_hunter);
+  RUN_TEST(test_baud_hunter_needs_good_frames_in_a_row);
+  RUN_TEST(test_echo_wait_follows_the_baud);
+  RUN_TEST(test_responder_needs_two_good_frames);
   RUN_TEST(test_scanner_length_limits);
   RUN_TEST(test_responder_answers_right_after_a_frame);
   RUN_TEST(test_responder_holds_back);

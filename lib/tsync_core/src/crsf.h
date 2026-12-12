@@ -62,9 +62,16 @@ class CrsfFrameScanner {
 
 // Finds the model's CRSF baud rate. EdgeTX offers several rates per model
 // (115200 is the TX16S MK3 default, 400000 the recommended one); a UART at the
-// wrong rate never sees a valid frame. Starts at `primary`; while no valid
-// frame has arrived for `switchAfterMs`, it alternates between `primary` and
+// wrong rate sees garbage. Starts at `primary`; while no valid frame has
+// arrived for `switchAfterMs`, it alternates between `primary` and
 // `alternate` (0 = never switch). Pure logic: the caller changes the UART.
+//
+// "Valid" means kCrsfLockFrames CRC-good frames in a row (a bad-CRC frame
+// restarts the count). Garbage at the wrong rate passes the 8-bit CRC about
+// once in 256 candidate frames; one such fluke must neither hold the hunt at
+// the wrong rate nor make us transmit there.
+constexpr uint8_t kCrsfLockFrames = 2;
+
 class CrsfBaudHunter {
  public:
   CrsfBaudHunter(uint32_t primary, uint32_t alternate, uint32_t switchAfterMs)
@@ -74,20 +81,30 @@ class CrsfBaudHunter {
   uint32_t baud() const { return baud_; }
   bool locked() const { return locked_; }
 
-  // Call on every valid frame. Returns true when this frame is the first at
-  // the current rate (worth a log line).
-  bool onValidFrame(uint32_t now) {
+  // Call on every complete frame, with whether its CRC was good. Returns
+  // true when this frame completes the lock at the current rate (worth a log
+  // line).
+  bool onFrame(bool crcOk, uint32_t now) {
+    if (!crcOk) {
+      goodInRow_ = 0;
+      return false;
+    }
+    if (goodInRow_ < kCrsfLockFrames) ++goodInRow_;
+    if (!confirmed()) return false;
     lastEventMs_ = now;
     const bool first = !locked_;
     locked_ = true;
     return first;
   }
+  // The last frame was good and ended a run of kCrsfLockFrames good ones.
+  bool confirmed() const { return goodInRow_ >= kCrsfLockFrames; }
 
   // Returns true if the caller must switch the UART to baud() now.
   bool poll(uint32_t now) {
     if (now - lastEventMs_ < switchAfterMs_) return false;
     lastEventMs_ = now;
     locked_ = false;
+    goodInRow_ = 0;
     if (alternate_ == 0 || alternate_ == primary_) return false;
     baud_ = baud_ == primary_ ? alternate_ : primary_;
     return true;
@@ -97,12 +114,14 @@ class CrsfBaudHunter {
   uint32_t primary_, alternate_, switchAfterMs_;
   uint32_t baud_;
   uint32_t lastEventMs_ = 0;
+  uint8_t goodInRow_ = 0;
   bool locked_ = false;
 };
 
 // The bay-side reply logic, without the UART: feed it every received byte,
 // then poll() it once per loop. It answers only right after the LAST byte
-// read completed a valid radio frame, with the receive buffer empty (the
+// read completed a valid radio frame (one that confirms the baud lock, see
+// CrsfBaudHunter), with the receive buffer empty (the
 // radio is now silent for most of a frame period), at most once per
 // `periodMs`, and only while the caller allows transmitting.
 class CrsfResponder {
@@ -113,8 +132,8 @@ class CrsfResponder {
       : hunter_(primaryBaud, alternateBaud, switchAfterMs), periodMs_(periodMs) {}
 
   void start(uint32_t now) { hunter_.start(now); }
-  // Returns true when this byte completed the first valid frame at the
-  // current baud rate (worth a log line).
+  // Returns true when this byte completed the frame that locked the current
+  // baud rate (worth a log line).
   bool onByte(uint8_t b, uint32_t now);
   // SwitchBaud: set the UART to baud(). Send: transmit now, then onSent().
   Action poll(uint32_t now, bool rxIdle, bool mayTransmit);
