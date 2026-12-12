@@ -426,6 +426,7 @@ local function new_world(opts)
 
   function W.tick(n)
     for _ = 1, n or 1 do
+      C.mem_guard()
       W.now = W.now + 5
       W.rx, W.later = ring(W.rx .. W.later), ""
       if #W.modals == 0 then -- an open modal pauses run()

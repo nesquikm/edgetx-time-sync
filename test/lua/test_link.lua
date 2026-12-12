@@ -299,7 +299,7 @@ count("unit checks")
 
 local function mock_port(t0)
   local p = { now = t0 or 1234, rx = "", tx = {}, reads = 0 }
-  p.time = function() return p.now end
+  p.time = function() C.mem_guard() return p.now end
   p.write = function(s) p.tx[#p.tx + 1] = s end
   p.read = function() -- serialRead(): up to and including the first \n or \r, <= 256 bytes
     p.reads = p.reads + 1

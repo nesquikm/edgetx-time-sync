@@ -438,6 +438,7 @@ local function new_sim(o)
   -- ---- one ms of wire time
   local function wire_ms()
     S.ms = S.ms + 1
+    if S.ms % 64 == 0 then C.mem_guard() end
     -- radio -> ESP32
     if S.txq_bytes > 0 then
       S.tx_acc = S.tx_acc + RATE
@@ -1055,7 +1056,7 @@ local function scripted(size)
   P.F = new_fs({ ["/f"] = P.img })
   P.t = U.new_transfer({ link = L, port = P.port, fs = P.F.fs, id = 0x100, old = "1",
     file = { path = "/f", size = size, hash = string.sub(P.img, -32), version = "2" } })
-  function P.step(dt) P.now = P.now + (dt or 5) P.t.step() end
+  function P.step(dt) C.mem_guard() P.now = P.now + (dt or 5) P.t.step() end
   function P.reply(id, ...) P.replies[#P.replies + 1] = L.encode_frame(id, { ... }) end
   function P.last() return L.parse(P.written[#P.written], "request") end
   P.t.step()

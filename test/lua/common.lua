@@ -295,6 +295,13 @@ function C.new_fs(files, folder_missing, folder)
   return F
 end
 
+-- Memory guard: a runaway test (or a mutant under test) stops at 512 MB of Lua heap instead of
+-- eating the machine. Called from the mocks' clock/serial steps.
+C.MEM_LIMIT_KB = 512 * 1024
+function C.mem_guard()
+  if collectgarbage("count") > C.MEM_LIMIT_KB then error("memory guard: Lua heap over " .. C.MEM_LIMIT_KB // 1024 .. " MB", 0) end
+end
+
 -- A 32-bit integer build is required: EdgeTX uses LUA_32BITS.
 assert(math.maxinteger == 2147483647, "needs a LUA_32BITS Lua build")
 
