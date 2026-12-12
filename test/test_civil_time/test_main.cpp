@@ -7,15 +7,15 @@ using namespace tsync;
 void setUp() {}
 void tearDown() {}
 
-static void assertUtc(int64_t unix, int y, int mo, int d, int h, int mi, int s) {
-  const UtcTime t = utcFromUnix(unix);
+static void assertUtc(int64_t unixSecs, int y, int mo, int d, int h, int mi, int s) {
+  const UtcTime t = utcFromUnix(unixSecs);
   TEST_ASSERT_EQUAL_INT32(y, t.year);
   TEST_ASSERT_EQUAL_UINT8(mo, t.month);
   TEST_ASSERT_EQUAL_UINT8(d, t.day);
   TEST_ASSERT_EQUAL_UINT8(h, t.hour);
   TEST_ASSERT_EQUAL_UINT8(mi, t.minute);
   TEST_ASSERT_EQUAL_UINT8(s, t.second);
-  TEST_ASSERT_EQUAL_INT64(unix, unixFromUtc(t));
+  TEST_ASSERT_EQUAL_INT64(unixSecs, unixFromUtc(t));
 }
 
 static void test_epoch() { assertUtc(0, 1970, 1, 1, 0, 0, 0); }
