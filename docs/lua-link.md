@@ -401,7 +401,9 @@ UABORT                        -> OK                 (discard, any time)
    flash while handling it, and its receive FIFO (128 bytes) can't take a 234-byte line while flash is busy.
 3. On `OK <n>`: everything below `n` is done. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered
    chunk: send again from the oldest not done (`n`), forgetting the others in flight (their late replies are
-   ignored). Five such restarts in a row without progress: give up (`UABORT`).
+   ignored). `ER CRC`/`ER FORMAT` to a `UDATA` counts as a lost reply (wait for `ER GAP` or the timeout): if the
+   damaged line was a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. `UEND`
+   reads the whole slot back: allow it a few seconds. Five restarts in a row without progress: give up (`UABORT`).
 4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO holds 512 bytes and drops what doesn't fit. The tool keeps
    an estimate (bytes written minus 11 bytes/ms since the last write, counting only d − 1 of the d 10 ms ticks
    `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the estimate
