@@ -13,6 +13,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_sntp.h>
+#include <esp_timer.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <initializer_list>
@@ -1085,6 +1086,42 @@ static_assert(TSYNC_PORTAL_TIMEOUT_S >= 10 && TSYNC_PORTAL_TIMEOUT_S <= 3600, "T
 constexpr uint32_t kPortalHardLimitMs = 2UL * TSYNC_PORTAL_TIMEOUT_S * 1000UL;
 constexpr uint32_t kPortalJoinMs = 20000;  // a save's test join
 
+// The hard limit is checked by runPortal()'s loop, between calls to
+// WiFiManager's process(). One request can hold process() far longer: the
+// WebServer waits up to 5 s for EACH piece of a POST body (no total), so a
+// client trickling a large body keeps the access point up indefinitely. This
+// one-shot timer runs outside the loop task and ends the portal regardless,
+// kPortalWatchdogMarginMs after the hard limit (room for a normal close,
+// which restarts anyway). Armed only once the portal is about to start
+// (runPortal() never returns after that), stopped on the way out.
+constexpr uint32_t kPortalWatchdogMarginMs = 30000;
+esp_timer_handle_t g_portalWatchdog = nullptr;
+
+void portalWatchdogFired(void*) {
+  esp_wifi_stop();  // radio off first (the restart would stop it too)
+  esp_restart();
+}
+
+bool armPortalWatchdog() {
+  if (g_portalWatchdog == nullptr) {
+    esp_timer_create_args_t args;
+    memset(&args, 0, sizeof args);
+    args.callback = portalWatchdogFired;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "portal_wd";
+    if (esp_timer_create(&args, &g_portalWatchdog) != ESP_OK) {
+      g_portalWatchdog = nullptr;
+      return false;
+    }
+  }
+  const uint64_t us = (static_cast<uint64_t>(kPortalHardLimitMs) + kPortalWatchdogMarginMs) * 1000ULL;
+  return esp_timer_start_once(g_portalWatchdog, us) == ESP_OK;
+}
+
+void stopPortalWatchdog() {
+  if (g_portalWatchdog != nullptr) esp_timer_stop(g_portalWatchdog);
+}
+
 // A save the web handler accepted (checked), joined by the portal loop.
 struct PendingSave {
   bool pending;
@@ -1315,8 +1352,8 @@ bool joinPending(uint32_t opened) {
 }
 
 // Returns only if the portal never started (the guard refused, the setup
-// password is unusable, or the TX power cap failed). Once WiFiManager has
-// run, it ends in a reboot (see the end).
+// password is unusable, the TX power cap or the watchdog timer failed).
+// Once WiFiManager has run, it ends in a reboot (see the end).
 void runPortal() {
   if (!portalGuardHolds()) return;
   const tsync::PortalAuth auth = g_nets.portalAuth();
@@ -1376,6 +1413,12 @@ void runPortal() {
     blockPortalRoutes(wm);
     addOwnRoutes(wm);
   });
+  if (!armPortalWatchdog()) {
+    LOG("[portal] not opened: no watchdog timer\n");
+    wifiOff();
+    g_portalRunning = false;
+    return;
+  }
   wm.startConfigPortal(TSYNC_PORTAL_SSID, g_nets.apPassword());  // nullptr = open (first setup only)
   // Non-blocking, startConfigPortal() returns false even on success.
   if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");
@@ -1422,7 +1465,8 @@ void runPortal() {
   // (tsync::countsAsPowerUp), so it simply syncs. g_portalRunning stays set
   // until then: CRSF stays silent.
   LOG("[portal] closed, restarting\n");
-  delay(200);  // let the log line out
+  stopPortalWatchdog();  // the restart is next anyway
+  delay(200);            // let the log line out
   esp_restart();
 }
 
