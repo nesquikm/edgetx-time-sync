@@ -46,6 +46,7 @@ struct FakeHal : SyncHal {
   uint32_t currentSince = 0;
   int32_t ntpAfterMs = -1;        // NTP answers this long after startNtp (-1 = never)
   int radioOnFailures = 0;        // the next N radioOn() calls fail (the radio is on anyway)
+  int ntpStartFailures = 0;       // the next N startNtp() calls fail (TX power above the cap)
   uint32_t joinStart = 0, ntpStart = 0;
 
   uint32_t nowMs() override { return now; }
@@ -91,9 +92,14 @@ struct FakeHal : SyncHal {
     const int32_t f = candFailMs[current];
     return f >= 0 && now - currentSince >= static_cast<uint32_t>(f);
   }
-  void startNtp() override {
+  bool startNtp() override {
+    if (ntpStartFailures > 0) {
+      --ntpStartFailures;
+      return false;
+    }
     ++ntpStarts;
     ntpStart = now;
+    return true;
   }
   uint32_t ntpSyncCount() override {
     if (radio && ntpStarts > 0 && ntpAfterMs >= 0 && now - ntpStart >= static_cast<uint32_t>(ntpAfterMs) &&
@@ -459,6 +465,28 @@ static void test_radio_failure_skips_the_join() {
   TEST_ASSERT_EQUAL_UINT32(t0 + 30000, h.joinTimes[0]);
 }
 
+// startNtp() fails (the TX power read back above the cap after the join):
+// the attempt ends at once, radio off, a retry as usual.
+static void test_ntp_start_failure_ends_the_attempt() {
+  FakeHal h;
+  h.ntpStartFailures = 1;
+  h.connectAfterMs = 2000;
+  h.ntpAfterMs = 100;
+  SyncMachine m(h, kDefaults);
+  m.begin(true);
+  run(m, h, 2100);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::Connected));
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RadioFailed));
+  TEST_ASSERT_EQUAL(0, h.ntpStarts);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_EQUAL(1, h.radioOffs);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RetryScheduled));
+  run(m, h, 60000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.ntpStarts);
+}
+
 static void test_radio_failing_every_time_gives_up() {
   FakeHal h;
   h.radioOnFailures = 100;
@@ -809,6 +837,7 @@ int main(int, char**) {
   RUN_TEST(test_ntp_timeout_counts_from_the_connect);
   RUN_TEST(test_ntp_timeout_across_the_wrap);
   RUN_TEST(test_radio_failure_skips_the_join);
+  RUN_TEST(test_ntp_start_failure_ends_the_attempt);
   RUN_TEST(test_radio_failing_every_time_gives_up);
   RUN_TEST(test_falls_through_to_the_next_candidate);
   RUN_TEST(test_definite_failure_moves_on_at_once);

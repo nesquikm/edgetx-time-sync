@@ -110,7 +110,10 @@ void SyncMachine::step() {
         ntpCountAtRequest_ = hal_.ntpSyncCount();
         setState(SyncState::WaitNtp, now);
         hal_.onEvent(SyncEvent::Connected);
-        hal_.startNtp();
+        if (!hal_.startNtp()) {
+          hal_.onEvent(SyncEvent::RadioFailed);
+          finish(false);
+        }
       } else if (hal_.joinFailed() || reached(now, joinEndMs_)) {
         if (cand_ + 1 < candCount_ && !reached(now, connectEndMs_)) {
           hal_.onEvent(SyncEvent::JoinFailed);

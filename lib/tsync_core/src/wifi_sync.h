@@ -23,7 +23,7 @@ enum class SyncState : uint8_t { Idle, Connecting, WaitNtp, Done, GaveUp, NoNetw
 
 enum class SyncEvent : uint8_t {
   AttemptStarted,   // radio on, scan next (attempts() is the attempt number)
-  RadioFailed,      // radioOn() failed: attempt over without a scan or join
+  RadioFailed,      // radioOn() or startNtp() failed (the TX power cap): attempt over
   NoneInRange,      // the scan saw none of the known networks: attempt over
   JoinFailed,       // this candidate failed or timed out: trying the next
   Connected,        // station connected, NTP requested
@@ -71,7 +71,9 @@ class SyncHal {
   // True once the current join has failed for good (e.g. a wrong password),
   // so the next candidate needn't wait for joinTimeoutMs.
   virtual bool joinFailed() = 0;
-  virtual void startNtp() = 0;
+  // Asks NTP. Returns false if the transmit power is (or can't be shown to
+  // be) above the cap: the attempt then ends at once (RadioFailed).
+  virtual bool startNtp() = 0;
   // Incremented by the platform each time SNTP sets the clock.
   virtual uint32_t ntpSyncCount() = 0;
   // Stops SNTP and switches the radio off. Safe to call when already off.

@@ -198,7 +198,7 @@ class EspSyncHal : public tsync::SyncHal {
   void join(uint8_t i) override;
   bool connected() override { return WiFi.status() == WL_CONNECTED; }
   bool joinFailed() override { return g_joinFailed; }
-  void startNtp() override;
+  bool startNtp() override;
   uint32_t ntpSyncCount() override { return g_syncCount; }
   void radioOff() override;
   void onEvent(SyncEvent e) override;
@@ -546,7 +546,7 @@ void loadNetworks() {
 bool EspSyncHal::radioOn() {
   if (!WiFi.mode(WIFI_STA)) return false;
   WiFi.setAutoReconnect(false);
-  return capTxPower(STA_STARTED_BIT);
+  return capTxPower(STA_STARTED_BIT) && txPowerWithinCap();  // set, then read back
 }
 
 // One blocking scan (hidden networks not listed). If an SSID shows on several
@@ -606,10 +606,14 @@ void EspSyncHal::join(uint8_t i) {
   WiFi.begin(p.ssid, p.pass, t.channel, t.bssid);
 }
 
-void EspSyncHal::startNtp() {
+// False (the machine ends the attempt) if the power read back is above the
+// cap and can't be brought down: the join may have changed it.
+bool EspSyncHal::startNtp() {
   capTxPower(STA_STARTED_BIT);  // again, in case the join changed it; just logged if it fails
+  if (!txPowerWithinCap()) return false;
   LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
   if (tcpip_callback(sntpStartInLwip, nullptr) != ERR_OK) LOG("[ntp] could not start SNTP\n");
+  return true;
 }
 
 void EspSyncHal::radioOff() {
@@ -624,7 +628,7 @@ void EspSyncHal::onEvent(SyncEvent e) {
       LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
       break;
     case SyncEvent::RadioFailed:
-      LOG("[wifi] radio not started at the capped TX power: attempt skipped\n");
+      LOG("[wifi] TX power not within the cap: attempt ended\n");
       break;
     case SyncEvent::Connected: {  // logged by startNtp()
       const uint8_t c = g_sync.candidate();
