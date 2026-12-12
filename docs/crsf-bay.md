@@ -41,7 +41,8 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 - The internal ELRS module can keep running. The only internal/external pairing EdgeTX forbids is an internal ISRM
   module with an external Ghost module (✅ `areModulesConflicting()` in
   [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp)).
-- The bay's power is the raw 2S battery (6.6–8.4 V), so you need a **5 V buck converter**.
+- The bay's power is the raw 2S battery (6.6–8.4 V), so you need a **5 V buck converter** (spec under
+  [Wiring](#wiring)).
 - The S.Port line is **half-duplex and inverted** (idle low): the radio sends its own frames on the same wire.
   On the STM32H7, EdgeTX's "normal" CRSF polarity turns the USART's own pin inversion on, and it enables a
   pull-down ([`hal/module_port.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/hal/module_port.cpp),
@@ -66,8 +67,8 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   (`MODULE_ALIVE_TIMEOUT`), and sends the model-ID frame again when it comes back; replying at half that period keeps
   the "module" alive. If a reply ever collides with a radio frame, the radio drops it (bad CRC) and the next one
   comes 250 ms later. The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
-  waiting for NTP (a re-sync with `TSYNC_RESYNC_HOURS`), so that Wi-Fi can't delay a reply into the next radio
-  frame.
+  waiting for NTP (a re-sync with `TSYNC_RESYNC_HOURS`) or while the setup portal is open, so that Wi-Fi can't delay
+  a reply into the next radio frame.
 - The bay's power follows the external module, so selecting the "Clock sync" model and leaving it again quickly
   powers the ESP32 up and down. **Three quick model switches in a row open the setup portal**, as three quick power
   cycles do on the AUX route: an **open** Wi-Fi access point for 5 minutes, unless you set `TSYNC_PORTAL_PASSWORD`
@@ -90,7 +91,8 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   🟡 The firmware detects the baud rate itself: it starts at 400000 and, if no valid CRSF frame arrives within about
   1 s, alternates between 400000 and 115200 until one locks. The USB log says which one did. So either setting
   works; **400k** is recommended (a 4 ms frame period instead of 16 ms).
-- At power-up, until the firmware has configured it, GPIO21 is the ESP32's UART0 TX: it idles high and carries the
+- After any reset (power-up, brownout, watchdog, crash or software restart), until the firmware has configured it,
+  GPIO21 is the ESP32's UART0 TX: it idles high and carries the
   ROM boot log onto the idle-low bay line for a fraction of a second; while the firmware sets up its UART, the pin
   also has a weak pull-up for a moment. Through the 1 kΩ resistor this is harmless, and the radio discards it (no
   valid frame). Keep VBAT well away from the S.Port wire: PA9 is an FT_u pin, and with EdgeTX's pull-down enabled it
@@ -107,7 +109,21 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
  S.Port (PA9, half-duplex) ◄──[ 1 kΩ ]──────────────────────── GPIO21 (TX / D6)
 ```
 
-Check the buck converter's output with a meter **before** connecting the ESP32. Fixed-output modules get mixed up.
+The buck converter:
+- **input rated 20 V or more** (24 V or more is better): the bay's power is switched on hard (PD4), and a
+  hot-switched 8.4 V pack can ring to twice its voltage or more, ~17 V
+  ([electrical.md §1.4](electrical.md#14-power-supply-regulator-current), AN88);
+- **output 5 V, at least 0.5 A** (Wi-Fi peaks; the ESP32-C3 datasheet asks for a 0.5 A supply).
+
+**Measure the bay's VBAT pin before wiring the buck's input to it.** With the "Clock sync" model selected
+(external module CRSF, so the bay is live) it should read the radio's battery voltage, 6.6–8.4 V, against the bay's
+GND; with the external module off it should drop to near 0 V (🟡 expected).
+
+Then power the buck alone from the bay and check its output with a meter **before** connecting the ESP32.
+Fixed-output modules get mixed up.
+- **Accept 4.75–5.25 V.**
+- **Anything outside that range: STOP, don't connect the ESP32** (the same rule as the AUX header,
+  [electrical.md, Measure before you plug in](electrical.md#measure-before-you-plug-in), step 2).
 
 **Measure the bay's S.Port pin before connecting anything to it.** Select the "Clock sync" model (external module
 CRSF, so the bay is live) and check:
@@ -117,8 +133,12 @@ CRSF, so the bay is live) and check:
   see them.
 
 If the pin idles high, or swings above 3.3 V, **stop**: this route's assumptions don't hold for your radio.
-**Never plug USB into the ESP32 while the buck feeds it:** the board's 5V pad is its USB VBUS (see
+**Never plug USB into the ESP32 while it is wired to the buck:** the board's 5V pad is its USB VBUS (see
 [electrical.md §1.5](electrical.md#15-back-feeding-never-usb-and-the-radio-at-the-same-time)).
+
+For insulation and mounting (Kapton on the board's underside and over the XIAO's live BAT+/BAT− pads, foam tape,
+strain relief, antenna placement) follow step 6, *Mount the board*, of the README's
+[Installing it in the radio](../README.md#installing-it-in-the-radio); insulate the buck module the same way.
 
 ## Radio setup (dedicated "Clock sync" model)
 
