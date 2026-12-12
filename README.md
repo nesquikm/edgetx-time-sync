@@ -136,9 +136,11 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
 ### Without a toolchain (browser flasher)
 
 1. Get `merged-<env>.bin` (e.g. `merged-supermini_esp32c3.bin`) from the GitHub Actions run of the commit you want (artifact *firmware*), or build it
-   yourself with `tools/merge_bin.sh <env>`. It refuses to run while `include/secrets.h` exists, because the image
-   would then contain your Wi-Fi passwords in plain text; move the file away first, or pass `--allow-secrets` for
-   an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`). The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
+   yourself with `tools/merge_bin.sh <env>`. It refuses to run while a `secrets.h` exists in `include/`, `src/` or
+   `lib/`, or if the firmware was built with credentials some other way (e.g. a `TSYNC_PORTAL_PASSWORD` `-D` flag),
+   because the image would then contain them in plain text; move the file away first, or pass `--allow-secrets` for
+   an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`, which writes
+   `merged-<env>-PRIVATE.bin`). The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
    `supermini_esp32c3`). For the [CRSF route](docs/crsf-bay.md), build the image yourself:
    `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf`.
 2. Open Espressif's web flasher **https://espressif.github.io/esptool-js/** in Chrome or Edge. Connect the board

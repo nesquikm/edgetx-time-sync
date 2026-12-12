@@ -52,6 +52,13 @@ using tsync::UtcTime;
 
 namespace {
 
+#if TSYNC_HAVE_SECRETS || defined(TSYNC_PORTAL_PASSWORD)
+// Credentials are compiled in. tools/merge_bin.sh refuses to merge an image
+// that contains this string (unless --allow-secrets). Logged at boot, so it
+// is always linked.
+const char kPrivateBuildMarker[] = "TSYNC-PRIVATE-BUILD: Wi-Fi credentials compiled in";
+#endif
+
 // ------------------------------------------------------------------ state --
 volatile bool g_clockSynced = false;   // set once SNTP has set the clock
 volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
@@ -717,6 +724,9 @@ void setup() {
       "NMEA",
 #endif
       TSYNC_TX_PIN);
+#if TSYNC_HAVE_SECRETS || defined(TSYNC_PORTAL_PASSWORD)
+  LOG("[tsync] %s\n", kPrivateBuildMarker);
+#endif
 
   if (portal) runPortal();  // reboots once the portal has run
 
