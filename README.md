@@ -353,11 +353,13 @@ docs/             electrical.md, crsf-bay.md, schematic.svg
 
 `lib/DNSServer` has the same name, class and API as the arduino-esp32 framework's DNSServer library, and
 PlatformIO's library finder looks in the project's `lib/` before the framework's libraries, so WiFiManager's
-`#include <DNSServer.h>` resolves to it (`pio run -v` shows it in the dependency graph under WiFiManager). Three
-checks keep it that way: `src/main.cpp` fails to compile if `<DNSServer.h>` is any other header; after a build,
+`#include <DNSServer.h>` resolves to it. `pio run -v -e <env> -t compiledb` prints the dependency graph, with
+`DNSServer @ 1.0.0` from `lib/DNSServer` under WiFiManager (it also writes a git-ignored `compile_commands.json`; a
+plain `pio run -v` fails at the image step with this platform version). Three checks keep it that way:
+`src/main.cpp` fails to compile if `<DNSServer.h>` is any other header; after a build,
 `tools/check_dns_override.sh <env>...` fails if any build dependency file mentions the framework's DNSServer, if
-WiFiManager wasn't compiled against `lib/DNSServer/src/DNSServer.h`, or if the firmware contains the framework
-DNSServer's own functions; and CI runs that script for all four environments. The parser itself is
+WiFiManager wasn't compiled against `lib/DNSServer/src/DNSServer.h`, or if the firmware contains any `DNSServer::`
+function that `lib/DNSServer` doesn't declare (it reads `.pio/build`, or `$PLATFORMIO_BUILD_DIR` if set); and CI runs that script for all four environments. The parser itself is
 `lib/tsync_core/src/captive_dns.*`, unit-tested and fuzzed under AddressSanitizer/UBSan in `test/test_dns`.
 
 ## Credits and references

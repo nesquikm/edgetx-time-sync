@@ -4,30 +4,42 @@
 # DNSServer.cpp, which overflows on a crafted query, was neither compiled
 # nor linked.
 #   tools/check_dns_override.sh xiao_esp32c3 [more envs...]
+# The build directory is $PLATFORMIO_BUILD_DIR if set, else .pio/build (a
+# build_dir set in platformio.ini isn't followed).
 set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: $0 <pio-env>..." >&2; exit 2; }
 cd "$(dirname "$0")/.."
 
 die() { echo "check_dns_override.sh: $*" >&2; exit 1; }
 
+# Every DNSServer:: function lib/DNSServer/src/DNSServer.h declares; any
+# other DNSServer:: symbol in the firmware comes from somewhere else.
+own='^DNSServer::(DNSServer|~DNSServer|start|stop|processNextRequest|setErrorReplyCode|setTTL)\('
+
 for env in "$@"; do
-  b=".pio/build/$env"
+  b="${PLATFORMIO_BUILD_DIR:-.pio/build}/$env"
   [ -f "$b/firmware.elf" ] || die "$b/firmware.elf is missing: run 'pio run -e $env' first"
+  [ -f "$b/firmware.bin" ] || die "$b/firmware.bin is missing: run 'pio run -e $env' first"
+  [ ! "$b/firmware.elf" -nt "$b/firmware.bin" ] || die "$b/firmware.bin is older than firmware.elf: rebuild"
 
   # 1. Nothing in the build depends on the framework's DNSServer sources.
-  if grep -rl --include='*.d' 'libraries/DNSServer/' "$b" >/dev/null; then
-    die "$env: the framework DNSServer is part of the build"
-  fi
+  #    grep: 0 = found, 1 = not found, anything else = it couldn't search.
+  rc=0
+  grep -rlq --include='*.d' 'libraries/DNSServer/' "$b" || rc=$?
+  [ $rc -ne 0 ] || die "$env: the framework DNSServer is part of the build"
+  [ $rc -eq 1 ] || die "$env: could not search the dependency files (grep exit $rc)"
   # 2. WiFiManager was compiled against our header.
-  wm_dep="$(find "$b" -name WiFiManager.cpp.d | head -1)"
+  wm_dep="$(find "$b" -name WiFiManager.cpp.d -print -quit)"
   [ -n "$wm_dep" ] || die "$env: WiFiManager.cpp.d not found"
   grep -q 'lib/DNSServer/src/DNSServer.h' "$wm_dep" || die "$env: WiFiManager did not include lib/DNSServer/src/DNSServer.h"
-  # 3. The firmware has our parser and none of the framework DNSServer's own methods.
+  # 3. The firmware has our parser, and its DNSServer:: functions are all ours.
   syms="$(pio pkg exec -p toolchain-riscv32-esp -- riscv32-esp-elf-nm -C "$b/firmware.elf")"
   grep -q 'tsync::buildCaptiveDnsReply' <<<"$syms" || die "$env: tsync::buildCaptiveDnsReply is not linked"
-  grep -q 'DNSServer::processNextRequest' <<<"$syms" || die "$env: no DNSServer::processNextRequest at all"
-  if grep -E 'DNSServer::(replyWithIP|replyWithCustomCode|downcaseAndRemoveWwwPrefix|requestIncludesOnlyOneQuestion)' <<<"$syms"; then
-    die "$env: framework DNSServer code is linked"
-  fi
+  # nm lines: [address] type name; keep the names.
+  dns="$(sed -E 's/^[[:xdigit:] ]*[[:alpha:]] //' <<<"$syms" | grep '^DNSServer::' || true)"
+  grep -q '^DNSServer::processNextRequest(' <<<"$dns" || die "$env: no DNSServer::processNextRequest at all"
+  foreign="$(grep -Ev "$own" <<<"$dns" || true)"
+  [ -z "$foreign" ] || die "$env: DNSServer code that isn't ours is linked:
+$foreign"
   echo "$env: DNS override OK"
 done
