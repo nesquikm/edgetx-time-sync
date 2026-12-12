@@ -1,0 +1,8 @@
+{
+  "name": "tsync_core",
+  "version": "1.0.0",
+  "description": "Hardware-independent NMEA/CRSF time-sentence builders and sync policy for tx16s-mk3-time-sync",
+  "license": "MIT",
+  "frameworks": "*",
+  "platforms": "*"
+}

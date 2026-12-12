@@ -1,0 +1,182 @@
+#include <string.h>
+#include <unity.h>
+
+#include "../edgetx_model.h"
+#include "civil_time.h"
+#include "nmea.h"
+#include "sync_policy.h"
+
+using namespace tsync;
+
+void setUp() {}
+void tearDown() {}
+
+static UtcTime T(int y, int mo, int d, int h, int mi, int s, int ms = 0) {
+  UtcTime t{};
+  t.year = y;
+  t.month = static_cast<uint8_t>(mo);
+  t.day = static_cast<uint8_t>(d);
+  t.hour = static_cast<uint8_t>(h);
+  t.minute = static_cast<uint8_t>(mi);
+  t.second = static_cast<uint8_t>(s);
+  t.millis = static_cast<uint16_t>(ms);
+  return t;
+}
+
+// Classic reference sentence (NMEA docs): checksum must come out as 0x47.
+static void test_checksum_reference_sentence() {
+  const char* body = "GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,";
+  TEST_ASSERT_EQUAL_HEX8(0x47, nmeaChecksum(body, strlen(body)));
+}
+
+static void test_checksum_empty_is_zero() { TEST_ASSERT_EQUAL_HEX8(0, nmeaChecksum("", 0)); }
+
+static void test_finish_uses_uppercase_hex_and_crlf() {
+  char buf[32] = "$GPTXT,Z";  // checksum: G^P^T^X^T^,^Z
+  const size_t n = nmeaFinish(buf, sizeof buf);
+  TEST_ASSERT_EQUAL(strlen(buf), n);
+  TEST_ASSERT_EQUAL_CHAR('*', buf[n - 5]);
+  TEST_ASSERT_EQUAL_CHAR('\r', buf[n - 2]);
+  TEST_ASSERT_EQUAL_CHAR('\n', buf[n - 1]);
+  for (size_t i = n - 4; i < n - 2; ++i) {
+    TEST_ASSERT_TRUE((buf[i] >= '0' && buf[i] <= '9') || (buf[i] >= 'A' && buf[i] <= 'F'));
+  }
+  TEST_ASSERT_TRUE(parseLikeEdgeTx(buf).ok);
+}
+
+static void test_finish_rejects_small_buffer_and_missing_dollar() {
+  char small[10] = "$GPABC";  // needs 6 + 5 + 1 = 12
+  TEST_ASSERT_EQUAL(0, nmeaFinish(small, sizeof small));
+  char nodollar[32] = "GPABC";
+  TEST_ASSERT_EQUAL(0, nmeaFinish(nodollar, sizeof nodollar));
+}
+
+static void test_gga_exact_text() {
+  char buf[kNmeaMaxSentence];
+  const size_t n = buildGga(buf, sizeof buf, T(2026, 12, 12, 9, 5, 7, 250));
+  TEST_ASSERT_TRUE(n > 0);
+  // Body checked character by character; checksum verified by the model.
+  TEST_ASSERT_EQUAL_STRING_LEN("$GPGGA,090507.25,,,,,0,00,,,M,,M,,*", buf, 35);
+  ParsedNmea p = parseLikeEdgeTx(buf);
+  TEST_ASSERT_TRUE(p.ok);
+  TEST_ASSERT_EQUAL_STRING("GGA", p.type);
+  TEST_ASSERT_EQUAL(15u, p.fields.size());       // id + 14 standard GGA fields
+  TEST_ASSERT_EQUAL_STRING("0", p.fields[6].c_str());  // fix quality 0: no position
+  TEST_ASSERT_TRUE(p.fields[2].empty());
+  TEST_ASSERT_TRUE(p.fields[4].empty());
+}
+
+static void test_rmc_active_exact_and_radio_reads_it() {
+  char buf[kNmeaMaxSentence];
+  const size_t n = buildRmc(buf, sizeof buf, T(2026, 3, 4, 17, 8, 9, 990), FixStatus::Active);
+  TEST_ASSERT_TRUE(n > 0);
+  TEST_ASSERT_EQUAL_STRING_LEN("$GPRMC,170809.99,A,,,,,,,040326,,,A*", buf, 36);
+  ParsedNmea p = parseLikeEdgeTx(buf);
+  TEST_ASSERT_TRUE(p.ok);
+  TEST_ASSERT_EQUAL_STRING("RMC", p.type);
+  TEST_ASSERT_EQUAL(13u, p.fields.size());  // id + 12 fields (NMEA 2.3)
+  RadioAdjust r = radioAdjustFromRmc(p);
+  TEST_ASSERT_TRUE(r.called);
+  TEST_ASSERT_TRUE(r.accepted);
+  TEST_ASSERT_EQUAL(2026, r.year);
+  TEST_ASSERT_EQUAL(3, r.mon);
+  TEST_ASSERT_EQUAL(4, r.day);
+  TEST_ASSERT_EQUAL(17, r.hour);
+  TEST_ASSERT_EQUAL(8, r.min);
+  TEST_ASSERT_EQUAL(9, r.sec);  // fraction is dropped, never rounded up
+}
+
+static void test_rmc_void_is_ignored_by_radio() {
+  char buf[kNmeaMaxSentence];
+  TEST_ASSERT_TRUE(buildRmc(buf, sizeof buf, T(2026, 3, 4, 17, 8, 9), FixStatus::Void) > 0);
+  ParsedNmea p = parseLikeEdgeTx(buf);
+  TEST_ASSERT_TRUE(p.ok);
+  TEST_ASSERT_EQUAL_STRING("V", p.fields[2].c_str());
+  TEST_ASSERT_EQUAL_STRING("N", p.fields[12].c_str());
+  TEST_ASSERT_FALSE(radioAdjustFromRmc(p).called);
+}
+
+static void test_two_digit_year() {
+  char buf[kNmeaMaxSentence];
+  buildRmc(buf, sizeof buf, T(2000, 1, 2, 3, 4, 5), FixStatus::Active);
+  TEST_ASSERT_EQUAL_STRING("020100", parseLikeEdgeTx(buf).fields[9].c_str());
+  buildRmc(buf, sizeof buf, T(2009, 10, 31, 3, 4, 5), FixStatus::Active);
+  TEST_ASSERT_EQUAL_STRING("311009", parseLikeEdgeTx(buf).fields[9].c_str());
+  buildRmc(buf, sizeof buf, T(2099, 12, 31, 3, 4, 5), FixStatus::Active);
+  TEST_ASSERT_EQUAL_STRING("311299", parseLikeEdgeTx(buf).fields[9].c_str());
+}
+
+// The 2070 trap: an unsynced ESP32 clock reads 1970. If that were sent with
+// status A, EdgeTX would compute 2000 + 70 = 2070. The policy must say Void.
+static void test_unsynced_1970_never_goes_out_active() {
+  const UtcTime epoch = utcFromUnix(5);  // 1970-01-01 00:00:05, a few s after boot
+  TEST_ASSERT_EQUAL(1970, epoch.year);
+  const FixStatus st = decideStatus(false, epoch);
+  TEST_ASSERT_TRUE(st == FixStatus::Void);
+  // Even if a bug set "synced", the year guard still holds.
+  TEST_ASSERT_TRUE(decideStatus(true, utcFromUnix(3600 * 12)) == FixStatus::Void);
+  char buf[kNmeaMaxSentence];
+  buildRmc(buf, sizeof buf, epoch, st);
+  TEST_ASSERT_FALSE(radioAdjustFromRmc(parseLikeEdgeTx(buf)).called);
+}
+
+static void test_every_sentence_fits_nmea_limit_and_edgetx_buffers() {
+  char buf[kNmeaMaxSentence];
+  // Walk a few days in 37 s steps, both statuses.
+  for (int64_t s = 1767225600; s < 1767225600 + 3 * 86400; s += 37) {
+    const UtcTime t = utcFromUnix(s, static_cast<uint16_t>(s % 1000));
+    size_t n = buildGga(buf, sizeof buf, t);
+    TEST_ASSERT_TRUE(n > 0 && n <= 82);
+    TEST_ASSERT_TRUE(parseLikeEdgeTx(buf).ok);
+    n = buildRmc(buf, sizeof buf, t, decideStatus(true, t));
+    TEST_ASSERT_TRUE(n > 0 && n <= 82);
+    ParsedNmea p = parseLikeEdgeTx(buf);
+    TEST_ASSERT_TRUE(p.ok);
+    RadioAdjust r = radioAdjustFromRmc(p);
+    if (r.called) {
+      // Whatever we mark Active, the radio must accept and decode exactly.
+      TEST_ASSERT_TRUE(r.accepted);
+      TEST_ASSERT_EQUAL(t.year, r.year);
+      TEST_ASSERT_EQUAL(t.month, r.mon);
+      TEST_ASSERT_EQUAL(t.day, r.day);
+      TEST_ASSERT_EQUAL(t.hour, r.hour);
+      TEST_ASSERT_EQUAL(t.minute, r.min);
+      TEST_ASSERT_EQUAL(t.second, r.sec);
+    }
+  }
+}
+
+static void test_builders_reject_bad_input() {
+  char buf[kNmeaMaxSentence];
+  TEST_ASSERT_EQUAL(0, buildGga(buf, 20, T(2026, 1, 1, 1, 1, 1)));  // too small
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, 30, T(2026, 1, 1, 1, 1, 1), FixStatus::Active));
+  TEST_ASSERT_EQUAL(0, buildGga(buf, sizeof buf, T(2026, 1, 1, 24, 0, 0)));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 13, 1, 1, 0, 0), FixStatus::Active));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 1, 0, 1, 0, 0), FixStatus::Active));
+  TEST_ASSERT_EQUAL(0, buildGga(nullptr, 10, T(2026, 1, 1, 1, 1, 1)));
+}
+
+static void test_centiseconds_truncate() {
+  char buf[kNmeaMaxSentence];
+  buildGga(buf, sizeof buf, T(2026, 1, 1, 23, 58, 59, 999));
+  TEST_ASSERT_EQUAL_STRING("235859.99", parseLikeEdgeTx(buf).fields[1].c_str());
+  buildGga(buf, sizeof buf, T(2026, 1, 1, 0, 0, 0, 5));
+  TEST_ASSERT_EQUAL_STRING("000000.00", parseLikeEdgeTx(buf).fields[1].c_str());
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_checksum_reference_sentence);
+  RUN_TEST(test_checksum_empty_is_zero);
+  RUN_TEST(test_finish_uses_uppercase_hex_and_crlf);
+  RUN_TEST(test_finish_rejects_small_buffer_and_missing_dollar);
+  RUN_TEST(test_gga_exact_text);
+  RUN_TEST(test_rmc_active_exact_and_radio_reads_it);
+  RUN_TEST(test_rmc_void_is_ignored_by_radio);
+  RUN_TEST(test_two_digit_year);
+  RUN_TEST(test_unsynced_1970_never_goes_out_active);
+  RUN_TEST(test_every_sentence_fits_nmea_limit_and_edgetx_buffers);
+  RUN_TEST(test_builders_reject_bad_input);
+  RUN_TEST(test_centiseconds_truncate);
+  return UNITY_END();
+}

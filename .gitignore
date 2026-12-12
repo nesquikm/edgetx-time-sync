@@ -1,0 +1,17 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+
+# Wi-Fi credentials: never commit
+include/secrets.h
+secrets.h
+
+# Build artefacts / OS junk
+*.bin
+*.elf
+*.map
+.DS_Store
+__pycache__/
+*.pyc
