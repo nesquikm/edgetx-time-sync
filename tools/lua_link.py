@@ -23,8 +23,10 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
 
 SSIDs are printed with non-printable bytes as \\xHH (and a backslash as \\\\); the
 SSID arguments accept the same escapes. Passwords are read with getpass (or one
-line from stdin with --password-stdin), never from the command line, and never
-printed, not even with -v.
+line from stdin with --password-stdin), never from the command line (`raw` refuses
+ADD/PPWSET with a password), and never printed: -v and monitor show the password
+fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an echoing
+adapter), and in a line that doesn't parse they mask every run of hex digits.
 
 Exit codes: 0 = OK, 1 = an ER reply, no reply, or a malformed reply, 2 = usage error.
 """
@@ -76,7 +78,8 @@ ER_TEXT = {
     "INTERNAL": "a reply didn't fit (a firmware bug)",
 }
 
-# Requests whose fields carry a password: (command, index of the field in the tokens).
+# Requests whose fields carry a password: (command, index of the field in the tokens). That
+# field and any after it are never printed.
 SECRET_FIELD = {"ADD": 2, "PPWSET": 1}
 
 _HEX4 = re.compile(rb"[0-9A-F]{4}")
@@ -84,6 +87,7 @@ _WORD = re.compile(rb"[A-Z]{1,8}")
 _HEXFIELD = re.compile(r"(?:[0-9A-F]{2})+")
 _INT = re.compile(r"-?(?:0|[1-9][0-9]*)")
 _LETTERS = re.compile(r"[A-Z]+")
+_HEXRUN = re.compile(r"[0-9A-Fa-f]{2,}")
 
 
 class ProtocolError(ValueError):
@@ -325,6 +329,28 @@ def printable(s):
     return "".join(out)
 
 
+def redact(line):
+    """A line sent or received (bytes, terminator optional) -> printable text that shows no password.
+
+    A line that parses (as a reply, or as a request) is shown with the password field of ADD /
+    PPWSET, and any field after it, as <hidden>. A line that doesn't parse may still be a damaged
+    ADD/PPWSET (an echo, a garbled byte), so every run of 2 or more hex digits in it is shown as
+    that many "?": no byte of a hex-encoded password survives, only lone digits between other
+    characters. (Noise like a boot log loses its numbers and words such as "cafe" too.)
+    """
+    line = bytes(line).rstrip(b"\r\n")
+    for request in (False, True):
+        try:
+            pid, tokens = parse_line(line, request=request)
+        except ProtocolError:
+            continue
+        idx = SECRET_FIELD.get(tokens[0])
+        if idx is not None and idx < len(tokens):
+            tokens = tokens[:idx] + ["<hidden>"]
+        return "TS1 %s %s*%s" % (pid, " ".join(tokens), line[-4:].decode("ascii"))
+    return _HEXRUN.sub(lambda m: "?" * len(m.group(0)), printable(line))
+
+
 def parse_escaped(arg):
     """An SSID argument -> bytes: \\xHH and \\\\ escapes (as printable() writes them), else UTF-8."""
     out = bytearray()
@@ -411,23 +437,20 @@ class Link:
                 return None
             self.buf += self.port.read(max(1, getattr(self.port, "in_waiting", 0) or 0))
 
-    def _shown(self, tokens, line):
-        idx = SECRET_FIELD.get(tokens[0])
-        if idx is None or idx >= len(tokens):
-            return line.decode("ascii").rstrip("\n")
-        t = list(tokens)
-        t[idx] = "<hidden>"
-        body = line.decode("ascii").rstrip("\n")
-        return "%s %s*%s" % (body[:8], " ".join(t), body[-4:])
-
     def request(self, tokens):
-        """Send [CMD, field...]; return the reply tokens [OK|ER, field...]."""
+        """Send [CMD, field...]; return the reply tokens [OK|ER, field...].
+
+        Sets self.resent: the reply came to a re-send after a timeout or an ER CRC, so the first
+        send may have been executed (its reply lost). Re-sends after ER RATE/WAIT don't count:
+        those weren't executed.
+        """
         if not self.drained:
             self.drain()
         rid = "%04X" % self._take_id()
         line = encode_line(rid, tokens, request=True)
-        shown = self._shown(tokens, line)
+        shown = redact(line)
         tries = backoffs = 0
+        self.resent = False
         while True:
             if self.verbose:
                 self.log("> " + shown)
@@ -436,12 +459,15 @@ class Link:
             reply = self._await(rid)
             if reply is None:
                 if tries < self.TRIES:
+                    self.resent = True
                     continue
                 raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
             if (reply[0] == "ER" and len(reply) > 1 and reply[1] in self.BACKOFF
                     and backoffs < self.MAX_BACKOFFS):
                 backoffs += 1
                 tries = 0
+                if reply[1] == "CRC":
+                    self.resent = True
                 self.sleep(self.BACKOFF[reply[1]])
                 continue
             return reply
@@ -453,7 +479,7 @@ class Link:
             if raw is None:
                 return None
             if self.verbose:
-                self.log("< " + printable(raw))
+                self.log("< " + redact(raw))
             try:
                 pid, tokens = parse_line(raw)
             except ProtocolError:
@@ -524,12 +550,17 @@ PPW_TEXT = {"COMPILED": "compiled in", "SET": "set",
             "LOCKED": "unreadable: the portal refuses to open"}
 
 
+WRAPPED = "invalid (negative: the ESP32's 32-bit clock wrapped after 2038-01-19)"
+
+
 def cmd_status(link, a, out):
     d = link.call(["STATUS"])
     utc, last = int(d["utc"]), int(d["last"])
     out("synced:      %s" % ("yes" if d["synced"] == "1" else "no"))
-    out("UTC time:    %s" % (iso(utc) if utc else "unknown (not synced)"))
-    if last:
+    out("UTC time:    %s" % (WRAPPED if utc < 0 else iso(utc) if utc else "unknown (not synced)"))
+    if last < 0:
+        out("last sync:   " + WRAPPED)
+    elif last:
         ago = " (%d s ago)" % (utc - last) if utc >= last else ""
         out("last sync:   %s%s" % (iso(last), ago))
     else:
@@ -686,7 +717,10 @@ def cmd_portal(link, a, out):
     try:
         link.call(["PORTAL", "OPEN"])
     except ErReply as e:
-        if e.err != "PORTAL":  # a retry after a lost OK finds the portal already open
+        # As the radio tool does: ER PORTAL to a re-send is the success asked for (the first
+        # send's OK got lost after it opened the portal). To the first send it means the portal
+        # was open already: an error, like any other request then.
+        if e.err != "PORTAL" or not link.resent:
             raise
     out("setup portal opening: join the ESP32's access point (TX16S-TimeSync) and browse to 192.168.4.1; "
         "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
@@ -694,6 +728,11 @@ def cmd_portal(link, a, out):
 
 def cmd_raw(link, a, out):
     tokens = [a.cmd] + a.fields
+    idx = SECRET_FIELD.get(a.cmd.upper())
+    if idx is not None and any(f != "-" for f in tokens[idx:]):
+        raise UsageError("raw %s would take a password on the command line (shell history, ps): use "
+                         "%s instead, or '-' for no password" % (a.cmd.upper(),
+                                                                "add" if a.cmd.upper() == "ADD" else "ppw-set"))
     reply = link.request(tokens)
     out(" ".join(reply))
     try:
@@ -716,12 +755,15 @@ def cmd_monitor(link, a, out):
             raw = link.read_line(link.clock() + 3600)
             if raw is None:
                 continue
-            try:
-                parse_line(raw)
-                tag = "frame"
-            except ProtocolError:
-                tag = "noise"
-            out("%10.3f  %-5s %s" % (link.clock() - start, tag, printable(raw)))
+            tag = "noise"
+            for request in (False, True):   # a reply, or a request echoed back
+                try:
+                    parse_line(raw, request=request)
+                    tag = "frame"
+                    break
+                except ProtocolError:
+                    pass
+            out("%10.3f  %-5s %s" % (link.clock() - start, tag, redact(raw)))
     except KeyboardInterrupt:
         return 0
 
@@ -742,7 +784,7 @@ def build_parser():
     ap.add_argument("--baud", type=int, default=115200, help="default 115200")
     ap.add_argument("--timeout", type=float, default=1.0, help="seconds to wait for a reply (default 1.0)")
     ap.add_argument("-v", "--verbose", action="store_true",
-                    help="print every line sent/received (passwords hidden)")
+                    help="print every line sent/received (passwords hidden, also in lines echoed back)")
     sub = ap.add_subparsers(dest="command", metavar="COMMAND")
     sub.add_parser("hello", help="protocol, firmware version, board")
     sub.add_parser("status", help="sync status, time, network, portal password state")
@@ -766,10 +808,12 @@ def build_parser():
     p.add_argument("--yes", action="store_true", help="required")
     p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
     p.add_argument("--yes", action="store_true", help="required")
-    p = sub.add_parser("raw", help="send one request, print the reply and its decode")
+    p = sub.add_parser("raw", help="send one request, print the reply and its decode (not ADD/PPWSET with a "
+                                   "password: use add / ppw-set)")
     p.add_argument("cmd")
     p.add_argument("fields", nargs="*")
-    sub.add_parser("monitor", help="print every line received, with a timestamp, until Ctrl-C")
+    sub.add_parser("monitor", help="print every line received, with a timestamp, until Ctrl-C "
+                                   "(passwords hidden; hex runs masked in lines that don't parse)")
     return ap
 
 

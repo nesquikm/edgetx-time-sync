@@ -20,6 +20,15 @@ def h(b):
     return ll.encode_text(b)
 
 
+def assert_no_secret(tc, text, secrets):
+    """No password in text: not plain, not its hex, not any 8 hex digits (4 bytes) of it."""
+    for pw in secrets:
+        tc.assertNotIn(pw.decode("latin-1"), text)
+        hx = h(pw)
+        for i in range(len(hx) - 7):
+            tc.assertNotIn(hx[i:i + 8], text, "hex of a password in %r" % text)
+
+
 class FakeESP:
     """The vectors' fixture as a responder for ll.FakePort (frame-level errors aside)."""
 
@@ -410,6 +419,19 @@ class Commands(unittest.TestCase):
                   "pool.ntp.org", "0 ms", "pending:     no"):
             self.assertIn(s, self.out)
 
+    def test_status_after_2038(self):
+        # utc/last are int32 (32-bit time_t): past 2038-01-19T03:14:07Z they come out negative
+        esp = FakeESP()
+        esp.c_STATUS = lambda: ["OK", "1", "-2147483600", "-2147483648", "DONE", "OFF", "SET", "-", "0", "-",
+                                "-", "0", "0"]
+        self.assertEqual(self.run_cli("status", esp=esp), 0)
+        self.assertEqual(self.out.count("invalid (negative"), 2, self.out)
+        self.assertNotIn("1901", self.out)
+        esp.c_STATUS = lambda: ["OK", "0", "0", "0", "IDLE", "OFF", "SET", "-", "0", "-", "-", "0", "0"]
+        self.assertEqual(self.run_cli("status", esp=esp), 0)
+        self.assertIn("UTC time:    unknown (not synced)", self.out)
+        self.assertIn("last sync:   never", self.out)
+
     def test_list(self):
         self.assertEqual(self.run_cli("list"), 0)
         lines = self.out.splitlines()
@@ -548,11 +570,57 @@ class Commands(unittest.TestCase):
         self.assertTrue(self.esp.portal_open)
         self.assertIn("192.168.4.1", self.out)
         self.assertEqual(ll.parse_line(self.esp.lines[-1], True)[1], ["PORTAL", "OPEN"])
-        # A second request (or a retry after a lost OK) meets the open portal: still a success.
+        # A new request meets the open portal: ER PORTAL to a first send is an error (as in the
+        # radio tool: the portal was open already, this request didn't open it).
         esp = self.esp
-        self.assertEqual(self.run_cli("portal", "--yes", esp=esp), 0)
+        self.assertEqual(self.run_cli("portal", "--yes", esp=esp), 1)
+        self.assertIn("ER PORTAL", self.out)
         self.assertEqual(self.run_cli("status", esp=esp), 1)
         self.assertIn("ER PORTAL", self.out)
+
+    def test_portal_lost_ok(self):
+        # The OK is lost; the re-send (same line) meets the portal it opened: success.
+        esp = FakeESP()
+        sent = []
+
+        def lossy(line):
+            sent.append(line)
+            r = esp(line)
+            return None if len(sent) == 1 else r
+        self.esp = esp
+        port = ll.FakePort(lossy)
+        out = []
+        rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertIn("192.168.4.1", "\n".join(out))
+
+    def test_portal_er_portal_after_rate_is_an_error(self):
+        # ER RATE: the first send wasn't executed, so ER PORTAL to the re-send isn't ours.
+        seq = [["ER", "RATE"], ["ER", "PORTAL"]]
+        port = ll.FakePort(lambda req: ll.reply_to(req, seq.pop(0)))
+        out = []
+        rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 1)
+        self.assertIn("ER PORTAL", "\n".join(out))
+
+    def test_portal_er_portal_after_crc_is_success(self):
+        # ER CRC re-sends count as re-sends (as in the radio tool).
+        seq = [None, ["ER", "CRC"], ["ER", "PORTAL"]]
+
+        def r(req):
+            t = seq.pop(0)
+            return ll.reply_to(req, t) if t else None
+        seq.pop(0)
+        port = ll.FakePort(r)
+        out = []
+        rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(port.written), 2)
 
     def test_portal_busy(self):
         esp = FakeESP()
@@ -570,6 +638,19 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.run_cli("raw", "FOO"), 1)
         self.assertEqual(self.run_cli("raw", "NET", "a*b"), 1)   # refused locally
         self.assertEqual(self.esp.lines, [])
+
+    def test_raw_refuses_passwords(self):
+        for argv in (("raw", "ADD", h(b"lab"), h(b"password1")), ("raw", "add", h(b"lab"), h(b"password1")),
+                     ("raw", "PPWSET", h(b"password1")), ("raw", "ADD", h(b"lab"), "-", "x")):
+            self.assertEqual(self.run_cli(*argv), 2, argv)
+            self.assertIn("password on the command line", self.out)
+            self.assertNotIn(h(b"password1"), self.out)
+            self.assertEqual(self.esp.lines, [], argv)
+        # no password: allowed
+        self.assertEqual(self.run_cli("raw", "ADD", h(b"lab"), "-"), 0)
+        self.assertIn("OK ADDED 3", self.out)
+        self.assertEqual(self.run_cli("raw", "PPWSET", "-"), 1)
+        self.assertEqual(len(self.esp.lines), 1)
 
     def test_monitor(self):
         port = ll.FakePort(lambda req: None)
@@ -590,6 +671,80 @@ class Commands(unittest.TestCase):
         self.assertIn("noise boot noise", out[0])
         self.assertIn("frame TS1 001E OK*C756", out[1])
         self.assertTrue(port.closed)
+
+    def test_monitor_hides_passwords(self):
+        pw = b"sup3rsecret!"
+        long_pw = b"Q" * 63
+        psk = b"0123456789ABCDEF" * 4
+        add = ll.encode_line("0042", ["ADD", h(b"lab"), h(pw)])
+        add_long = ll.encode_line("0043", ["ADD", h(b"S" * 31), h(long_pw)])  # > 200 bytes: a request only
+        self.assertGreater(len(add_long), ll.MAX_REPLY_LEN)
+        add_psk = ll.encode_line("0044", ["ADD", h(b"lab"), h(psk)])
+        ppw = ll.encode_line("0045", ["PPWSET", h(pw)])
+        bad_crc = add[:-5] + (b"0000" if add[-5:-1] != b"0000" else b"1111") + b"\n"
+        cut = add[:40] + b"\n"                       # truncated mid-password
+        garbled = add[:30] + b"\xff" + add[31:]       # a damaged byte inside the password
+        feed = [add, add_long, add_psk, ppw, bad_crc, cut, garbled]
+        port = ll.FakePort(lambda req: None)
+        out = []
+
+        def read(n=1, _orig=port.read):
+            if not port.rx:
+                if not feed:
+                    raise KeyboardInterrupt
+                port.rx = feed.pop(0)
+            return _orig(n)
+        port.read = read
+        rc = ll.main(["/dev/fake", "monitor"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out), 7)
+        text = "\n".join(out)
+        assert_no_secret(self, text, (pw, long_pw, psk))
+        self.assertIn("frame TS1 0042 ADD 6C6162 <hidden>*", out[0])
+        self.assertIn("frame TS1 0043 ADD %s <hidden>*" % h(b"S" * 31), out[1])
+        self.assertIn("frame TS1 0044 ADD 6C6162 <hidden>*", out[2])
+        self.assertIn("frame TS1 0045 PPWSET <hidden>*", out[3])
+        for o in out[4:]:
+            self.assertIn("noise", o)
+
+    def test_verbose_echo_hides_passwords(self):
+        # A half-duplex adapter or a loopback echoes every request before the reply comes.
+        pw = b"sup3rsecret!"
+        long_pw = b"Q" * 63
+        for word, fields, ok in (("ADD", [h(b"lab"), h(pw)], ["OK", "ADDED", "3"]),
+                                 ("ADD", [h(b"lab"), h(long_pw)], ["OK", "ADDED", "3"]),
+                                 ("PPWSET", [h(pw)], ["OK"])):
+            def echo(req, _ok=ok):
+                damaged = req[:25] + b"#" + req[26:]
+                return req + damaged + ll.reply_to(req, _ok)
+            port = ll.FakePort(echo)
+            logs = []
+            link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=7, verbose=True,
+                           log=logs.append)
+            link.call([word] + fields)
+            text = "\n".join(logs)
+            assert_no_secret(self, text, (pw, long_pw))
+            self.assertIn("< TS1 0007 %s %s<hidden>*" % (word, "6C6162 " if word == "ADD" else ""), text)
+            self.assertEqual(sum(1 for l in logs if l.startswith("< ")), 3, logs)
+
+    def test_redact(self):
+        # lines that don't parse: every run of 2+ hex digits masked, words like FAST included
+        self.assertEqual(ll.redact(b"rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)"),
+                         "rst:0x1 (POWERON),boot:0x8 (SPI_??ST_FLASH_BOOT)")
+        self.assertEqual(ll.redact(b"ets Jun  8 2016 00:22:57\r\n"), "ets Jun  8 ???? ??:??:??")
+        self.assertEqual(ll.redact(b"x\x00y\\"), r"x\x??y\\")
+        self.assertEqual(ll.redact(b"deadbeef 1"), "???????? 1")
+        self.assertEqual(ll.redact(b"TS1 001E OK*C756\n"), "TS1 001E OK*C756")
+        line = ll.encode_line("0001", ["STATUS"])
+        self.assertEqual(ll.redact(line), line.decode().rstrip("\n"))
+        # every field from the password on is hidden, also an extra one
+        extra = ll.encode_line("0002", ["ADD", h(b"lab"), h(b"password1"), h(b"more")])
+        self.assertEqual(ll.redact(extra)[:29], "TS1 0002 ADD 6C6162 <hidden>*")
+        self.assertNotIn(h(b"more"), ll.redact(extra))
+        # an ADD/PPWSET without its password field shows what it has
+        self.assertTrue(ll.redact(ll.encode_line("0003", ["ADD", h(b"lab")])).startswith("TS1 0003 ADD 6C6162*"))
+        self.assertTrue(ll.redact(ll.encode_line("0004", ["PPWSET"])).startswith("TS1 0004 PPWSET*"))
 
     def test_no_reply(self):
         self.esp = None

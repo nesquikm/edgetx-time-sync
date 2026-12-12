@@ -156,6 +156,12 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 | `flash` | the longest flash write a link command caused since power-up, ms (the NMEA stall, see §5) |
 | `pend` | `1` while changes wait for a running sync attempt to end |
 
+**Year 2038:** `utc` and `last` are 32-bit signed integers, like every integer field (and like the firmware's
+`time_t` on Arduino-ESP32 2.x). The last time they can carry is `2147483647` = 2038-01-19 03:14:07 UTC; after it
+they come out negative. That is also when this firmware stops syncing ([README](../README.md), limits: its year
+guard then leaves the radio's clock alone). `tools/lua_link.py` prints a negative value as invalid; a firmware
+built on a 64-bit-`time_t` core would need a new protocol version with wider fields.
+
 ### `NET <i>`: one entry of the priority list
 
 The list the ESP32 tries, top first: the `secrets.h` networks (file order), then the portal list (portal order).
@@ -193,7 +199,11 @@ slot and gets the new password; a new one goes to the bottom.
 → `OK ADDED <slot>`, `OK UPDATED <slot>`, `OK SAME <slot>` (identical: nothing written); or `ER SSID`, `PASS`,
 `FULL`, `STORE`, `UNAVAIL`.
 
-The password is **write-only**: never echoed, logged or listed. Note: the firmware joins only networks its scan
+The password is **write-only**: never echoed, logged or listed. The host client `tools/lua_link.py` reads it
+with `getpass` (or one line from stdin), never from the command line: its `raw` command refuses `ADD`/`PPWSET`
+with a password field. Its `-v` and `monitor` output show the password field of an `ADD`/`PPWSET` line as
+`<hidden>`, also in lines an adapter echoes back, and mask every run of 2+ hex digits in a line that doesn't
+parse (a damaged echo). Note: the firmware joins only networks its scan
 sees, so a **hidden** network can be added but is never joined.
 
 ### `FORGET <slot> <ssid>`, `UP <slot> <ssid>`, `DOWN <slot> <ssid>`
@@ -228,7 +238,9 @@ The wired link counts as physical access, so it can open the setup portal direct
 button. The literal `OPEN` is required (`ER ARGS` without it). → `OK`, sent before the portal starts; then the ESP32
 runs the portal exactly as after the power trick (same access point, password, timeouts and TX power cap) and
 restarts when it closes. Meanwhile every request gets `ER PORTAL`, so a client that re-sends after a lost `OK` sees
-`ER PORTAL`: for this command that means success. `ER BUSY` while a sync window is open or a scan runs (Wi-Fi in
+`ER PORTAL`: to a **re-send** (after a timeout, `ER CRC` or `ER FORMAT`) of this command that means success, and both clients
+treat it so. To the first send (or a re-send after `ER RATE`/`WAIT`, which weren't executed) it means the portal
+was already open: an error like for any other request. `ER BUSY` while a sync window is open or a scan runs (Wi-Fi in
 use: try again once `STATUS` shows `wifi` = `OFF`); `ER NOPORTAL` if the portal can't run (an unusable stored
 password: recover with `WIPE ERASE` or the BOOT button). Not a changing command: no flash write, no pacing, no
 replay cache.
