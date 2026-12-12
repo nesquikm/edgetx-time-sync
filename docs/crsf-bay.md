@@ -23,10 +23,14 @@ EA 0B 03  YY YY  MM  DD  hh  mm  ss  ms ms  CRC
 CRC-8, polynomial 0xD5, over the type and payload bytes
 ```
 
-The radio accepts it with no handshake: it only needs a valid header byte (`0xEA` or `0xC8`), a sane length and a
-good CRC ([`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)
-`_processFrames`). The same year guard as the NMEA route applies: nothing is sent until NTP has synced, nor
-during 00:00 or 23:59 UTC.
+The radio accepts it with no handshake: it only needs a valid header byte (`0xEA` or `0xC8`), a sane length and a good
+CRC ([`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)
+`_validHdr`, `_processFrames`). The header byte also has to come **first** in what the radio receives: EdgeTX handles
+the bytes in chunks, each one ending when the line goes idle, and when no partial frame is waiting it drops a whole
+chunk whose first byte isn't `0xEA` or `0xC8` (`crossfireProcessFrame`). Only inside a chunk that starts with a valid
+header does it skip junk byte by byte to the next header; a bad length byte discards the rest of the chunk. So a reply
+must not follow other bytes without an idle gap (✅ source, v2.12.6). The same year guard as the NMEA route applies:
+nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 
 ## Limits that make this the second choice
 
@@ -87,9 +91,11 @@ during 00:00 or 23:59 UTC.
   1 s, alternates between 400000 and 115200 until one locks. The USB log says which one did. So either setting
   works; **400k** is recommended (a 4 ms frame period instead of 16 ms).
 - At power-up, until the firmware has configured it, GPIO21 is the ESP32's UART0 TX: it idles high and carries the
-  ROM boot log onto the idle-low bay line for a fraction of a second. Through the 1 kΩ resistor this is harmless, and
-  the radio discards it (no valid frame). Keep VBAT well away from the S.Port wire: with EdgeTX's pull-down enabled,
-  PA9 must not see more than about 4 V (DS12556 Table 9, note 4).
+  ROM boot log onto the idle-low bay line for a fraction of a second; while the firmware sets up its UART, the pin
+  also has a weak pull-up for a moment. Through the 1 kΩ resistor this is harmless, and the radio discards it (no
+  valid frame). Keep VBAT well away from the S.Port wire: PA9 is an FT_u pin, and with EdgeTX's pull-down enabled it
+  must not see more than about 3.6 V (VDD + 0.3 V: DS12556 Table 48, note 6; Table 9 note 4 gives 4 V for FT pins in
+  general).
 
 ## Wiring
 
@@ -118,7 +124,8 @@ If the pin idles high, or swings above 3.3 V, **stop**: this route's assumptions
 
 1. Create a new model. *Internal RF*: off (or leave it; it doesn't matter). *External RF*: **CRSF**, baud
    **400k** (recommended; **115k**, the default, also works: the firmware detects either).
-2. *SYS → Radio Settings → GPS*: **Adjust RTC = ON**, and set your *Time zone*.
+2. *SYS → Radio Settings → GPS* (the GPS sub-page's header reads *Radio Setup / GPS*): **Adjust RTC = ON**, and set
+   your *Time zone*.
 3. Power on the ESP32 (it gets power from the bay once the external module is enabled), wait for NTP, then
    on the model's telemetry page press **Discover new** until a GPS date/time sensor appears. Then press **Stop**.
 4. From now on: select this model for about 2 minutes whenever you want the clock fixed. Remember that `rtcAdjust`
@@ -129,3 +136,6 @@ If the pin idles high, or swings above 3.3 V, **stop**: this route's assumptions
 ```sh
 pio run -e supermini_esp32c3_crsf -t upload   # or xiao_esp32c3_crsf
 ```
+
+The CI artifact only holds the NMEA images. For the browser flasher, build a merged CRSF image yourself with
+`tools/merge_bin.sh supermini_esp32c3_crsf` (or `xiao_esp32c3_crsf`).
