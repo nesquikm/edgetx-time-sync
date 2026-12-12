@@ -56,13 +56,17 @@ jobs:
         run: |
           tools/check_dns_override.sh xiao_esp32c3 supermini_esp32c3 \
                                       xiao_esp32c3_crsf supermini_esp32c3_crsf
-      - name: Merged images for the browser flasher
+      # merged-<env>.bin: the browser flasher (0x0); firmware-<env>.bin: the app
+      # image for an update over the Lua link (docs/lua-link.md §7).
+      - name: Merged images for the browser flasher, app images for the radio
         run: |
           for e in xiao_esp32c3 supermini_esp32c3; do tools/merge_bin.sh "$e"; done
       - uses: actions/upload-artifact@v7
         with:
           name: firmware
-          path: merged-*.bin
+          path: |
+            merged-*.bin
+            firmware-*.bin
           if-no-files-found: error
       # After the upload, so the published images never contain secrets.h.
       - name: Build with include/secrets.h (example credentials)
