@@ -159,7 +159,8 @@ To open the portal:
   doesn't trigger. This relies on the header's 5 V following that switch, so check it once with a meter.
 
 The portal only opens on one of those two triggers, but the second one can happen **by accident**: any three quick
-power-ups in a row count, e.g. switching the radio on and off quickly three times, or, with the CRSF build, three
+power-ups in a row count, e.g. switching the radio on and off quickly three times (🟡 depends on how fast the header 5 V follows the radio's
+power, not measured), or, with the CRSF build, three
 quick model switches (the bay power follows the external module). The portal then runs for 5 minutes, as an
 **open** access point unless you set `TSYNC_PORTAL_PASSWORD`. A 2.4 GHz access point next to your ELRS module at the
 field would be a bad idea: set the password, and don't flick the power on and off before a flight.
