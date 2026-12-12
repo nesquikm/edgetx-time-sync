@@ -115,6 +115,14 @@ local BASE = { "assert", "collectgarbage", "error", "getmetatable", "ipairs", "n
   "pcall", "print", "rawequal", "rawlen", "rawget", "rawset", "select", "setmetatable",
   "tonumber", "tostring", "type", "xpcall" }
 
+-- Globals a script may only test for (`if serialGetPower then`): EdgeTX defines them on some
+-- builds and not on others, and reading an undefined global gives nil there. The sandbox gives
+-- nil for these unless the test hands one in; any other unknown global is an error.
+--   serialGetPower: on the radio in 2.12.6, nil in the simulator (api_general.cpp:3241)
+--   serialGetLuaPort: EdgeTX 3.0 only
+--   getRtcTime: only where RTCLOCK is defined (it is on the TX16S MK3)
+C.OPTIONAL = { serialGetPower = true, serialGetLuaPort = true, getRtcTime = true }
+
 -- A fresh global table: standard library + extra, and an error for any other global read or
 -- any global write.
 function C.sandbox(extra)
@@ -127,7 +135,9 @@ function C.sandbox(extra)
   env._G = env
   for k, v in pairs(extra or {}) do env[k] = v end
   return setmetatable(env, {
-    __index = function(_, k) error("global '" .. tostring(k) .. "' does not exist in EdgeTX 2.12.6 (or the mock)", 2) end,
+    __index = function(_, k)
+      if C.OPTIONAL[k] then return nil end
+      error("global '" .. tostring(k) .. "' does not exist in EdgeTX 2.12.6 (or the mock)", 2) end,
     __newindex = function(_, k) error("script writes the global '" .. tostring(k) .. "'", 2) end,
   })
 end
@@ -154,6 +164,14 @@ C.main_path = os.getenv("TSYNC_MAIN") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSy
 function C.load_update()
   local env = C.sandbox()
   return C.loadfile_in(C.update_path, env)()
+end
+
+-- TSYNC_SELFTEST overrides selftest.lua's path (mutation testing a copy).
+C.selftest_path = os.getenv("TSYNC_SELFTEST") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/selftest.lua")
+
+function C.load_selftest()
+  local env = C.sandbox()
+  return C.loadfile_in(C.selftest_path, env)()
 end
 
 -- EdgeTX has no string metatable (LUA_ENABLE_STRLIB_MT is never defined): s:sub() must fail.
@@ -298,8 +316,11 @@ end
 -- Memory guard: a runaway test (or a mutant under test) stops at 512 MB of Lua heap instead of
 -- eating the machine. Called from the mocks' clock/serial steps.
 C.MEM_LIMIT_KB = 512 * 1024
+C.mem_peak_kb = 0 -- the Lua heap's high-water mark seen by mem_guard (the test's heap included)
 function C.mem_guard()
-  if collectgarbage("count") > C.MEM_LIMIT_KB then error("memory guard: Lua heap over " .. C.MEM_LIMIT_KB // 1024 .. " MB", 0) end
+  local kb = collectgarbage("count")
+  if kb > C.mem_peak_kb then C.mem_peak_kb = kb end
+  if kb > C.MEM_LIMIT_KB then error("memory guard: Lua heap over " .. C.MEM_LIMIT_KB // 1024 .. " MB", 0) end
 end
 
 -- A 32-bit integer build is required: EdgeTX uses LUA_32BITS.

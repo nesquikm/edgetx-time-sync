@@ -978,8 +978,13 @@ count("ui: missing link")
 -- 11. the mock itself refuses what EdgeTX 2.12.6 lacks
 do
   local env = C.sandbox({})
-  for _, g in ipairs({ "os", "io", "utf8", "coroutine", "debug", "serialGetLuaPort", "require" }) do
+  for _, g in ipairs({ "os", "io", "utf8", "coroutine", "debug", "require", "serialGetPowr" }) do
     check(not pcall(function() return env[g] end), "sandbox has no " .. g)
+  end
+  -- optional APIs read as nil (absent in 2.12.6 / the simulator) unless a test hands them in
+  for _, g in ipairs({ "serialGetLuaPort", "serialGetPower", "getRtcTime" }) do
+    local ok, v = pcall(function() return env[g] end)
+    check(ok and v == nil, "sandbox: optional " .. g .. " reads as nil")
   end
   check(not pcall(function() return ("x"):upper() end), "no string metatable")
   check(not pcall(function() return W.env.lvgl.rect end), "lvgl.rect not in 2.12.6")
