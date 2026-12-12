@@ -8,10 +8,12 @@
 // list is never touched by two tasks at once.
 //
 // Rules applied to every request, in this order: frame errors (CRC, VERSION,
-// FORMAT), the rate limit (10 requests a second), the portal (ER PORTAL), a
-// repeat of the last changing request (same id and CRC within 5 s: its reply
-// again, not executed again), flash pacing (a changing request within 500 ms
-// of the previous one: ER WAIT), then the command.
+// FORMAT), the rate limit (at most 10 requests let through in any 1 s span, a
+// sliding window; damaged lines and requests answered ER RATE don't count),
+// the portal (ER PORTAL), a repeat of the last changing request (same id and
+// CRC within 5 s: its reply again, not executed again), flash pacing (a
+// changing request within 500 ms of the previous one: ER WAIT), then the
+// command.
 #pragma once
 
 #include <stddef.h>
@@ -26,7 +28,7 @@ namespace tsync {
 namespace link {
 
 constexpr uint32_t kRateWindowMs = 1000;
-constexpr uint8_t kRateMax = 10;          // requests per window
+constexpr uint8_t kRateMax = 10;          // accepted requests in any kRateWindowMs span
 constexpr uint32_t kReplayMs = 5000;      // how long a changing request's reply is kept for a retry
 constexpr uint32_t kWritePacingMs = 500;  // between changing requests
 constexpr size_t kMaxScanResults = 16;
@@ -111,6 +113,7 @@ class Handler {
   size_t error(uint16_t id, const char* code, const char* detail = nullptr);
   size_t finish(uint16_t id);
   size_t run(Cmd c, const Frame& f);
+  bool rateAllow(uint32_t now);
   size_t doStatus(const Frame& f);
   size_t doNet(const Frame& f);
   size_t doScanR(const Frame& f);
@@ -139,9 +142,10 @@ class Handler {
   LinkInfo info_;
   LineReader reader_;
   ReplyBuilder out_;
-  uint32_t rateStart_;
-  uint8_t rateCount_;
-  bool rateStarted_;
+  // The rate limit: the last kRateMax accepted requests' times, a ring.
+  uint32_t rateMs_[kRateMax];
+  uint8_t rateNext_;
+  uint8_t rateFill_;
   bool wrote_;
   uint32_t lastWriteMs_;
   uint32_t flashStartMs_;

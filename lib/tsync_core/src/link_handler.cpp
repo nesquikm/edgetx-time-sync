@@ -95,9 +95,8 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       builtIn_(builtIn),
       builtInCount_(builtIn != nullptr ? builtInCount : 0),
       info_(info),
-      rateStart_(0),
-      rateCount_(0),
-      rateStarted_(false),
+      rateNext_(0),
+      rateFill_(0),
       wrote_(false),
       lastWriteMs_(0),
       flashStartMs_(0),
@@ -109,6 +108,7 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       cacheLen_(0),
       reply_(cacheReply_) {
   cacheReply_[0] = 0;
+  memset(rateMs_, 0, sizeof rateMs_);
 }
 
 size_t Handler::feed(uint8_t byte) {
@@ -167,14 +167,6 @@ size_t Handler::handleLine(const char* line, size_t len) {
   Frame f;
   const Parse p = parseLine(line, len, kMaxRequestLine, kMaxRequestFields, f);
   if (p == Parse::Ignore) return 0;
-  const uint32_t now = host_.nowMs();
-  if (!rateStarted_ || now - rateStart_ >= kRateWindowMs) {
-    rateStarted_ = true;
-    rateStart_ = now;
-    rateCount_ = 0;
-  }
-  if (rateCount_ < 0xFF) ++rateCount_;
-  if (rateCount_ > kRateMax) return error(f.id, "RATE");
   switch (p) {
     case Parse::BadCrc:
       return error(f.id, "CRC");
@@ -188,6 +180,11 @@ size_t Handler::handleLine(const char* line, size_t len) {
     case Parse::Ignore:
       break;
   }
+  // Only well-formed frames count: a damaged line costs a CRC check and a
+  // short reply, the same as an ER RATE would, so counting it would only let
+  // line noise lock the radio out.
+  const uint32_t now = host_.nowMs();
+  if (!rateAllow(now)) return error(f.id, "RATE");
   if (host_.portalRunning()) return error(f.id, "PORTAL");
   const Cmd c = command(f);
   if (!changes(c)) return run(c, f);
@@ -207,6 +204,17 @@ size_t Handler::handleLine(const char* line, size_t len) {
   cacheMs_ = lastWriteMs_;
   reply_ = cacheReply_;
   return n;
+}
+
+bool Handler::rateAllow(uint32_t now) {
+  // rateMs_ holds the times of the last kRateMax accepted requests; when it is
+  // full, rateNext_ is the oldest of them. Refused requests aren't recorded,
+  // so a client that keeps asking still gets kRateMax through every second.
+  if (rateFill_ == kRateMax && now - rateMs_[rateNext_] < kRateWindowMs) return false;
+  rateMs_[rateNext_] = now;
+  rateNext_ = static_cast<uint8_t>((rateNext_ + 1) % kRateMax);
+  if (rateFill_ < kRateMax) ++rateFill_;
+  return true;
 }
 
 size_t Handler::run(Cmd c, const Frame& f) {

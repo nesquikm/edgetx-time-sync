@@ -462,6 +462,65 @@ static void test_rate_limit() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(16, "HELLO")), 16, "OK 1 1.0.0 XIAO 5"));
 }
 
+static std::string badCrc(uint16_t id) {
+  std::string l = req(id, "HELLO");
+  l[l.size() - 2] = l[l.size() - 2] == '0' ? '1' : '0';  // the last CRC digit
+  return l;
+}
+
+// A sliding window: never more than 10 requests through in any 1 s span.
+static void test_rate_limit_slides() {
+  Rig rig;
+  const std::string ok = "OK 1 1.0.0 XIAO 5";
+  for (int i = 0; i < 5; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(i, "HELLO")), i, ok));
+  rig.host.now += 500;
+  for (int i = 5; i < 10; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(i, "HELLO")), i, ok));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, "HELLO")), 10, "ER RATE"));
+  // 1 s after the first five: five more, not ten.
+  rig.host.now += 500;
+  for (int i = 11; i < 16; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(i, "HELLO")), i, ok));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(16, "HELLO")), 16, "ER RATE"));
+  rig.host.now += 499;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(17, "HELLO")), 17, "ER RATE"));
+  rig.host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(18, "HELLO")), 18, ok));
+  // Right after boot (clock near 0) and across the millis() wrap: ten, not
+  // nine or eleven.
+  for (uint32_t start : {0u, 0xFFFFFE00u}) {
+    Rig r;
+    r.host.now = start;
+    for (int i = 0; i < 10; ++i) {
+      TEST_ASSERT_TRUE(replyIs(r.send(req(i, "HELLO")), i, ok));
+      r.host.now += 60;
+    }
+    TEST_ASSERT_TRUE(replyIs(r.send(req(10, "HELLO")), 10, "ER RATE"));
+    r.host.now = start + 1000;
+    TEST_ASSERT_TRUE(replyIs(r.send(req(11, "HELLO")), 11, ok));
+    TEST_ASSERT_TRUE(replyIs(r.send(req(12, "HELLO")), 12, "ER RATE"));
+  }
+}
+
+// Damaged lines are answered for what they are and use none of the budget;
+// requests answered ER RATE don't either.
+static void test_rate_limit_counts_only_frames_let_through() {
+  Rig rig;
+  const std::string ok = "OK 1 1.0.0 XIAO 5";
+  for (int i = 0; i < 50; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(badCrc(1)), 1, "ER CRC"));
+  for (int i = 0; i < 10; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "HELLO")), 2, ok));
+  // Budget used up: a damaged line still gets ER CRC, a bad version ER VERSION.
+  TEST_ASSERT_TRUE(replyIs(rig.send(badCrc(3)), 3, "ER CRC"));
+  std::string v2 = "TS2 0004 HELLO";
+  char tail[8];
+  snprintf(tail, sizeof tail, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(v2.data()), v2.size()));
+  TEST_ASSERT_TRUE(replyIs(rig.send(v2 + tail), 4, "ER VERSION 1"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "HELLO")), 5, "ER RATE"));
+  rig.host.now += 500;
+  for (int i = 0; i < 100; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "HELLO")), 6, "ER RATE"));
+  rig.host.now += 500;
+  for (int i = 0; i < 10; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "HELLO")), 7, ok));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "HELLO")), 8, "ER RATE"));
+}
+
 static void test_write_pacing() {
   Rig rig;
   TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UP 2 " + hex("work"))), 1, "OK 1"));
@@ -1081,6 +1140,8 @@ int main(int, char**) {
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);
   RUN_TEST(test_rate_limit);
+  RUN_TEST(test_rate_limit_slides);
+  RUN_TEST(test_rate_limit_counts_only_frames_let_through);
   RUN_TEST(test_write_pacing);
   RUN_TEST(test_flash_time_measured);
   RUN_TEST(test_repeat_is_not_executed_again);
