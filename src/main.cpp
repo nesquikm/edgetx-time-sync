@@ -941,6 +941,7 @@ void linkPoll() {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
     if (n > 0) LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
   }
+  g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
 }
 #endif
 
