@@ -94,6 +94,7 @@ local T = {
   -- the AUX1 proof
   watching = "Watching for EdgeTX to correct its clock from AUX1... (%d s)",
   corrected = "EdgeTX just corrected its clock from the GPS on AUX1: that wire works.",
+  was = "(It was %s off before.)",
   not_corrected = "EdgeTX didn't correct its clock: check AUX1 = GPS, Adjust RTC ON (SYS > Radio " ..
     "Settings > GPS), and the ESP32 TX (GPIO21, XIAO D6) -> 1 kOhm -> AUX1 RX wire.",
   prove_hint = "To prove the AUX1 wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
@@ -293,7 +294,8 @@ function M.delta_lines(c, yml)
   if not c then return t end
   t[#t + 1] = format(T.radio_local, L.fmt_utc(c.radio_local))
   if c.delta then
-    t[#t + 1] = format(T.radio_utc, L.fmt_utc(c.radio_utc), M.tz_text(c.tz), (yml and yml.tz_default) and T.tz_default or "")
+    t[#t + 1] = format(T.radio_utc, L.fmt_utc(c.radio_utc), M.tz_text(c.tz),
+      (yml and yml.tz_default) and T.tz_default or "")
   end
   t[#t + 1] = format(T.esp_utc, L.fmt_utc(c.esp_utc))
   if c.delta then
@@ -331,7 +333,9 @@ function M.mine(diag, base, running)
   return w > base or (running and w == base)
 end
 
--- -> phase table { key = ..., lines = { ... }, final = "ok" | "fail" | nil }
+-- -> phase table { key = ..., lines = { ... }, final = "ok" | "fail" | nil }, or nil when the
+-- readings disagree (a DIAG of the running window with a STATUS read before or after it): the
+-- caller keeps the phase it shows.
 -- t: { diag, status, base, running, old, last0, seen, blind }
 function M.derive(t)
   local st = t.status and t.status.state
@@ -350,7 +354,10 @@ function M.derive(t)
   end
   local d = t.diag
   if not M.mine(d, t.base or 0, t.running) then
+    -- no DIAG of our window yet; STATUS (read after SYNC) already tells the schedule's state
     if t.blind then return { key = "scanning", lines = { T.blind } } end
+    if st == "CONNECT" then return { key = "joining", lines = { T.joining_old } } end
+    if st == "NTP" then return { key = "ntp", lines = { T.ntp_old } } end
     return { key = "starting", lines = { T.starting } }
   end
   local name = M.shown(d.ssid)
@@ -372,7 +379,8 @@ function M.derive(t)
       format(T.next_attempt, att + 1, num(d.max)) } }
   end
   if st == "IDLE" then return { key = "due", lines = { T.due } } end
-  return { key = "starting", lines = { T.starting } }
+  if st == nil then return { key = "starting", lines = { T.starting } } end
+  return nil -- RUN, but STATUS says DONE/GAVEUP/NONETS: one of them is older than the other
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -436,7 +444,7 @@ function M.new_test(o)
       end
       return true
     end
-    if t.state == "poll" then set_phase(M.derive(t)) else changed() end
+    if t.state == "poll" then set_phase(M.derive(t) or t.phase) else changed() end
     return false
   end
 
@@ -448,7 +456,7 @@ function M.new_test(o)
   local function poll_reply(cmd, res, now)
     if cmd == "DIAG" then t.diag = res else t.status = res end
     if t.old and res.state and res.state ~= "DONE" and res.state ~= "GAVEUP" then t.seen = true end
-    local ph = M.derive(t)
+    local ph = M.derive(t) or t.phase
     set_phase(ph)
     if ph.final then
       t.outcome = ph.final
@@ -478,7 +486,7 @@ function M.new_test(o)
     else
       local prev = t.prev
       if abs(prev) > M.FINE and abs(c.delta) <= M.LANDED and abs(c.delta - prev) > M.JUMP then
-        t.aux1 = { T.corrected }
+        t.aux1 = { T.corrected, format(T.was, M.fmt_delta(prev)) }
         t.corrected = true
         finish()
         return
@@ -531,6 +539,7 @@ function M.new_test(o)
     elseif s == "sync" then
       if res.ok == "1" then
         t.running = res.result == "RUNNING"
+        t.status = nil -- read before SYNC: not about this window
         t.sync_t, t.state, t.next_at = now, "poll", now + M.POLL // 2
         t.poll_diag = not t.old
         set_phase(M.derive(t))

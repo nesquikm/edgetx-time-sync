@@ -333,7 +333,7 @@ local function derive(diag, status, extra)
 end
 
 do
-  local p = derive(D({ win = "2" }), S("CONNECT"))
+  local p = derive(D({ win = "2", cand = "1", ncand = "1", ssid = "x" }), S("IDLE"))
   eq(p.key, "starting", "phase: an older window ignored")
   p = derive(D({ win = "2", res = "OK" }), S("DONE"))
   eq(p.key, "starting", "phase: an older window's OK ignored")
@@ -344,7 +344,7 @@ do
   eq(p.key, "scanning", "phase: SYNC RUNNING follows the window == baseline")
   p = derive(D({ win = "2", res = "OK", ssid = "home" }), S("DONE"), { running = true })
   eq(p.key, "synced", "phase: RUNNING: its OK counts")
-  p = derive(nil, S("CONNECT"))
+  p = derive(nil, S("IDLE"))
   eq(p.key, "starting", "phase: no DIAG yet")
   p = derive(nil, nil, { blind = true })
   eq(p.key, "scanning", "phase: timeouts right after SYNC = scanning")
@@ -369,8 +369,12 @@ do
   eq(p.key, "due", "phase: IDLE, no attempt yet")
   p = derive(D({ att = "1", fail = "-" }), S("IDLE"))
   eq(p.key, "due", "phase: IDLE after an attempt without a failure")
-  p = derive(D(), S("DONE"))
-  eq(p.key, "starting", "phase: RUN but STATUS still DONE (older reading)")
+  for _, stale in ipairs({ "DONE", "GAVEUP", "NONETS" }) do
+    eq(derive(D(), S(stale)), nil, "phase: RUN but STATUS " .. stale .. " (one reading older): keep the phase")
+  end
+  eq(derive(D(), nil).key, "starting", "phase: RUN, no STATUS since SYNC")
+  eq(derive(nil, S("CONNECT")).lines[1], T.joining_old, "phase: no DIAG of the window yet, STATUS CONNECT")
+  eq(derive(D({ win = "1" }), S("NTP")).lines[1], T.ntp_old, "phase: no DIAG of the window yet, STATUS NTP")
   p = derive(D({ res = "OK", cand = "1", ncand = "1", ssid = "home" }), S("DONE"))
   eq(p.key, "synced", "phase: OK")
   eq(p.final, "ok", "phase: OK is final")
@@ -742,7 +746,7 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   check(t.busy() and secs_shown >= 66 and secs_shown <= 70, "watch: still watching, seconds counted (" .. t.text("aux1") .. ")")
   Wd.adj = -125 -- rtcAdjust()
   Wd.run_until(function() return not t.busy() end)
-  eq(t.text("aux1"), T.corrected, "watch: correction seen")
+  eq(t.text("aux1"), T.corrected .. "\n(It was +2 min 05 s off before.)", "watch: correction seen")
   check(has(t.text("clock"), "Difference: 0 s"), "watch: the new delta shown")
   check(Wd.now - w0 < 7300, "watch: seen within a poll or two")
   -- never corrected
@@ -770,7 +774,7 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   W4.run_until(function() return t4.state == "watch" end)
   W4.adj = -23
   W4.tick(500)
-  check(not t4.busy() and t4.text("aux1") == T.corrected, "watch: +25 -> +2 (a jump of 23 s, landing within 3 s) counts")
+  check(not t4.busy() and has(t4.text("aux1"), T.corrected), "watch: +25 -> +2 (a jump of 23 s, landing within 3 s) counts")
   -- a drift by a second or two doesn't
   local W4b = world({ radio0 = 1765000000 + 3600 + 22 })
   success_script(W4b.E)

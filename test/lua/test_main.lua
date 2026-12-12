@@ -8,6 +8,9 @@ local LINK = C.link_path
 local main_src = C.read_file(MAIN)
 local link_src = C.read_file(LINK)
 local update_src = C.read_file(C.update_path)
+local selftest_src = C.read_file(C.selftest_path)
+local ST = C.load_selftest() -- for its texts
+ST.use(C.load_link())
 local UPD = C.load_update() -- for the folder name
 local L = C.load_link() -- for the fake ESP32 (its own copy)
 C.drop_string_metatable()
@@ -21,7 +24,7 @@ local function has(s, needle) return type(s) == "string" and string.find(s, need
 do
   local p = string.find(main_src, "-- TNS|TimeSync|TNE", 1, true)
   check(p ~= nil and p < 1024, "TNS|TimeSync|TNE header within the first 1024 bytes")
-  for i, full in ipairs({ main_src, link_src, update_src }) do
+  for i, full in ipairs({ main_src, link_src, update_src, selftest_src }) do
     local src = string.gsub(full, "%-%-[^\n]*", "") -- code only (comments may mention s:sub)
     if i == 1 then -- main.lua hands EdgeTX's io.open/read/seek/close to update.lua; nothing else of io
       src = string.gsub(src, "io%.open", "") src = string.gsub(src, "io%.read", "")
@@ -53,6 +56,8 @@ local function fake_esp32()
       { ssid = "Caf\xC3\xA9 *", rssi = -80, open = "1" } },
     scan_state = "none", log = {}, force = {}, bad_requests = 0, drop = 0, portal_mode = false,
     fw = "1.0.0", max = 1310720, boot = "-", sess = nil, busy_n = 0, aborts = 0, activated = nil,
+    diag = { win = 1, res = "OK", att = 1, max = 2, cand = 1, ncand = 1, prio = 1, rssi = -61, ssid = "home",
+      fail = "-", why = "-", code = 0 },
   }
   local function list()
     local t = {}
@@ -69,10 +74,18 @@ local function fake_esp32()
     local e = s and E.portal[s + 1]
     if e and e.ssid == ssid then return s + 1 end
   end
+  -- E.now (set by new_world) gives the mock's ticks; E.tick_hook(E) runs before each answer (a
+  -- scripted sync), E.blind(E) true = no answer (the sync attempt's blocking scan).
+  local function utc()
+    if E.utc_live and E.now then return E.utc + (E.now() - E.utc_t0) // 100 end
+    return E.utc
+  end
   function E.answer(line)
     local fr = L.parse(line, "request")
     if not fr then E.bad_requests = E.bad_requests + 1 return nil end
     local cmd, f = fr.word, fr.fields
+    if E.tick_hook then E.tick_hook(E) end
+    if E.blind and E.blind(E) then E.unheard = (E.unheard or 0) + 1 return nil end
     E.log[#E.log + 1] = cmd .. (#f > 0 and (" " .. table.concat(f, " ")) or "")
     if E.portal_mode then return { "ER", "PORTAL" } end
     local forced = E.force[cmd]
@@ -118,7 +131,7 @@ local function fake_esp32()
     end
     if cmd == "UABORT" then E.sess, E.aborts = nil, E.aborts + 1 return { "OK" } end
     if cmd == "STATUS" then
-      return { "OK", E.synced, tostring(E.utc), tostring(E.last), E.state, E.wifi, E.ppw, "S", "-61",
+      return { "OK", E.synced, tostring(E.synced == "1" and utc() or 0), tostring(E.last), E.state, E.wifi, E.ppw, "S", "-61",
         L.enc_text("home"), "pool.ntp.org", "0", E.pend }
     end
     if cmd == "NET" then
@@ -164,7 +177,15 @@ local function fake_esp32()
       E.portal[k], E.portal[to] = E.portal[to], E.portal[k]
       return { "OK", tostring(to - 1) }
     end
-    if cmd == "SYNC" then return { "OK", "STARTED" } end
+    if cmd == "SYNC" then
+      if E.on_sync then return E.on_sync(E) end
+      return { "OK", "STARTED" }
+    end
+    if cmd == "DIAG" and not E.nodiag then
+      local d = E.diag
+      return { "OK", tostring(d.win), d.res, tostring(d.att), tostring(d.max), tostring(d.cand), tostring(d.ncand),
+        tostring(d.prio), tostring(d.rssi), L.enc_text(d.ssid), d.fail, d.why, tostring(d.code) }
+    end
     if cmd == "PORTAL" then
       if #f ~= 1 or f[1] ~= "OPEN" then return { "ER", "ARGS" } end
       E.portal_mode = true
@@ -227,6 +248,15 @@ local function ring(rx)
   return keep == 0 and "" or string.sub(rx, -keep)
 end
 
+-- radio.yml as EdgeTX writes it: Time zone +1:00, Adjust RTC on, AUX1 GPS powered, AUX2 LUA
+local function yml(tz, tzm, adj, aux1, aux1pw, aux2)
+  return "semver: 2.12.6\r\nboard: tx16smk3\r\ntrainer: \r\n   mix: \r\n      0:\r\n         mode: ADD\r\n" ..
+    "timezoneMinutes: " .. tzm .. "\r\ntimezone: " .. tz .. "\r\nadjustRTC: " .. adj .. "\r\nserialPort: \r\n" ..
+    "   AUX1:\r\n      mode: " .. aux1 .. "\r\n      power: " .. aux1pw .. "\r\n" ..
+    "   AUX2:\r\n      mode: " .. aux2 .. "\r\n      power: 0\r\n"
+end
+local DEFAULT_YML = yml(1, 0, 1, "GPS", 1, "LUA")
+
 local function new_world(opts)
   opts = opts or {}
   local W = {
@@ -239,7 +269,18 @@ local function new_world(opts)
     -- within the poll() that sent the request
     delay = false, later = "",
   }
-  W.F = C.new_fs(opts.files or {}, opts.folder_missing, UPD.FOLDER)
+  local files = opts.files or {}
+  if opts.yml ~= false then files["/RADIO/radio.yml"] = opts.yml or DEFAULT_YML end
+  W.F = C.new_fs(files, opts.folder_missing, UPD.FOLDER)
+  W.esp.now = function() return W.now end
+  W.esp.utc_t0 = W.now
+  -- the radio clock: fixed (2025-12-06 06:46:40) unless opts.rtc (local seconds at t0) makes it run;
+  -- W.rtc_adj is what EdgeTX's rtcAdjust() changes. getRtcTime only with opts.rtc and not opts.no_rtc_fn.
+  W.rtc_adj = 0
+  local function radio_secs()
+    if not opts.rtc then return 1765003600 end
+    return opts.rtc + (W.now - W.esp.utc_t0) // 100 + W.rtc_adj
+  end
   W.fs = W.F.fs
   local function fail(msg) error("mock EdgeTX: " .. msg, 3) end
 
@@ -363,10 +404,19 @@ local function new_world(opts)
     fstat = W.fs.fstat,
     dir = W.fs.dir,
     getDateTime = function()
-      return { year = 2025, mon = 12, day = 6, hour = 6, min = 46, sec = 40, hour12 = 6, suffix = "am" }
+      local y, mo, d, h, mi, sec = L.civil(radio_secs())
+      return { year = y, mon = mo, day = d, hour = h, min = mi, sec = sec, hour12 = (h + 11) % 12 + 1,
+        suffix = h < 12 and "am" or "pm" }
     end,
+    getRtcTime = (opts.rtc and not opts.no_rtc_fn) and radio_secs or nil,
+    serialGetPower = opts.power,
+    serialGetLuaPort = opts.lua_port,
     loadScript = function(path, mode)
       if mode ~= nil then fail("loadScript mode not expected") end
+      if path == "/SCRIPTS/TOOLS/TimeSync/selftest.lua" then
+        if opts.no_selftest then return nil, "loadScript(\"" .. path .. "\", \"bt\") error: File not found" end
+        return load(selftest_src, "@selftest.lua", "t", W.env)
+      end
       if path == "/SCRIPTS/TOOLS/TimeSync/update.lua" then
         if opts.no_update then return nil, "loadScript(\"" .. path .. "\", \"bt\") error: File not found" end
         return load(update_src, "@update.lua", "t", W.env)
@@ -920,12 +970,61 @@ check(has(s, "115200"), "no answer: baud hint")
 check(not has(s, "Clock:"), "no answer: data hidden")
 check(N.tx[1] == N.tx[2] and N.tx[2] == N.tx[3], "no answer: same line each time")
 check(#N.tx >= 4 and N.tx[4] ~= N.tx[1], "no answer: keeps asking with a new id")
+eq(N.roots[1].cur.subtitle, "What to check", "no answer: What to check opened by itself")
+local h0 = N.sent("^HELLO")
+N.tick(200) -- 10 s
+local hs = N.sent("^HELLO")
+eq(h0, 0, "no answer: nothing reached the ESP32 meanwhile")
+check(#N.tx >= 6, "no answer: the page keeps sending HELLO (" .. #N.tx .. " lines)")
 N.esp.online = true
-N.tick(120)
+N.tick(60)
+s = N.screen_text()
+check(has(s, "Found the ESP32 (firmware 1.0.0)."), "no answer: found")
+check(not has(s, "No answer from the ESP32 on AUX2"), "no answer: the no-answer line goes")
+local after = N.sent("^HELLO")
+N.tick(100)
+eq(N.sent("^HELLO"), after, "no answer: no more HELLO once found")
+N.press("Back") N.tick(50)
 s = N.screen_text()
 check(not has(s, "No answer") and has(s, "Clock: synced"), "no answer: recovers")
+-- a second no-answer: the button, not the page by itself
+N.esp.online = false
+N.tick(400)
+eq(N.roots[1].cur.subtitle, "ESP32 firmware 1.0.0 (XIAO)", "no answer again: Status stays (opened once per session)")
+s = N.screen_text()
+check(has(s, "No answer from the ESP32 on AUX2. The tool keeps asking."), "no answer again: said on Status")
+check(not has(s, "Clock:"), "no answer again: data hidden")
+check(not has(s, "garbled"), "no answer again: not garbled")
+N.press("What to check") N.tick(2)
+eq(N.roots[1].cur.subtitle, "What to check", "What to check: the button opens it")
+N.esp.online = true
+N.tick(60)
+check(has(N.screen_text(), "Found the ESP32"), "What to check: found again")
 check(N.all_runs_zero(), "no answer: run() returned 0")
 count("ui: no answer")
+
+-- 8b. garbled answers: lines that don't parse (wrong baud) and CRC errors are said apart
+do
+  local G = new_world({})
+  G.init()
+  G.tick(45)
+  G.esp.online = false
+  local real = G.tick
+  -- garbage with line ends arrives instead of replies
+  for _ = 1, 30 do
+    G.rx = G.rx .. "\x8f\x13garbage\n"
+    real(10)
+  end
+  s = G.screen_text()
+  check(has(s, "No answer from the ESP32 on AUX2") and has(s, "Something answers, but garbled"), "garbled: said on Status")
+  G.press("What to check") G.tick(2)
+  check(has(G.screen_text(), "Something answers, but garbled: check the wiring and the baud rate (115200)."),
+    "garbled: said on What to check")
+  G.esp.online = true
+  G.tick(60)
+  check(not has(G.screen_text(), "garbled"), "garbled: gone once it answers")
+  count("ui: no answer")
+end
 
 -- 9. noise on the line between replies doesn't disturb the tool
 local Z = new_world({})
@@ -1190,7 +1289,7 @@ do -- too old, no slot, no answer, empty and missing folder, missing update.lua
   U.esp.max = 1310720
   U.esp.online = false
   U.press("Reload") U.tick(70)
-  check(has(U.screen_text(), "No answer from the ESP32. Check the Status page's hints."), "no answer")
+  check(has(U.screen_text(), "No answer from the ESP32. See What to check on the Status page."), "no answer")
   U.esp.online = true
   U.press("Reload") U.tick(3)
   check(U.find("button", "firmware-xiao_esp32c3.bin: 2.0.0"), "reload: list again")
@@ -1225,4 +1324,249 @@ do -- too old, no slot, no answer, empty and missing folder, missing update.lua
   count("ui: update")
 end
 
+-- ---------------------------------------------------------------------------------------------
+-- 13. the Test page (selftest.lua) end to end, against a scripted ESP32
+
+local TX = ST.TEXT
+local DUMP = os.getenv("TSYNC_DUMP") -- set: print the pages' text (for docs and reviews)
+local function dump(title, Wd)
+  if DUMP then print("---- " .. title .. "\n" .. Wd.screen_text() .. "\n----") end
+end
+
+-- o.script: { {dt, function(E, d)} ... } applied dt ticks after SYNC; o.blinds: { {from, to} ... }
+-- after SYNC without answers (the blocking scan).
+local function test_world(o)
+  o = o or {}
+  local Tw = new_world({ rtc = o.rtc or (1765000000 + 3600), yml = o.yml, power = o.power, lua_port = o.lua_port,
+    no_rtc_fn = o.no_rtc_fn, no_selftest = o.no_selftest, files = o.files })
+  local E = Tw.esp
+  E.utc_live = true
+  for k, v in pairs(o.esp or {}) do E[k] = v end
+  E.on_sync = function(e)
+    e.sync_at = e.now()
+    local d = e.diag
+    d.win, d.res, d.att, d.cand, d.ncand, d.prio, d.rssi, d.ssid, d.fail, d.why, d.code =
+      d.win + 1, "RUN", 0, 0, 0, 0, 0, "", "-", "-", 0
+    e.state = "IDLE"
+    e.steps = {}
+    for i, st in ipairs(o.script or {}) do e.steps[i] = st end
+    return { "OK", "STARTED" }
+  end
+  E.tick_hook = function(e)
+    if not e.sync_at then return end
+    while e.steps[1] and e.now() - e.sync_at >= e.steps[1][1] do table.remove(e.steps, 1)[2](e, e.diag) end
+  end
+  E.blind = function(e)
+    if not e.sync_at then return false end
+    local dt = e.now() - e.sync_at
+    for _, b in ipairs(o.blinds or {}) do if dt >= b[1] and dt < b[2] then return true end end
+    return false
+  end
+  Tw.init()
+  Tw.tick(45)
+  return Tw
+end
+
+local SUCCESS = {
+  { 0, function(e) e.state = "CONNECT" end },
+  { 400, function(e, d) d.att, d.cand, d.ncand, d.prio, d.rssi, d.ssid = 1, 1, 2, 1, -58, "home" end },
+  { 700, function(e) e.state = "NTP" end },
+  { 1000, function(e, d) e.state, d.res, e.synced, e.last = "DONE", "OK", "1", 1765000010 end },
+}
+
+local function wait_for(Wd, needle, max)
+  for _ = 1, max or 4000 do
+    if has(Wd.screen_text(), needle) then return true end
+    Wd.tick(1)
+  end
+  return has(Wd.screen_text(), needle)
+end
+
+do -- success: button -> run -> phases -> clocks -> fine + the AUX1 hint
+  local Tw = test_world({ script = SUCCESS, blinds = { { 50, 400 } } })
+  check(Tw.find("button", "Test"), "test: button on Status")
+  Tw.press("Test")
+  Tw.tick(2)
+  eq(Tw.roots[1].cur.subtitle, "Test", "test: page")
+  local ra = Tw.find("button", "Run again")
+  check(ra and ra.cur.active == false, "test: Run again inactive while running")
+  check(wait_for(Tw, TX.blind), "test: the scan's silence explained")
+  check(wait_for(Tw, "Joining \"home\" (#1 in the try order, -58 dBm): network 1 of 2 heard."), "test: joining shown")
+  check(wait_for(Tw, "Joined \"home\": waiting for NTP..."), "test: NTP shown")
+  check(wait_for(Tw, "Synced: NTP set the ESP32's clock (via \"home\")."), "test: synced shown")
+  check(wait_for(Tw, TX.prove_hint), "test: the AUX1 hint")
+  local s = Tw.screen_text()
+  check(has(s, "Radio clock (local): 2025-12-06 06:4"), "test: radio local time")
+  check(has(s, "(Time zone +1:00)"), "test: time zone from radio.yml")
+  check(has(s, "Difference: 0 s (radio minus ESP32, +/-2 s)"), "test: difference")
+  check(has(s, TX.fine), "test: verdict")
+  check(has(s, "The link (AUX2) and the GPS stream (AUX1) are separate wires"), "test: separate wires said")
+  check(Tw.find("button", "Run again").cur.active == true, "test: Run again active when done")
+  check(Tw.find("button", "What to check") == nil, "test: no What to check when it answers")
+  eq(Tw.sent("^SYNC$"), 1, "test: one SYNC")
+  check(Tw.sent("^DIAG$") >= 3, "test: DIAG polled")
+  check((Tw.esp.unheard or 0) > 0, "test: the scan's silence was there")
+  eq(Tw.esp.bad_requests, 0, "test: every line valid")
+  dump("Test page: success", Tw)
+  -- Run again: a new run
+  Tw.press("Run again")
+  Tw.tick(30)
+  eq(Tw.sent("^SYNC$"), 2, "test: Run again runs again")
+  Tw.press("Back") Tw.tick(2)
+  eq(Tw.roots[1].cur.subtitle, "ESP32 firmware 1.0.0 (XIAO)", "test: Back to Status")
+  local n = #Tw.esp.log
+  Tw.tick(400)
+  check(log_since(Tw, n, "^DIAG") == 0 and log_since(Tw, n, "^SYNC") == 0, "test: nothing of the test once left")
+  check(Tw.all_runs_zero(), "test: run() returned 0")
+  count("ui: test")
+end
+
+do -- JOIN/PASS: both attempts fail; the reason and the advice
+  local Tw = test_world({ esp = { synced = "0" }, blinds = { { 50, 400 }, { 3500, 3800 } }, script = {
+    { 0, function(e) e.state = "CONNECT" end },
+    { 400, function(e, d) d.att, d.cand, d.ncand, d.prio, d.rssi, d.ssid = 1, 1, 1, 2, -70, "home" end },
+    { 1400, function(e, d) e.state, d.fail, d.why, d.code = "IDLE", "JOIN", "PASS", 15 end },
+    { 3450, function(e, d) e.state, d.att, d.cand, d.ncand = "CONNECT", 2, 0, 0 end },
+    { 3800, function(e, d) d.cand, d.ncand = 1, 1 end },
+    { 4800, function(e, d) e.state, d.res = "GAVEUP", "FAIL" end },
+  } })
+  Tw.press("Test")
+  check(wait_for(Tw, "Attempt 1 failed: \"home\" refused the login: wrong password?"), "join/pass: attempt 1")
+  check(has(Tw.screen_text(), "Next attempt in about 30 s (2 of 2)."), "join/pass: next attempt")
+  check(wait_for(Tw, "Sync failed: \"home\" refused the login: wrong password? Add it again with the right one (Networks)."),
+    "join/pass: failed with the reason")
+  check(wait_for(Tw, TX.no_esp_time), "join/pass: no ESP32 time to compare")
+  dump("Test page: JOIN/PASS failure", Tw)
+  count("ui: test")
+end
+
+do -- the AUX1 watch: the radio 2 min off; EdgeTX corrects it
+  local Tw = test_world({ rtc = 1765000000 + 3600 + 125, script = SUCCESS })
+  Tw.press("Test")
+  check(wait_for(Tw, "Difference: +2 min 05 s"), "watch: the difference")
+  check(has(Tw.screen_text(), TX.corrects), "watch: EdgeTX corrects this")
+  check(wait_for(Tw, "Watching for EdgeTX to correct its clock from AUX1"), "watch: watching")
+  Tw.tick(2000)
+  Tw.rtc_adj = -125
+  check(wait_for(Tw, TX.corrected), "watch: corrected")
+  check(has(Tw.screen_text(), "Difference: 0 s"), "watch: new difference")
+  dump("Test page: AUX1 correction seen", Tw)
+  count("ui: test")
+end
+
+do -- no getRtcTime: getDateTime gives the same; radio.yml warnings; old firmware; unknown time zone
+  local Tw = test_world({ no_rtc_fn = true, script = SUCCESS, yml = yml(1, 0, 0, "TELEMETRY_IN", 1, "LUA") })
+  Tw.press("Test")
+  check(wait_for(Tw, TX.prove_hint), "no getRtcTime: done")
+  local s = Tw.screen_text()
+  check(has(s, "Difference: 0 s"), "no getRtcTime: same difference")
+  check(has(s, TX.adjust_off), "yml: Adjust RTC off warned")
+  check(has(s, "AUX1 is set to TELEMETRY_IN, not GPS"), "yml: AUX1 warned")
+  local O = test_world({ esp = { nodiag = true, synced = "0", last = 0 }, script = {
+    { 0, function(e) e.state = "CONNECT" end }, { 900, function(e) e.state, e.synced, e.last = "DONE", "1", 9 end } } })
+  O.esp.on_sync = (function(f) return function(e) local r = f(e) return r end end)(O.esp.on_sync)
+  O.press("Test")
+  check(wait_for(O, TX.old_fw), "old fw: said")
+  check(wait_for(O, TX.synced_old), "old fw: synced from STATUS")
+  local U = test_world({ yml = false, script = SUCCESS })
+  U.press("Test")
+  check(wait_for(U, "should be your Time zone setting"), "no radio.yml: both clocks, no difference")
+  check(has(U.screen_text(), "Can't read /RADIO/radio.yml"), "no radio.yml: warned")
+  check(not has(U.screen_text(), "Difference:"), "no radio.yml: no difference")
+  count("ui: test")
+end
+
+do -- the HELLO of a run that gets no answer: the page says so and offers What to check; no auto-open
+  local Tw = test_world({ esp = { online = false } })
+  Tw.esp.online = true
+  Tw.press("Test")
+  Tw.esp.online = false
+  check(wait_for(Tw, TX.stopped, 6000) or wait_for(Tw, TX.noanswer, 1), "silent ESP32: the run stops")
+  eq(Tw.roots[1].cur.subtitle, "Test", "silent ESP32: no auto-open from the Test page")
+  check(Tw.find("button", "What to check") ~= nil, "silent ESP32: What to check offered")
+  Tw.press("What to check") Tw.tick(2)
+  eq(Tw.roots[1].cur.subtitle, "What to check", "silent ESP32: What to check opens")
+  count("ui: test")
+end
+
+do -- selftest.lua missing: explained, the rest works
+  local Tw = test_world({ no_selftest = true })
+  Tw.press("Test") Tw.tick(2)
+  check(has(Tw.screen_text(), "Can't load /SCRIPTS/TOOLS/TimeSync/selftest.lua: loadScript"), "no selftest.lua: Test")
+  Tw.press("Back") Tw.tick(2)
+  Tw.esp.online = false
+  Tw.tick(400)
+  Tw.press("What to check") Tw.tick(2)
+  check(has(Tw.screen_text(), "Can't load /SCRIPTS/TOOLS/TimeSync/selftest.lua"), "no selftest.lua: What to check")
+  Tw.esp.online = true
+  Tw.press("Back") Tw.tick(45)
+  check(has(Tw.screen_text(), "Clock: synced"), "no selftest.lua: the rest works")
+  count("ui: test")
+end
+
+do -- What to check: the marks from radio.yml, serialGetPower, serialGetLuaPort
+  local function howto(o)
+    local Hw = test_world(o)
+    Hw.esp.online = false
+    Hw.press("What to check") -- not shown while it answers: open it the way the user would
+    return Hw
+  end
+  local Hw = test_world({ yml = yml(-5, -3, 1, "GPS", 0, "GPS"), power = function(p) return p == 0 end })
+  Hw.esp.online = false
+  Hw.tick(400)
+  Hw.press("What to check") Hw.tick(2)
+  local s = Hw.screen_text()
+  check(has(s, ST.MARK.bad .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: AUX2 marked bad")
+  check(has(s, "AUX2 is set to GPS"), "howto: why")
+  check(has(s, ST.MARK.ok .. " 2. AUX1 = GPS"), "howto: AUX1 GPS ok")
+  check(has(s, ST.MARK.ok .. "    AUX1 Port power ON"), "howto: live power ok (over radio.yml's 0)")
+  check(has(s, "EdgeTX 2.12 can't tell a script which port is in LUA mode"), "howto: the 2.12 limit")
+  local bad = Hw.find("label", "AUX2 = LUA")
+  eq(bad and bad.cur.color, 10, "howto: a bad mark in the warning colour")
+  dump("What to check (2.12, AUX2 wrong)", Hw)
+  local H3 = test_world({ lua_port = function() return 1, "AUX2" end })
+  H3.esp.online = false
+  H3.tick(400)
+  H3.press("What to check") H3.tick(2)
+  s = H3.screen_text()
+  check(has(s, ST.MARK.ok .. " 1. SYS > Hardware"), "howto 3.0: LUA port live")
+  check(has(s, "The LUA mark is live from EdgeTX"), "howto 3.0: said")
+  check(has(s, ST.MARK.bad .. "    AUX1 Port power ON") == false and has(s, ST.MARK.ok .. "    AUX1 Port power ON"),
+    "howto 3.0: no serialGetPower: radio.yml's power 1")
+  local H4 = test_world({ yml = false })
+  H4.esp.online = false
+  H4.tick(400)
+  H4.press("What to check") H4.tick(2)
+  s = H4.screen_text()
+  check(has(s, "? 1. SYS > Hardware") and has(s, "can't check from here"), "howto: no radio.yml: ?")
+  eq(H4.F.open_handles, 0, "howto: radio.yml closed")
+  local _ = howto
+  count("ui: howto")
+end
+
+do -- no request of the test while a firmware transfer owns the line
+  local Tw = test_world({ script = SUCCESS, blinds = { { 50, 400 } },
+    files = { [FOLDER .. "firmware-xiao_esp32c3.bin"] = C.make_image({ size = 5000, version = "2.0.0", seed = 5 }) } })
+  Tw.press("Test")
+  Tw.tick(120) -- mid-run, a request may be in flight
+  Tw.press("Back") Tw.tick(2)
+  Tw.press("Update firmware") Tw.tick(3)
+  Tw.press("firmware-xiao_esp32c3.bin: 2.0.0") Tw.close_modal("confirm")
+  local n0 = #Tw.esp.log
+  local seen
+  for _ = 1, 400 do
+    Tw.tick(1)
+    if has(Tw.screen_text(), "Updated: 1.0.0 -> 2.0.0") then seen = true break end
+  end
+  check(seen, "xfer: the update ran")
+  local other = 0
+  for i = n0 + 1, #Tw.esp.log do
+    local l = Tw.esp.log[i]
+    if not (string.find(l, "^U") or l == "HELLO") then other = other + 1 end
+  end
+  eq(other, 0, "xfer: no DIAG/SYNC/STATUS while the transfer owns the line")
+  count("ui: test")
+end
+
+print(string.format("  Lua heap high-water mark: %d KB (harness included)", C.mem_peak_kb // 1))
 C.report("test_main")

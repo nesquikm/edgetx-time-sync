@@ -1,7 +1,7 @@
 -- TNS|TimeSync|TNE
 -- TimeSync: manage the ESP32 time-sync board over the Lua link on AUX2 (docs/lua-link.md §6).
--- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua + update.lua. EdgeTX 2.12.6+, colour screen
--- (800x480).
+-- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua + update.lua + selftest.lua. EdgeTX 2.12.6+,
+-- colour screen (800x480).
 -- Set AUX2 = LUA in SYS -> Hardware first.
 --
 -- EdgeTX 2.12.6 facts this file relies on (file:line in the v2.12.6 tree):
@@ -21,8 +21,19 @@
 --  * serialRead() without argument returns up to and including the first '\n' or '\r', possibly a
 --    partial line, "" when nothing waits (lua/api_general.cpp:2429-2476); serialRead(n) returns up
 --    to n bytes. serialWrite(s) returns nothing (api_general.cpp:2411-2428).
---  * serialGetPower/serialSetPower are never called: nil in the simulator (api_general.cpp:3241),
---    and the ESP32 is powered from AUX1 anyway.
+--  * serialSetPower is never called: the ESP32 is powered from AUX1, which the user switches on.
+--    serialGetPower(0) (AUX1's Port power, api_general.cpp:2487-2505) is only read for the
+--    What-to-check list, guarded: it is nil in the simulator (api_general.cpp:3242).
+--  * The Test page (selftest.lua) reads the radio clock with getRtcTime() (RTCLOCK is defined on
+--    the TX16S MK3; api_general.cpp:259-275, 3180-3182), guarded, else with getDateTime()
+--    (api_general.cpp:250). Both are LOCAL time: g_rtcTime holds UTC + the Time zone (rtc.cpp
+--    rtcAdjust), and no Lua API gives the Time zone. So it reads the saved settings, /RADIO/radio.yml (sdcard.h:71), with
+--    io.open/read/close: top-level timezone/timezoneMinutes (offset = h*3600 + m*15*60,
+--    strhelpers.cpp:1335), adjustRTC, and the serialPort block (yaml_datastructs_tx16smk3.cpp:367,
+--    391, 392, 437; yaml_datastructs_funcs.cpp:2571-2626). EdgeTX corrects its clock from the GPS
+--    at most once a minute and only beyond 20 s (rtc.cpp:450-491): the Test watches for that.
+--    getTxGPS() is not used: this firmware's GGA always says fix 0, and EdgeTX takes fix and
+--    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without AUX1.
 --  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
 --    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
 --    editing ends with a changed text, and gets it with trailing spaces trimmed
@@ -32,19 +43,23 @@
 --  * Lua 5.3 with LUA_32BITS: integer maths only ('//', '%'); no string metatable (string.sub(s),
 --    never s:sub()); no os/utf8/coroutine/debug.
 --  * Firmware update (docs/lua-link.md §7, update.lua): io.open/read/seek/close, fstat and dir are
---    handed to update.lua (lua/api_filesystem.cpp: dir() returns nothing for a missing folder).
+--    handed to update.lua (lua/api_filesystem.cpp: dir() returns nothing for a missing folder), and
+--    io.open/read/close to selftest.lua for radio.yml. io.read(f, n) always gets its n.
 --    While a transfer runs it owns the serial port: nothing else is sent, and its page asks
 --    inline (no modal: a modal would pause run() and the transfer) before cancelling.
 --
--- EdgeTX 3.0 notes (from v3.0.0-rc1; nothing here needs them, the script runs unchanged there):
+-- EdgeTX 3.0 notes (from v3.0.0-rc1; the script runs unchanged there):
 --  * lvgl.textEdit gains placeholder= and an enter= callback, and the keyboard's Enter key works;
 --    the "close the keyboard with its check-mark key" hint could then mention Enter.
---  * serialGetLuaPort() is added (port number and name of the LUA port): it could tell the user
---    that no port is in LUA mode instead of the generic "No answer". Not in 2.12.6: don't call it.
+--  * serialGetLuaPort() is added (port number 0 AUX1 / 1 AUX2 / 2 USB-VCP and name of the LUA
+--    port, nil if none). Not in 2.12.6: the What-to-check list calls it only `if serialGetLuaPort`
+--    and otherwise marks AUX2 from radio.yml.
 --  * Serial internals (512-byte AUX RX ring, 256-byte serialRead) are unchanged.
 
 local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
 local UPDATE_PATH = "/SCRIPTS/TOOLS/TimeSync/update.lua"
+local SELFTEST_PATH = "/SCRIPTS/TOOLS/TimeSync/selftest.lua"
+local HOWTO_EVERY = 200 -- ticks between HELLOs on the What-to-check page
 local W = 760 -- content width inside a page (LCD 800 wide)
 local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while shown
 local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
@@ -52,6 +67,7 @@ local SCAN_GIVEUP = 1500 -- ticks: a scan takes at most ~10 s
 
 local link, client, fatal
 local upd, upd_err -- update.lua, loaded when the Update page is first opened
+local stm, st_err -- selftest.lua, loaded when the Test or What-to-check page is first opened
 
 -- UI and protocol state. Passwords are NOT kept in here: see pw / ppw1 / ppw2 below.
 local S = {
@@ -61,6 +77,7 @@ local S = {
   nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0, loading = nil, loading_n = 0,
   scan = nil, add = nil, gen = 0, saving = false,
   upd = nil, xfer = nil, ask_cancel = false,
+  test = nil, garbled = false, howto_shown = false, howto = nil, howto_found = nil, howto_last = nil,
 }
 -- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
 -- when the screen is left. Never shown in a label (only their length is).
@@ -134,8 +151,17 @@ end
 -- Every request goes through here: tracks whether the ESP32 answers at all, and whether its
 -- setup portal is open (then every request gets ER PORTAL until it restarts).
 local function send(cmd, fields, cb)
+  if S.xfer and not S.xfer.handed then return nil end -- the update transfer owns the line
+  local noise0 = client.stats.noise
   local ok, why = client.request(cmd, fields, function(res, req)
     S.noanswer = res.err == "TIMEOUT"
+    -- something answers, but not in frames we can read: lines that don't parse, CRC errors
+    if res.err == "BADREPLY" or res.err == "CRC" or res.err == "FORMAT" or
+        (res.err == "TIMEOUT" and client.stats.noise > noise0) then
+      S.garbled = true
+    elseif res.ok == "1" then
+      S.garbled = false
+    end
     if res.err == "PORTAL" then
       S.portal_open, S.hello = true, nil -- HELLO again once it is back
     elseif res.ok == "1" and cmd ~= "PORTAL" and S.portal_open then
@@ -159,12 +185,23 @@ local function on_status(res)
   end
 end
 
+-- HELLO's answer. The first time HELLO gets no answer at all on the Status page, the
+-- What-to-check page opens by itself (once per session; later from its button).
+local function on_hello(res)
+  if res.ok == "1" then
+    S.hello = res
+  elseif res.err == "TIMEOUT" and not S.howto_shown and S.screen == "status" then
+    S.howto_shown = true
+    go("howto")
+  end
+end
+
 local function poll_status(now)
   if not client.idle() then return end
   if S.last_poll and now - S.last_poll < STATUS_EVERY then return end
   S.last_poll = now
   if not S.hello then
-    send("HELLO", {}, function(res) if res.ok == "1" then S.hello = res end end)
+    send("HELLO", {}, on_hello)
   else
     send("STATUS", {}, on_status)
   end
@@ -233,16 +270,7 @@ local STATUS_ROWS = {
   end,
 }
 
-local HINTS = {
-  "No answer from the ESP32. Check:",
-  "- SYS > Hardware: AUX2 = LUA (only one port can be LUA).",
-  "- Wiring: ESP32 TX (GPIO6, XIAO D4) via 1k to AUX2 RX; AUX2 TX via 1k",
-  "  and the Schottky (band towards the radio) to ESP32 RX (GPIO20, XIAO D7);",
-  "  GND. Never AUX2's 5V or CS.",
-  "- The ESP32 is powered via AUX1 (the GPS port): is AUX1 powered and the board on?",
-  "- 115200 baud 8N1 (EdgeTX's default for a LUA port); not a CRSF firmware build.",
-  "The tool keeps asking.",
-}
+local GARBLED = "Something answers, but garbled: check the wiring and the baud rate (115200)."
 
 local function do_sync()
   send("SYNC", {}, function(res)
@@ -315,16 +343,17 @@ local function build_status()
       "until the portal closes and the ESP32 restarts. Reconnecting by itself." })
   local hints = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return S.noanswer and not S.portal_open end })
-  for i, h in ipairs(HINTS) do
-    hints:label({ text = h, w = W, color = i == 1 and COLOR_THEME_WARNING or nil })
-  end
+  hints:label({ w = W, color = COLOR_THEME_WARNING, text = "No answer from the ESP32 on AUX2. The tool keeps asking." })
+  hints:label({ w = W, color = COLOR_THEME_WARNING, text = GARBLED, visible = function() return S.garbled end })
+  hints:button({ text = "What to check", w = 250, press = function() go("howto") return 0 end })
   local data = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return not S.noanswer and not S.portal_open end })
   for _, f in ipairs(STATUS_ROWS) do data:label({ text = f, w = W }) end
   msg_label(pg)
   local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Sync now", w = 170, press = function() do_sync() return 0 end })
-  row:button({ text = "Networks", w = 170, press = function() go("nets") return 0 end })
+  row:button({ text = "Test", w = 110, press = function() go("test") return 0 end })
+  row:button({ text = "Sync now", w = 160, press = function() do_sync() return 0 end })
+  row:button({ text = "Networks", w = 160, press = function() go("nets") return 0 end })
   row:button({ text = "Portal password", w = 200, press = function() go("ppw") return 0 end })
   local row2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
   row2:button({ text = "Open setup portal", w = 250, press = function() do_portal() return 0 end })
@@ -789,7 +818,7 @@ local function build_update()
   if st == "asking" then
     pg:label({ w = W, text = "Asking the ESP32..." })
   elseif st == "noanswer" then
-    pg:label({ w = W, color = COLOR_THEME_WARNING, text = ERRORS.TIMEOUT .. " Check the Status page's hints." })
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = ERRORS.TIMEOUT .. " See What to check on the Status page." })
   elseif st == "old" then
     pg:label({ w = W, color = COLOR_THEME_WARNING,
       text = "This firmware is too old to update from the radio: flash it over USB once." })
@@ -916,9 +945,104 @@ local function xfer_step()
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- Test (selftest.lua): a sync on demand followed through DIAG/STATUS, the radio clock against the
+-- ESP32's, and whether EdgeTX takes the time from AUX1. What to check: the checklist when the
+-- ESP32 doesn't answer.
+
+local function load_st()
+  if stm or st_err then return stm end
+  local chunk, err = loadScript(SELFTEST_PATH)
+  if chunk then stm = chunk() stm.use(link) else st_err = tostring(err) end
+  return stm
+end
+
+local function radio_clock()
+  return stm.radio_local_secs({ rtc = getRtcTime, dt = getDateTime }) -- getRtcTime: nil where RTCLOCK isn't
+end
+
+local function start_test()
+  if not load_st() or xfer_active() then return end
+  S.test = stm.new_test({
+    send = send, idle = client.idle, time = getTime, clock = radio_clock,
+    settings = stm.read_settings(the_fs()), hello = S.hello ~= nil,
+  })
+end
+
+local function test_text(block)
+  return function() return S.test and S.test.text(block) or "" end
+end
+local function test_busy() return S.test ~= nil and S.test.busy() end
+
+local WIRES = "The link (AUX2) and the GPS stream (AUX1) are separate wires: the ESP32 keeps sending NMEA " ..
+  "to the radio during this test."
+
+local function build_test()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Test",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  if not stm then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = "Can't load " .. SELFTEST_PATH .. ": " .. tostring(st_err) })
+    pg:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+    return
+  end
+  pg:label({ w = W, text = test_text("phase") })
+  pg:button({ text = "What to check", w = 250, visible = function() return S.noanswer and not test_busy() end,
+    press = function() go("howto") return 0 end })
+  pg:label({ w = W, text = test_text("clock") })
+  pg:label({ w = W, text = test_text("aux1") })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, text = test_text("warn") })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED, text = WIRES })
+  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
+  row:button({ text = "Run again", w = 200, active = function() return not test_busy() end,
+    press = function() if not test_busy() then start_test() end return 0 end })
+  row:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+end
+
+local function enter_howto()
+  S.howto, S.howto_found, S.howto_last = nil, nil, nil
+  if not load_st() then return end
+  S.howto = stm.howto({ yml = stm.read_settings(the_fs()), lua_port = serialGetLuaPort, get_power = serialGetPower })
+end
+
+-- HELLO every ~2 s while the page is shown, until the ESP32 answers.
+local function poll_howto(now)
+  if S.howto_found or not client.idle() then return end
+  if S.howto_last and now - S.howto_last < HOWTO_EVERY then return end
+  S.howto_last = now
+  send("HELLO", {}, function(res)
+    if res.ok == "1" then S.hello, S.howto_found = res, res.fw end
+  end)
+end
+
+local function build_howto()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "What to check",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, font = MIDSIZE, color = COLOR_THEME_PRIMARY1,
+    visible = function() return S.howto_found ~= nil end,
+    text = function() return "Found the ESP32 (firmware " .. tostring(S.howto_found) .. ")." end })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return S.howto_found == nil end,
+    text = "No answer from the ESP32 on AUX2. Check, top to bottom (asking every 2 s):" })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, text = GARBLED,
+    visible = function() return S.garbled and S.howto_found == nil end })
+  if not S.howto then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = "Can't load " .. SELFTEST_PATH .. ": " .. tostring(st_err) })
+  else
+    for _, l in ipairs(S.howto) do
+      local mark = l.mark and stm.MARK[l.mark]
+      pg:label({ w = W, text = (mark and (mark .. " ") or "    ") .. l.text,
+        color = l.mark == "bad" and COLOR_THEME_WARNING or nil })
+    end
+  end
+  pg:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+end
+
+-- ---------------------------------------------------------------------------------------------
 
 local BUILD = { status = build_status, nets = build_nets, scan = build_scan, add = build_add, ppw = build_ppw,
-  update = build_update, updating = build_updating }
+  update = build_update, updating = build_updating, test = build_test, howto = build_howto }
 
 local function build()
   lvgl.clear()
@@ -932,6 +1056,8 @@ local function build()
       S.upd = { state = "asking" }
       if load_upd() then ask_uinfo() end
     end
+    if S.screen == "test" then start_test() end
+    if S.screen == "howto" then enter_howto() end
   end
   BUILD[S.screen]()
 end
@@ -952,7 +1078,7 @@ local function init()
     time = getTime,
   })
   S.last_poll = getTime()
-  send("HELLO", {}, function(res) if res.ok == "1" then S.hello = res end end)
+  send("HELLO", {}, on_hello)
 end
 
 local function run(event, touch)
@@ -972,6 +1098,8 @@ local function run(event, touch)
     local now = getTime()
     if S.screen == "status" or S.screen == "ppw" then poll_status(now) end
     if S.screen == "scan" then poll_scan(now) end
+    if S.screen == "test" and S.test and not xfer_active() then S.test.step(now) end
+    if S.screen == "howto" then poll_howto(now) end
   end
   if S.quit then return 1 end
   if S.dirty or S.screen ~= S.shown then build() end
