@@ -136,11 +136,16 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 // (WiFiManager refuses others; main.cpp checks at compile time), normally set
 // in include/secrets.h. Recommended: undefined means an OPEN AP. It only runs
 // on demand (BOOT button, or TSYNC_PORTAL_POWER_CYCLES quick power-ups, which
-// can also happen by accident) and closes after TSYNC_PORTAL_TIMEOUT_S without
-// activity. The portal serves only the Wi-Fi setup pages: WiFiManager's
-// firmware upload, erase and restart pages are blocked (portal_guard.h). The
-// remaining risk of an open AP: someone nearby while it runs can save their
-// own network, whose NTP answer (or a fake one) then sets the radio's clock.
+// can also happen by accident), closes after TSYNC_PORTAL_TIMEOUT_S without
+// activity, and the ESP32 then restarts. While it runs, an open AP exposes
+// WiFiManager's web pages and the DNS server to anyone in range, with no
+// authentication. Mitigations: the upload, erase, restart and info pages are
+// blocked (portal_guard.h); the DNS server is our bounds-checked one
+// (lib/DNSServer); the restart drops any static IP/DNS set through the form.
+// Still possible: saving a network whose NTP answer (or a fake one) then sets
+// the radio's clock; seeing the saved SSID (not its password) on the Wi-Fi
+// page; and any flaw in the unaudited web server or Wi-Fi stack. So set a
+// password if you build yourself, and keep portal sessions short.
 // #define TSYNC_PORTAL_PASSWORD "..."
 #ifndef TSYNC_PORTAL_TIMEOUT_S
 #define TSYNC_PORTAL_TIMEOUT_S 300

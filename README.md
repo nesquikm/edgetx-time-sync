@@ -136,7 +136,9 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
 ### Without a toolchain (browser flasher)
 
 1. Get `merged-<env>.bin` (e.g. `merged-supermini_esp32c3.bin`) from the GitHub Actions run of the commit you want (artifact *firmware*), or build it
-   yourself with `tools/merge_bin.sh <env>`. The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
+   yourself with `tools/merge_bin.sh <env>`. It refuses to run while `include/secrets.h` exists, because the image
+   would then contain your Wi-Fi passwords in plain text; move the file away first, or pass `--allow-secrets` for
+   an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`). The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
    `supermini_esp32c3`). For the [CRSF route](docs/crsf-bay.md), build the image yourself:
    `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf`.
 2. Open Espressif's web flasher **https://espressif.github.io/esptool-js/** in Chrome or Edge. Connect the board
@@ -153,15 +155,24 @@ Pick either option, or both:
 
 **A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
 5 minutes without use. Connect to it with a phone, choose your network and enter the password. It is stored in the
-ESP32's flash.
+ESP32's flash. When the portal closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as
+after any power-up (the restart doesn't count towards the three quick power-ups).
 
-> **Set a portal password.** Put `#define TSYNC_PORTAL_PASSWORD "..."` (8–63 characters; the build fails otherwise)
-> in `include/secrets.h` (see option B). Without it the access point is **open** (images from the browser flasher
-> can't carry a password): anyone nearby while it runs can join it and save a network of their choice. The ESP32
-> then takes its time from that network, so a fake NTP answer there would set a **wrong radio clock**, at the
-> radio's next once-a-minute check, if it is more than 20 s off. That is all an open portal allows: it serves only
-> the Wi-Fi setup pages. WiFiManager's firmware-upload (OTA), erase and restart pages are blocked in this firmware,
-> and its *Info* page shows no buttons for them.
+> **Set a portal password, and keep portal sessions short.** Put `#define TSYNC_PORTAL_PASSWORD "..."` (8–63
+> characters; the build fails otherwise) in `include/secrets.h` (see option B). Without it the access point is
+> **open** (images from the browser flasher can't carry a password), and while it runs, anyone in Wi-Fi range can
+> join it and talk to WiFiManager's web pages and its DNS server: network-facing code with no authentication.
+> What this firmware does about that:
+> - WiFiManager's firmware-upload (OTA), erase, restart and info pages are blocked (they answer 404);
+> - WiFiManager's DNS server is replaced by this project's own, which checks every packet's bounds
+>   (`lib/DNSServer`; the stock arduino-esp32 one overflows a heap buffer on a single crafted packet);
+> - the ESP32 restarts after the portal, which drops any static IP, gateway or DNS server a visitor typed in.
+>
+> What remains: a visitor can save a network of their choice, and the ESP32 then takes its time from it, so a fake
+> NTP answer there would set a **wrong radio clock** (at the radio's next once-a-minute check, if it is more than
+> 20 s off). The Wi-Fi page shows the name (SSID) of the network saved now, never its password. And the web server
+> and Wi-Fi stack underneath are third-party code that this project has not audited line by line: a flaw there
+> would be reachable by anyone in range while the portal runs.
 
 To open the portal:
 - on the bench: plug in USB, then **press the BOOT button within 3 seconds** (the SuperMini's LED flickers during that
@@ -320,13 +331,25 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
-                  Wi-Fi/NTP schedule, power-cycle trigger (no Arduino)
+                  Wi-Fi/NTP schedule, power-cycle trigger, captive DNS parser (no Arduino)
+lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
 src/              Arduino firmware (Wi-Fi, NTP, portal, output task)
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
                   radio's GPS auto-baud and rtcAdjust)
-tools/            check_nmea.py bench checker, merge_bin.sh
+tools/            check_nmea.py bench checker, merge_bin.sh, check_dns_override.sh
 docs/             electrical.md, crsf-bay.md, schematic.svg
 ```
+
+### Checking the DNS override
+
+`lib/DNSServer` has the same name, class and API as the arduino-esp32 framework's DNSServer library, and
+PlatformIO's library finder looks in the project's `lib/` before the framework's libraries, so WiFiManager's
+`#include <DNSServer.h>` resolves to it (`pio run -v` shows it in the dependency graph under WiFiManager). Three
+checks keep it that way: `src/main.cpp` fails to compile if `<DNSServer.h>` is any other header; after a build,
+`tools/check_dns_override.sh <env>...` fails if any build dependency file mentions the framework's DNSServer, if
+WiFiManager wasn't compiled against `lib/DNSServer/src/DNSServer.h`, or if the firmware contains the framework
+DNSServer's own functions; and CI runs that script for all four environments. The parser itself is
+`lib/tsync_core/src/captive_dns.*`, unit-tested and fuzzed under AddressSanitizer/UBSan in `test/test_dns`.
 
 ## Credits and references
 
