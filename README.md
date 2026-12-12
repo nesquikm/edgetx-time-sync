@@ -156,33 +156,69 @@ attach a locally built `.bin` to a GitHub release, because it embeds paths from 
 Pick either option, or both:
 
 **A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
-5 minutes without use, and after 10 minutes in any case. Connect to it with a phone, choose your network and enter the password. It is stored in the
-ESP32's flash. When the portal closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as
-after any power-up (the restart doesn't count towards the three quick power-ups).
+5 minutes without use, and after 10 minutes in any case. Connect to it with a phone, choose *Configure WiFi*, pick
+your network and enter its password. The portal keeps **up to 5 networks** in the ESP32's flash. When the portal
+closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as after any power-up (the restart
+doesn't count towards the three quick power-ups).
 
-> **Set a portal password, and keep portal sessions short.** Put `#define TSYNC_PORTAL_PASSWORD "..."` (8–63
-> characters; the build fails otherwise) in `include/secrets.h` (see option B). Without it the access point is
-> **open** (images from the browser flasher can't carry a password), and while it runs, anyone in Wi-Fi range can
-> join it and talk to WiFiManager's web pages and its DNS server: network-facing code with no authentication.
+**First setup sets the portal's password** (🟡 untested on hardware). The very first time (and after a
+[reset](#forgot-the-portal-password)) the access point is **open**, and the Wi-Fi form has two extra fields: a
+password for the access point itself, 8–63 printable ASCII characters, typed twice. Saving a network there requires
+it. From then on the access point always asks for that password (WPA2); it is never open again. Images from the
+browser flasher can't carry a password, which is why it's set this way. If you build yourself you can compile one
+in instead: `#define TSYNC_PORTAL_PASSWORD "..."` (8–63 characters; the build fails otherwise) in
+`include/secrets.h` (see option B). It is then always used, the first-setup fields never appear, and it can't be
+changed from the portal. The networks and the portal password are stored **unencrypted** in the ESP32's flash, as
+before: anyone who has the ESP32 in hand can read them. A password set in the portal is not compiled in, so it never
+makes an image private (`tools/merge_bin.sh`).
+
+**Saving a network.** The ESP32 first checks the input (and that there is room), then tries to join the network for
+up to 20 s while the access point stays up. Only a successful join saves it; a failed one saves nothing, and the
+portal keeps running: try again. Saving a network that is already in the list changes its password and keeps its
+place. A **new network goes to the bottom** of the list. When the list is full (5), a new one is **refused**: forget
+one first. Nothing is ever pushed out to make room.
+
+**Saved networks page** (menu button *Saved networks*): the portal's networks in priority order, each with **Up**,
+**Down** and **Forget**, plus *Forget all*; below them, read-only, the networks built in from `secrets.h`. It shows
+names (SSIDs) only, never passwords. On an open first-setup access point it shows only how many there are, and
+changes nothing.
+
+**Which network is used.** All known networks form one priority list: the portal's networks in their portal order,
+then the `secrets.h` networks in file order. At each sync the ESP32 scans once and tries, **top to bottom**, every
+known network the scan saw (signal strength doesn't change the order; networks weaker than −85 dBm,
+`TSYNC_WIFI_MIN_RSSI`, are skipped). Each gets up to 10 s (less if it fails for sure, e.g. a wrong password), all of
+them together up to 30 s; the first one that connects is used. If the same name is in both lists, it is tried once,
+at the higher place, with the portal's password. If several access points share a name, the strongest is joined.
+Example: home first, phone hotspot second. At home the ESP32 joins home, even when the hotspot is stronger; away
+from home it falls through to the hotspot.
+
+> **Who can change the networks, and what remains.** While the portal runs, anyone in Wi-Fi range who knows the
+> portal password (anyone at all, during an open first setup) can reach WiFiManager's web pages and its DNS server.
 > What this firmware does about that:
-> - WiFiManager's firmware-upload (OTA), erase, restart and info pages are blocked (they answer 404);
+> - WiFiManager's firmware-upload (OTA), erase, restart and info pages are blocked (they answer 404), and its own
+>   save is replaced by ours: checked first, stored only after a successful join, static IP and DNS fields ignored;
 > - WiFiManager's DNS server is replaced by this project's own, which checks every packet's bounds
 >   (`lib/DNSServer`; the stock arduino-esp32 one overflows a heap buffer on a single crafted packet);
-> - the ESP32 restarts after the portal, which drops any static IP, gateway or DNS server a visitor typed in.
+> - every network name shown on our pages is HTML-escaped, and every change is a POST that names the entry by
+>   position **and** name;
+> - the ESP32 restarts after the portal, so nothing a visitor typed stays active.
 >
-> What remains: a visitor can save a network of their choice. If the ESP32 joins it, it **stays saved** after the
-> portal closes, replacing yours, even if the visitor did this during *your* portal session, and the ESP32 then
-> takes its time from it at every power-up, so a fake NTP answer there would set a **wrong radio clock** (at the
-> radio's next once-a-minute check, if it is more than 20 s off). After every portal session, check the USB log: it
-> prints `[portal] saved network, used from the next boot: <SSID>` as the portal closes, and
-> `[wifi] network from the portal: <SSID>` at every boot. With `TSYNC_PORTAL_PASSWORD` set, only people who know the
-> password can do this. The Wi-Fi page shows the name (SSID) of the network saved now, never its password. And the web server
-> and Wi-Fi stack underneath are third-party code that this project has not audited line by line: a flaw there
-> would be reachable by anyone in range while the portal runs.
+> What remains: **a visitor who knows the portal password can add a network**. It lands at the bottom of the
+> portal's list, so it is only tried when none of the portal networks above it can be joined; but note that it
+> ranks **above** the built-in `secrets.h` networks. If the ESP32 joins it, it takes its time from it, so a fake NTP
+> answer there would set a **wrong radio clock** (at the radio's next once-a-minute check, if it is more than 20 s
+> off). The same visitor can also reorder or forget the portal's networks, and see their names (never their
+> passwords). During an **open first setup** the first person to save a network also chooses the portal password,
+> and you would then need the [reset](#forgot-the-portal-password). So do the first setup right away, keep portal
+> sessions short, and after each one check the USB log: it lists `[portal] saved networks, in order` as the portal
+> closes, and `[wifi] network 1: <SSID> (portal)` etc. at every boot. The web server and Wi-Fi stack underneath are
+> third-party code that this project has not audited line by line: a flaw there would be reachable by anyone in
+> range while the portal runs.
 
 To open the portal:
 - on the bench: plug in USB, then **press the BOOT button within 3 seconds** (the SuperMini's LED flickers during that
-  window). Don't hold BOOT *while* plugging in: that starts the ESP32's ROM bootloader instead of this firmware.
+  window) and let go. Don't hold BOOT *while* plugging in: that starts the ESP32's ROM bootloader instead of this
+  firmware.
 - inside the closed radio: **toggle the AUX port's *Port power* OFF → ON three times in a row** (SYS → Hardware).
   Leave each OFF for **at least 2 s** (so the ESP32 really loses power), and each ON for **at least 1 s** (so the
   ESP32 gets to save the count) but switch back OFF **within 2 s** (before the ESP32 starts Wi-Fi, ~3 s); the third
@@ -194,24 +230,33 @@ To open the portal:
 The portal only opens on one of those two triggers, but the second one can happen **by accident**: any three quick
 power-ups in a row count, e.g. switching the radio on and off quickly three times (🟡 depends on how fast the header
 5 V follows the radio's power, not measured), or, with the CRSF build, three quick model switches (the bay power
-follows the external module). The portal then runs until 5 minutes after the last page load (10 minutes at most), as
-an **open** access point unless you set `TSYNC_PORTAL_PASSWORD`. A 2.4 GHz access point next to your ELRS module at
-the field would be a bad idea: set the password, and don't flick the power on and off before a flight.
+follows the external module). The portal then runs until 5 minutes after the last page load (10 minutes at most). A
+2.4 GHz access point next to your ELRS module at the field would be a bad idea: don't flick the power on and off
+before a flight.
 
-**A failed save keeps the old network** (🟡 untested on hardware). The portal stores one network. When you save,
-the ESP32 tries to join the new one for up to 20 s. If that fails (e.g. a wrong password), the portal keeps running:
-enter it again. If you leave the portal without a successful join (timeout or *Exit*), the previously saved network
-is restored. The restore happens as the portal closes: cut the power while it is still open after a failed save, and
-the failed entry stays. Networks from `secrets.h` are not affected.
+#### Forgot the portal password?
+
+Only physical access resets it (🟡 untested on hardware); there is no remote reset. On the bench: plug in USB, press
+**BOOT within 3 s** and **keep it held for 10 s** from the moment you pressed it. On the SuperMini the LED stays on
+while you hold, then flashes fast for a second: let go. That erases the portal password **and the portal's saved
+networks** (the `secrets.h` ones stay; a compiled-in `TSYNC_PORTAL_PASSWORD` stays too, as it is in the firmware) and
+opens the portal for first setup, open, at once. Let go before 10 s and it's just the normal portal. The power-cycle
+trigger never erases anything. As above, BOOT only counts *after* the ESP32 has started: held at power-up (or at any
+reset, e.g. a brownout while you hold it) it starts the ROM bootloader instead. Inside the radio this means taking
+the ESP32 out, or reflashing it with a full erase.
+
+**Upgrading from a firmware whose portal kept one network:** on the first boot, that network is moved into the new
+list (once) and erased from the Wi-Fi driver's own storage. The first portal session after the upgrade is a first
+setup (open, asks for the portal password), unless one is compiled in.
 
 **B. Compile-time list.** Copy `include/secrets.example.h` to `include/secrets.h` (git-ignored), fill in your
-networks and flash. Tip: **add your phone's hotspot**. Then "hotspot on, radio on" syncs the clock anywhere.
+networks **in priority order** and flash. Tip: **add your phone's hotspot** last. Then "hotspot on, radio on" syncs
+the clock anywhere.
 
-Both lists are used: every network from `secrets.h`, plus the one saved by the portal. If the same SSID is in both,
-the portal's entry, with its password, is the one used (the Wi-Fi library prefers the network added last, and the
-portal's is added last). Networks must be **2.4 GHz** and **visible**: the firmware only joins networks it finds in a
-scan, so a hidden SSID won't work. The SSID can be at most **31 characters**: the Wi-Fi library rejects a
-32-character one, although Wi-Fi allows it (the USB log says so when it happens).
+Both lists are used, as one priority list (above). Networks must be **2.4 GHz** and **visible**: the firmware only
+joins networks it finds in a scan, so a hidden SSID won't work. The SSID can be at most **31 characters**, although
+Wi-Fi allows 32, and a password must be empty (open network), 8–63 characters, or 64 hex digits; a `secrets.h` entry
+that breaks this is skipped (the USB log says so).
 
 ### Options
 
@@ -227,10 +272,14 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | `TSYNC_TX_PIN` | 21 | UART output pin |
 | `TSYNC_LED_PIN` | 8 on SuperMini, none on XIAO | Status LED (the XIAO has no user LED) |
 | `TSYNC_NTP_SERVER_1..3` | pool.ntp.org, time.google.com, time.cloudflare.com | NTP servers |
-| `TSYNC_PORTAL_PASSWORD` | (open AP) | WPA2 password for the portal, 8–63 characters. **Recommended**; set it in `secrets.h` |
+| `TSYNC_WIFI_JOIN_TIMEOUT_S` / `TSYNC_WIFI_CONNECT_TIMEOUT_S` | 10 / 30 | Time to join one network, and all networks of one attempt together (after the scan) |
+| `TSYNC_WIFI_MIN_RSSI` | −85 | Networks heard weaker than this (dBm) are skipped; −127 = no limit. With the TX power cap, the access point hears us ~11 dB weaker than we hear it |
+| `TSYNC_PORTAL_PASSWORD` | (set in the portal) | WPA2 password for the portal, 8–63 characters, compiled in. Without it, the first portal session sets one |
+| `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
-power-ups open the portal); fast blink = connecting / NTP; slow blink = setup portal; a short blip every 3 s =
+power-ups open the portal); steady while BOOT is held, then a second of fast flashing = portal password and networks
+erased; fast blink = connecting / NTP; slow blink = setup portal; a short blip every 3 s =
 synced; a double blip every 3 s = not synced (no network, gave up, or the 30 s pause before the second attempt).
 
 **Power:** Wi-Fi is on only for the few seconds a sync takes, then off. The ESP32 can't deep-sleep afterwards,
@@ -316,9 +365,13 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
   up to about 1 s behind. That is irrelevant next to the 20 s threshold.
 - Time zone and DST are the radio's settings, not ours.
 - With the defaults Wi-Fi may be active during the first **~3 minutes** after the ESP32 powers up (two attempts; the
-  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~10 s for a
+  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~4 s for a
   blocking scan to return). Wait about 3 minutes after power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1
-  (about 1 minute worst case, ≤ ~70 s). The setup portal, which only runs when you ask for it, is separate.
+  (about 1 minute worst case, ≤ ~70 s: the ~3 s start delay, a scan of up to ~4 s, at most 30 s of joins
+  however many networks are known, and the 30 s NTP timeout). The setup portal, which only runs when you ask for
+  it, is separate.
+- At most **5 networks** in the portal (a full list refuses new ones), and up to 3 of the known networks in range get
+  a full 10 s join per attempt (30 s budget).
 - NMEA years run 2000–2099. This build (Arduino-ESP32 2.x) uses a 32-bit `time_t`, so **any** build of it stops
   working in January 2038 (it fails safe: the year guard sends status V and the radio is left alone). Rebuild with a
   newer core before then.
@@ -332,22 +385,27 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | GPS data present but the clock never changes | *Adjust RTC* is ON; wait > 2 min; the clock must be > 20 s off; the USB log must show an NTP time |
 | Clock off by whole hours | The radio's **Time zone** setting |
 | ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 22–47 µF electrolytic capacitor, check the regulator (XC6206 clones) |
-| Never connects | The SSID/password; the portal saves one network; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. Antenna inside the shell: try the XIAO's external antenna |
+| Never connects | The SSID/password; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. The USB log shows the scan (`known in range`) and each network tried in order. `none of the known networks in range`: too weak (below `TSYNC_WIFI_MIN_RSSI`) or not there. Antenna inside the shell: try the XIAO's external antenna |
+| Joins the "wrong" network | Networks are tried in priority order, not by signal: the portal's (order on *Saved networks*, Up/Down), then `secrets.h` in file order |
+| Portal says "The list is full" | Five networks saved: forget one on *Saved networks* first |
+| Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](#forgot-the-portal-password)); erases the portal's networks too |
+| `[portal] the stored setup password is unreadable or invalid: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
 | Can't open the portal in the radio | Toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure the radio's TX is **not** wired to the ESP32 (it would keep the ESP32 powered); otherwise use BOOT on the bench |
 | GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the AUX port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it keeps until the port is set again or the radio restarts (it falls back on its own only if NMEA had already locked since the radio booted). It never sets a wrong time that way, it just gets none |
 | CRSF bay route: the *Date* sensor stops updating | Reselect the model (or restart the radio): a reply the radio received cut short can leave EdgeTX waiting for the rest of a frame ([docs/crsf-bay.md](docs/crsf-bay.md#limits-that-make-this-the-second-choice)) |
-| Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal |
+| Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal (and hold it 10 s only for the reset) |
 
 ## Repository layout
 
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
-                  Wi-Fi/NTP schedule, power-cycle trigger, captive DNS parser (no Arduino)
+                  Wi-Fi/NTP schedule, network list + priority + portal password (network_manager),
+                  portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
 src/              Arduino firmware (Wi-Fi, NTP, portal, output task)
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
                   radio's GPS auto-baud and rtcAdjust)
-tools/            check_nmea.py bench checker, merge_bin.sh, check_dns_override.sh
+tools/            check_nmea.py bench checker, merge_bin.sh, check_dns_override.sh, check_cxx11.sh
 docs/             electrical.md, crsf-bay.md, schematic.svg
 ```
 
