@@ -4,10 +4,14 @@
 .piolibdeps/
 .vscode/
 
-# Wi-Fi credentials: never commit
+# Wi-Fi credentials: never commit (nor their backup copies; include/secrets.example.h is tracked)
 include/secrets.h
 secrets.h
+Secrets.h
 secrets.h.bak
+secrets.h.orig
+secrets.h.old
+*.h.bak
 
 # Build artefacts / OS junk
 *.bin
