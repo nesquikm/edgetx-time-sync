@@ -219,8 +219,9 @@ local STATUS_ROWS = {
 local HINTS = {
   "No answer from the ESP32. Check:",
   "- SYS > Hardware: AUX2 = LUA (only one port can be LUA).",
-  "- Wiring: ESP32 TX (GPIO6, XIAO D4) via 1k to AUX2 RX; AUX2 TX via the",
-  "  Schottky (band towards the radio) to ESP32 RX (GPIO20, XIAO D7); GND.",
+  "- Wiring: ESP32 TX (GPIO6, XIAO D4) via 1k to AUX2 RX; AUX2 TX via 1k",
+  "  and the Schottky (band towards the radio) to ESP32 RX (GPIO20, XIAO D7);",
+  "  GND. Never AUX2's 5V or CS.",
   "- The ESP32 is powered via AUX1 (the GPS port): is AUX1 powered and the board on?",
   "- 115200 baud 8N1 (EdgeTX's default for a LUA port); not a CRSF firmware build.",
   "The tool keeps asking.",
