@@ -170,6 +170,8 @@ class Diag(Base):
         self.assertEqual(got[1], "no network picked yet (the attempt is due, or its scan runs)")
         got = self.lines_for(win=5, res="FAIL", att=2, fail="NONE")
         self.assertEqual(len(got), 2)
+        # cand decides whether a network is named (prio without cand is off-spec: ignored)
+        self.assertEqual(len(self.lines_for(win=5, res="FAIL", att=2, prio=3, fail="NONE")), 2)
 
     def test_reasons(self):
         cases = [
@@ -290,8 +292,8 @@ class Test(Base):
     def test_inconsistent_snapshot_is_read_again(self):
         # STATUS says IDLE (after attempt 1 failed), then attempt 2 starts before the second DIAG: that
         # round is dropped, so the failure is never pinned on attempt 2.
-        script = [seg(2, res="RUN", att=1, **HOME),
-                  seg(1000, "IDLE", res="RUN", att=1, **dict(HOME, **PASS15))]
+        script = [seg(2, res="RUN", att=1, mx=3, **HOME),
+                  seg(1000, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS15))]
         esp = SyncESP(script)
         orig = esp.c_STATUS
         flip = {"n": 0}
@@ -301,8 +303,8 @@ class Test(Base):
             if r[4] == "IDLE":
                 flip["n"] += 1
                 if flip["n"] == 1:      # attempt 2 starts right after this STATUS
-                    esp.script = [seg(2, res="RUN", att=1, **HOME),
-                                  seg(1000, res="RUN", att=2, **dict(HOME, **PASS15))]
+                    esp.script = [seg(2, res="RUN", att=1, mx=3, **HOME),
+                                  seg(1000, res="RUN", att=2, mx=3, **dict(HOME, **PASS15))]
             return r
         esp.c_STATUS = status
         self.assertEqual(self.run_cli(esp, "test"), 1, self.out)        # runs into the 190 s limit
@@ -392,6 +394,16 @@ class Test(Base):
                                                                              **HOME)]
         self.assertEqual(self.run_cli(SyncESP(script), "test"), 0, self.out)
         self.assertIn("window 4 ended while the ESP32 didn't answer; window 5 opened since", self.out)
+
+    def test_newer_window_reports_its_own_failures(self):
+        # Window 4's attempt 1 failed (shown); window 5 opens while the ESP32 is silent, and its attempt 1
+        # fails too: shown again, for window 5.
+        script = [seg(2, res="RUN", att=1, mx=3, **HOME), seg(3, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS15)),
+                  seg(3, silent=True), seg(3, "IDLE", win=5, res="RUN", att=1, mx=3, **dict(HOME, fail="NTP")),
+                  seg(1, "DONE", win=5, res="OK", att=2, mx=3, **HOME)]
+        self.assertEqual(self.run_cli(SyncESP(script), "test"), 0, self.out)
+        self.assertInOrder(['attempt 1 failed: "home" refused the login', "window 5 opened since",
+                            'attempt 1 failed: joined "home", but no NTP server answered', "synced via"])
 
     def test_overall_timeout(self):
         self.assertEqual(self.run_cli(SyncESP([seg(1000, res="RUN", att=1, **HOME)]), "test"), 1)
