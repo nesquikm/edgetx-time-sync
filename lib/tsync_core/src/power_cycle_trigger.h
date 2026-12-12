@@ -46,8 +46,10 @@ inline ResetKind resetKindFromEspReason(int why) {
 }
 
 // A power-on reset counts as a power-up. So does a brownout: switching the
-// port power off and on may not collapse the rail fully. Crashes, watchdogs
-// and software resets don't count, and they restart the sequence.
+// port power off and on may not collapse the rail fully. (So a brownout in the
+// first ~3 s, e.g. capacitor inrush on a weak rail, counts as one too.)
+// Crashes, watchdogs and software resets don't count, and they restart the
+// sequence.
 inline bool countsAsPowerUp(ResetKind k) { return k == ResetKind::PowerOn || k == ResetKind::Brownout; }
 
 struct BootPlan {

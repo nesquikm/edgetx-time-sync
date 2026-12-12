@@ -4,6 +4,7 @@
 
 #include "civil_time.h"
 #include "button.h"
+#include "portal_guard.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
 
@@ -123,6 +124,11 @@ static void test_end_quick_window_spares_the_flash() {
   endQuickWindow(nvs);
   TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
   TEST_ASSERT_EQUAL(1, nvs.writes);
+  // A count of 1 must be cleared too, or two later quick boots would open it.
+  nvs.boots = 1;
+  endQuickWindow(nvs);
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  TEST_ASSERT_EQUAL(2, nvs.writes);
 }
 
 // The BOOT button: held 100 ms, sampled every 10 ms. A single LOW sample (a
@@ -200,6 +206,23 @@ static void test_crashes_and_brownout_loops_never_open_the_portal() {
   TEST_ASSERT_EQUAL_UINT8(1, nvs.boots);
 }
 
+// The portal must never serve WiFiManager's firmware upload, erase or restart
+// pages (src/main.cpp ties this list to WiFiManager's own route names).
+static void test_portal_blocks_upload_erase_restart() {
+  for (const char* r : {"/update", "/u", "/erase", "/restart"}) TEST_ASSERT_TRUE_MESSAGE(isBlockedPortalRoute(r), r);
+  TEST_ASSERT_EQUAL(4, kBlockedPortalRouteCount);
+  static_assert(isBlockedPortalRoute("/update"), "usable at compile time");
+}
+
+static void test_portal_keeps_the_pages_it_needs() {
+  // Root, Wi-Fi setup, save, exit, captive-portal probes: exact matches only.
+  for (const char* r : {"/", "/wifi", "/0wifi", "/wifisave", "/exit", "/close", "/info", "/status", "/param",
+                        "/paramsave", "/generate_204", "/updates", "/update/", "/U", "", "/u/"}) {
+    TEST_ASSERT_FALSE_MESSAGE(isBlockedPortalRoute(r), r);
+  }
+  TEST_ASSERT_TRUE(sameText(kAuditedWifiManagerVersion, "v2.0.17"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_unsynced_is_void);
@@ -215,5 +238,7 @@ int main(int, char**) {
   RUN_TEST(test_three_quick_power_ups_open_the_portal_once);
   RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
   RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
+  RUN_TEST(test_portal_blocks_upload_erase_restart);
+  RUN_TEST(test_portal_keeps_the_pages_it_needs);
   return UNITY_END();
 }

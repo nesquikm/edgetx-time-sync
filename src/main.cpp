@@ -16,6 +16,7 @@
 #include <esp_sntp.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <initializer_list>
 #include <lwip/tcpip.h>
 #include <sys/time.h>
 
@@ -23,6 +24,7 @@
 #include "crsf.h"
 #include "civil_time.h"
 #include "nmea.h"
+#include "portal_guard.h"
 #include "button.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
@@ -406,12 +408,74 @@ bool portalRequested(tsync::BootStore& store) {
   return button || cycles;
 }
 
+// WiFiManager registers its firmware upload (/update, /u), /erase and
+// /restart pages on every portal start, whatever the menu shows. They are
+// unauthenticated (the AP is open by default), and the reboots skip our
+// credential restore. WiFiManager's names aren't constexpr, so this runs at
+// portal start and fails closed: no portal if the guard list doesn't cover
+// WiFiManager's routes, or if WiFiManager isn't the audited version (re-read
+// WiFiManager::setupHTTPServer before changing kAuditedWifiManagerVersion).
+bool portalGuardHolds() {
+  if (strcmp(WM_VERSION_STR, tsync::kAuditedWifiManagerVersion) != 0) {
+    LOG("[portal] WiFiManager %s is not the audited %s: portal disabled\n", WM_VERSION_STR,
+        tsync::kAuditedWifiManagerVersion);
+    return false;
+  }
+  for (const char* route : {R_update, R_updatedone, R_erase, R_restart}) {
+    if (!tsync::isBlockedPortalRoute(route)) {
+      LOG("[portal] WiFiManager route %s is not blocked: portal disabled\n", route);
+      return false;
+    }
+  }
+  return true;
+}
+
+#ifdef TSYNC_PORTAL_PASSWORD
+// WiFiManager refuses to start the AP with any other length (validApPassword).
+static_assert(sizeof(TSYNC_PORTAL_PASSWORD) - 1 >= 8 && sizeof(TSYNC_PORTAL_PASSWORD) - 1 <= 63,
+              "TSYNC_PORTAL_PASSWORD must be 8-63 characters");
+#endif
+
+// Runs inside WiFiManager::setupHTTPServer, after it creates the web server
+// and BEFORE it registers its own pages. The ESP32 WebServer hands a request
+// to the first handler whose method and exact path match, so these 404s win.
+// They have no upload function, so an upload POSTed to /u is read and dropped,
+// never passed to Update.
+void blockPortalRoutes(WiFiManager& wm) {
+  for (const char* route : tsync::kBlockedPortalRoutes) {
+    wm.server->on(route, HTTP_ANY, [&wm]() {
+      LOG("[portal] refused %s\n", wm.server->uri().c_str());
+      wm.server->send(404, "text/plain", "Not found");
+    });
+  }
+}
+
+// Puts the network saved before the portal back. WiFiManager's shutdown may
+// have just called WiFi.reconnect(), and esp_wifi_set_config() refuses to
+// change the station config while it is connecting (ESP_ERR_WIFI_STATE).
+void restoreStation(const wifi_config_t& before) {
+  esp_err_t err = ESP_FAIL;
+  for (int attempt = 0; attempt < 5 && err != ESP_OK; ++attempt) {
+    // The disconnect is asynchronous: give the driver time, more per attempt.
+    WiFi.disconnect(false, false);
+    delay(100 + 200 * attempt);
+    wifi_config_t copy = before;  // set_config takes a non-const pointer
+    err = esp_wifi_set_config(WIFI_IF_STA, &copy);
+  }
+  if (err == ESP_OK) {
+    LOG("[portal] no successful join: previous network restored\n");
+  } else {
+    LOG("[portal] restoring the previous network FAILED (%s)\n", esp_err_to_name(err));
+  }
+}
+
 bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
   return memcmp(a.sta.ssid, b.sta.ssid, sizeof a.sta.ssid) == 0 &&
          memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
 }
 
 void runPortal() {
+  if (!portalGuardHolds()) return;
   g_portalRunning = true;
   LOG("[portal] AP \"%s\", closes after %u s without activity\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
@@ -431,11 +495,21 @@ void runPortal() {
   wm.setSaveConnectTimeout(20);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TX16S Time Sync");
+  // Only the Wi-Fi setup and Exit buttons, and no upload/erase buttons on the
+  // info page. Hiding is cosmetic: blockPortalRoutes() makes those pages
+  // unreachable.
+  const char* menu[] = {"wifi", "exit"};
+  wm.setMenu(menu, sizeof menu / sizeof menu[0]);
+  wm.setShowInfoUpdate(false);
+  wm.setShowInfoErase(false);
+  wm.setWebServerCallback([&wm]() { blockPortalRoutes(wm); });
 #ifdef TSYNC_PORTAL_PASSWORD
   wm.startConfigPortal(TSYNC_PORTAL_SSID, TSYNC_PORTAL_PASSWORD);
 #else
   wm.startConfigPortal(TSYNC_PORTAL_SSID);
 #endif
+  // Non-blocking, startConfigPortal() returns false even on success.
+  if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");
   setTxPower();
   bool joined = false;
   while (wm.getConfigPortalActive()) {
@@ -450,11 +524,7 @@ void runPortal() {
   if (wm.getConfigPortalActive()) wm.stopConfigPortal();
   if (!joined && haveBefore) {
     wifi_config_t now;
-    if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) {
-      WiFi.disconnect(false, false);
-      LOG("[portal] no successful join: previous network restored\n");
-      if (esp_wifi_set_config(WIFI_IF_STA, &before) != ESP_OK) LOG("[portal] restore failed\n");
-    }
+    if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) restoreStation(before);
   }
   WiFi.setAutoReconnect(true);
   g_portalRunning = false;
@@ -467,7 +537,10 @@ void runPortal() {
 void setup() {
   Serial.begin(115200);
   // Never block on the USB log: with a host attached but not reading, a
-  // write could otherwise stall the NMEA/CRSF task for 100+ ms.
+  // write could otherwise stall the NMEA/CRSF task for 100+ ms. The price: a
+  // log line written while another task holds the USB TX lock is dropped
+  // silently (HWCDC::write gives up at once), and so may a line that doesn't
+  // fit the TX buffer.
   Serial.setTxTimeoutMs(0);
 #if TSYNC_LED_PIN >= 0
   pinMode(TSYNC_LED_PIN, OUTPUT);

@@ -103,9 +103,9 @@
 #endif
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
 // (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
-// doing. With the defaults the ESP32 is radio-silent no later than ~2.5
-// minutes after it powers up, plus up to ~10 s if a blocking scan or join
-// call is still running at the deadline. The setup portal, which only opens
+// doing. With the defaults the ESP32 is radio-silent no later than ~3
+// minutes after it powers up (3 s + 150 s, plus up to ~10 s if a blocking
+// scan or join call is still running at the deadline). The setup portal, which only opens
 // on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
 #define TSYNC_WIFI_WINDOW_S 150
@@ -132,11 +132,15 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 #ifndef TSYNC_PORTAL_SSID
 #define TSYNC_PORTAL_SSID "TX16S-TimeSync"
 #endif
-// Optional WPA2 password for the setup access point (8+ chars), normally set
+// Optional WPA2 password for the setup access point, 8-63 characters
+// (WiFiManager refuses others; main.cpp checks at compile time), normally set
 // in include/secrets.h. Recommended: undefined means an OPEN AP. It only runs
 // on demand (BOOT button, or TSYNC_PORTAL_POWER_CYCLES quick power-ups, which
 // can also happen by accident) and closes after TSYNC_PORTAL_TIMEOUT_S without
-// activity.
+// activity. The portal serves only the Wi-Fi setup pages: WiFiManager's
+// firmware upload, erase and restart pages are blocked (portal_guard.h). The
+// remaining risk of an open AP: someone nearby while it runs can save their
+// own network, whose NTP answer (or a fake one) then sets the radio's clock.
 // #define TSYNC_PORTAL_PASSWORD "..."
 #ifndef TSYNC_PORTAL_TIMEOUT_S
 #define TSYNC_PORTAL_TIMEOUT_S 300

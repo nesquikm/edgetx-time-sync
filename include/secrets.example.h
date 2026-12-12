@@ -11,5 +11,5 @@
     {"phone-hotspot", "hotspot-password"}, \
   }
 
-// Optional: password for the setup portal's access point (8+ characters).
+// Optional: password for the setup portal's access point (8-63 characters).
 // #define TSYNC_PORTAL_PASSWORD "choose-a-password"
