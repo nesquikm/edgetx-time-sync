@@ -29,6 +29,7 @@
 #   SCAN: finishes after the first SCANR that follows it; results: cafe -50 open, home -61, "Caf\xC3\xA9 *" -80 open
 #   SYNC: the first one starts an attempt (state CONNECT, Wi-Fi SYNC); from then on an attempt is running
 #   no sync attempt runs before that, so changes apply at once (pend stays 0)
+#   PORTAL OPEN: ER BUSY while an attempt runs (so here always: the first SYNC started one).
 
 # ---- CRC-16/CCITT-FALSE
 crc	123456789	29B1
@@ -169,6 +170,9 @@ x	TS1 0039  HELLO*566D\n	TS1 0039 ER FORMAT*4905\n
 x	garbage from a boot log\n	-
 x	\x00\xFF\x13TS1\n	-
 x	TS1 003A SCANR 0*5B1D\n	TS1 003A OK 3 0 -50 1 63616665*C26D\n
+x	TS1 003B PORTAL*F4F1\n	TS1 003B ER ARGS*1638\n
+x	TS1 003C PORTAL CLOSE*E076\n	TS1 003C ER ARGS*FD1B\n
+x	TS1 003D PORTAL OPEN*67F9\n	TS1 003D ER BUSY*3C01\n
 
 # ---- what clients decode from replies (k=v;k=v, values unescaped; ER always has ok=0;err=CODE)
 decode	TS1 0001 OK 1 1.0.0 XIAO 5*E360\n	HELLO	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
@@ -187,6 +191,7 @@ decode	TS1 0020 OK STARTED*A61A\n	SYNC	ok=1;result=STARTED
 decode	TS1 0026 OK*F02D\n	PPWSET	ok=1
 decode	TS1 0027 OK*8699\n	PPWCLR	ok=1
 decode	TS1 002B OK*78A9\n	WIPE	ok=1
+decode	TS1 003D OK*F561\n	PORTAL	ok=1
 decode	TS1 0008 ER RANGE*5AF9\n	NET	ok=0;err=RANGE
 decode	TS1 0038 ER VERSION 1*7EA0\n	HELLO	ok=0;err=VERSION;detail=1
 
@@ -202,6 +207,7 @@ baddecode	TS1 000F OK MAYBE 2*7C29\n	ADD
 baddecode	TS1 0018 OK*BCA5\n	UP
 baddecode	TS1 001E OK 1*9564\n	FORGET
 baddecode	TS1 0020 OK LATER*762E\n	SYNC
+baddecode	TS1 003D OK OPEN*845C\n	PORTAL
 baddecode	TS1 0008 ER*7A27\n	NET
 baddecode	TS1 0008 MAYBE RANGE*9A25\n	NET
 baddecode	TS1 0008 OK*0000\n	FORGET

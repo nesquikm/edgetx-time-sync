@@ -153,6 +153,15 @@ class FakeHost : public LinkHost {
     st.wifi = WifiUse::Sync;
     return SyncNow::Started;
   }
+  bool portalDisabled = false;
+  int portalOpens = 0;
+  PortalOpen openPortal() override {
+    if (portalDisabled) return PortalOpen::Disabled;
+    if (syncRunning || scan == ScanState::Running) return PortalOpen::Busy;
+    ++portalOpens;
+    portal = true;  // from now on every request gets ER PORTAL
+    return PortalOpen::Opening;
+  }
   void listChanged() override { ++listChanges; }
   void beforeFlashWrite() override { ++flashCalls; }
   void flashWriteTook(uint32_t ms) override { tookLog.push_back(ms); }
@@ -775,6 +784,27 @@ static void test_scan_start_failure_and_sync_cases() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "STATUS 1")), 5, "ER ARGS"));
 }
 
+// The wired link may open the setup portal (physical access, like the power
+// trick or BOOT); a retry of a lost OK then meets the portal: ER PORTAL.
+static void test_portal_open() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "PORTAL")), 1, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "PORTAL OPEN X")), 2, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "PORTAL open")), 3, "ER ARGS"));
+  rig.host.portalDisabled = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "PORTAL OPEN")), 4, "ER NOPORTAL"));
+  rig.host.portalDisabled = false;
+  rig.host.scan = ScanState::Running;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "PORTAL OPEN")), 5, "ER BUSY"));
+  rig.host.scan = ScanState::Done;
+  TEST_ASSERT_EQUAL_INT(0, rig.host.portalOpens);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "PORTAL OPEN")), 6, "OK"));
+  TEST_ASSERT_EQUAL_INT(1, rig.host.portalOpens);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "PORTAL OPEN")), 6, "ER PORTAL"));
+  TEST_ASSERT_EQUAL_INT(1, rig.host.portalOpens);
+  TEST_ASSERT_EQUAL_INT(0, rig.store.writes);
+}
+
 static void test_net_lists_with_no_builtin() {
   MemStore s;
   FakeHost host;
@@ -959,6 +989,7 @@ int main(int, char**) {
   RUN_TEST(test_ssid_with_nul_never_matches);
   RUN_TEST(test_scan_results_and_limits);
   RUN_TEST(test_scan_start_failure_and_sync_cases);
+  RUN_TEST(test_portal_open);
   RUN_TEST(test_net_lists_with_no_builtin);
   RUN_TEST(test_net_used_flags);
   RUN_TEST(test_fuzz);

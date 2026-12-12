@@ -677,6 +677,8 @@ static_assert(TSYNC_LINK_TX_PIN != TSYNC_LED_PIN && TSYNC_LINK_RX_PIN != TSYNC_L
 static_assert(TSYNC_LINK_PIN_OK(TSYNC_LINK_TX_PIN) && TSYNC_LINK_PIN_OK(TSYNC_LINK_RX_PIN),
               "Lua-link pins: not a strapping (2, 8, 9), flash (11-17) or USB (18, 19) pin");
 
+bool portalGuardHolds();  // the setup portal (below)
+
 HardwareSerial& LinkSerial = Serial0;  // UART0, routed through the GPIO matrix
 
 #if defined(TSYNC_BOARD_XIAO_ESP32C3)
@@ -703,6 +705,7 @@ size_t g_scanCount = 0;
 tsync::link::ScanState g_scanState = tsync::link::ScanState::None;
 uint32_t g_scanStartMs = 0;
 uint32_t g_scanCheckedMs = 0;
+bool g_linkPortal = false;  // the radio asked for the portal (PORTAL OPEN)
 
 // Unique SSIDs (the strongest access point of each), strongest first.
 // Hidden ones are left out, and so are 32-byte SSIDs, which the list can't
@@ -832,6 +835,18 @@ class EspLinkHost : public tsync::link::LinkHost {
     if (i >= g_scanCount) return false;
     r = g_scanResults[i];
     return true;
+  }
+
+  // Opened by loop() once the OK is on the wire (runPortal() never returns
+  // once WiFiManager has run: it ends in a restart).
+  tsync::link::PortalOpen openPortal() override {
+    if (g_linkScanning || g_sync.windowOpen()) return tsync::link::PortalOpen::Busy;
+    if (!portalGuardHolds() || g_nets.portalAuth() == tsync::PortalAuth::Refuse) {
+      return tsync::link::PortalOpen::Disabled;
+    }
+    g_linkPortal = true;
+    g_portalRunning = true;  // every further request: ER PORTAL
+    return tsync::link::PortalOpen::Opening;
   }
 
   tsync::link::SyncNow requestSync() override {
@@ -1457,6 +1472,14 @@ void setup() {
 void loop() {
 #if TSYNC_LUA_LINK
   linkPoll();
+  if (g_linkPortal) {
+    LinkSerial.flush();  // the OK first
+    LOG("[link] setup portal (radio's request)\n");
+    wifiOff();
+    runPortal();  // ends in a restart, or returns if it couldn't start
+    g_linkPortal = false;
+    g_portalRunning = false;
+  }
   pollLinkScan();
   applyNetworks();
   // While the link's scan has Wi-Fi, the schedule waits (a scan is only

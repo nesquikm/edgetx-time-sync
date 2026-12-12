@@ -114,6 +114,7 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 | `FIXED` | The portal password is compiled in (`TSYNC_PORTAL_PASSWORD`): can't be changed here | no |
 | `STORE` | Flash write failed: nothing changed | maybe |
 | `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`) | no |
+| `NOPORTAL` | The setup portal can't run (stored portal password unusable, or a firmware self-check failed) | no |
 | `INTERNAL` | A reply didn't fit (a bug) | no |
 
 ## 4. Commands
@@ -218,6 +219,17 @@ The same as holding BOOT for 10 s: the portal list and the portal password are e
 password stay); the next portal is an open first setup. The literal `ERASE` is required (`ER ARGS` without it).
 → `OK`; `ER STORE`.
 
+### `PORTAL OPEN`: open the Wi-Fi setup portal now
+
+The wired link counts as physical access, so it can open the setup portal directly: no power-toggle trick, no BOOT
+button. The literal `OPEN` is required (`ER ARGS` without it). → `OK`, sent before the portal starts; then the ESP32
+runs the portal exactly as after the power trick (same access point, password, timeouts and TX power cap) and
+restarts when it closes. Meanwhile every request gets `ER PORTAL`, so a client that re-sends after a lost `OK` sees
+`ER PORTAL`: for this command that means success. `ER BUSY` while a sync window is open or a scan runs (Wi-Fi in
+use: try again once `STATUS` shows `wifi` = `OFF`); `ER NOPORTAL` if the portal can't run (an unusable stored
+password: recover with `WIPE ERASE` or the BOOT button). Not a changing command: no flash write, no pacing, no
+replay cache.
+
 ## 5. Firmware behaviour
 
 - **One task.** The link is read, parsed and answered in the Arduino `loop()` task, the same task that runs the sync
@@ -249,7 +261,8 @@ password stay); the next portal is an open first setup. The literal `ERASE` is r
 Hardware* first (only one port can be in LUA mode). Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
-  the Wi-Fi state, the portal-password state. Buttons: *Sync now*, *Networks*, *Portal password*, *Wipe*.
+  the Wi-Fi state, the portal-password state. Buttons: *Sync now*, *Networks*, *Portal password*, *Open portal*
+  (confirmation), *Wipe*.
 - **Networks**: the priority list; `secrets.h` entries greyed (read-only); portal entries with *Up*, *Down*,
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).

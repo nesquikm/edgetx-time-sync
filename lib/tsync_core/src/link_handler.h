@@ -50,6 +50,10 @@ struct Status {
 enum class ScanStart : uint8_t { Started, Running, Busy, Failed };
 enum class ScanState : uint8_t { None, Running, Done, Failed };
 enum class SyncNow : uint8_t { Started, Running, NoNetworks, Busy };
+// Opening: the portal opens once this reply is out. Busy: Wi-Fi in use (a
+// sync window or a scan). Disabled: the portal can't run (unusable stored
+// password, or the WiFiManager audit failed).
+enum class PortalOpen : uint8_t { Opening, Busy, Disabled };
 
 struct ScanResult {
   char ssid[kSsidMaxLen + 1];
@@ -68,6 +72,9 @@ class LinkHost {
   virtual size_t scanCount() = 0;
   virtual bool scanEntry(size_t i, ScanResult& r) = 0;
   virtual SyncNow requestSync() = 0;
+  // Asks for the setup portal: on Opening the firmware sends this reply and
+  // then runs the portal (which ends in a restart).
+  virtual PortalOpen openPortal() = 0;
   // The portal list changed: rebuild the priority list (now, or once the
   // running attempt is over).
   virtual void listChanged() = 0;
@@ -98,7 +105,7 @@ class Handler {
   uint32_t longestFlashMs() const { return flashMaxMs_; }
 
  private:
-  enum class Cmd : uint8_t { Unknown, Hello, Status, Net, Scan, ScanR, Add, Forget, Up, Down, Sync, PpwSet, PpwClr, Wipe };
+  enum class Cmd : uint8_t { Unknown, Hello, Status, Net, Scan, ScanR, Add, Forget, Up, Down, Sync, PpwSet, PpwClr, Wipe, Portal };
   static Cmd command(const Frame& f);
   static bool changes(Cmd c);
   size_t error(uint16_t id, const char* code, const char* detail = nullptr);

@@ -127,7 +127,7 @@ Handler::Cmd Handler::command(const Frame& f) {
   } kCmds[] = {{"HELLO", Cmd::Hello}, {"STATUS", Cmd::Status}, {"NET", Cmd::Net},       {"SCAN", Cmd::Scan},
                {"SCANR", Cmd::ScanR}, {"ADD", Cmd::Add},       {"FORGET", Cmd::Forget}, {"UP", Cmd::Up},
                {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
-               {"WIPE", Cmd::Wipe}};
+               {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}};
   for (const auto& c : kCmds) {
     if (is(f, c.word)) return c.cmd;
   }
@@ -283,6 +283,18 @@ size_t Handler::run(Cmd c, const Frame& f) {
       host_.listChanged();  // whatever happened, the list in RAM is empty now
       return netResult(f.id, r);
     }
+    case Cmd::Portal:
+      if (f.fields != 1 || !fieldIs(f, 0, "OPEN")) return error(f.id, "ARGS");
+      switch (host_.openPortal()) {
+        case PortalOpen::Opening:
+          out_.begin(f.id, "OK");
+          return finish(f.id);
+        case PortalOpen::Busy:
+          return error(f.id, "BUSY");
+        case PortalOpen::Disabled:
+          break;
+      }
+      return error(f.id, "NOPORTAL");
     case Cmd::Unknown:
       break;
   }
