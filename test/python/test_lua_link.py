@@ -193,6 +193,30 @@ class FakeESP:
         self.portal, self.ppw = [], b""
         return ["OK"]
 
+    # Firmware update (section 7) as far as the fixture goes: no session is ever started.
+    def c_UINFO(self):
+        return ["OK", "1.0.0", "XIAO", "NMEA", "1310720", "-", "IDLE"]
+
+    def c_UBEGIN(self, size, sha):
+        if ll.decode_int(size) < 0 or len(sha) != 64:
+            raise ll.ProtocolError("bad UBEGIN")
+        ll.decode_text(sha)
+        if self.state in ("IDLE", "CONNECT", "NTP") or self.scan == "RUN":
+            return ["ER", "BUSY"]
+        return ["ER", "FLASH"]          # not part of the fixture
+
+    def c_UDATA(self, seq, data):
+        return ["ER", "NOSESS"]
+
+    def c_UEND(self):
+        return ["ER", "NOSESS"]
+
+    def c_UAPPLY(self):
+        return ["ER", "NOSESS"]
+
+    def c_UABORT(self):
+        return ["OK"]
+
 
 class Vectors(unittest.TestCase):
     """One test per record kind of test/vectors/lua_link.txt."""

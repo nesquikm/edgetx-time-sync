@@ -3,7 +3,8 @@
 
 Does from a computer what the radio's TimeSync tool does: show the sync status,
 list/add/forget/reorder the saved Wi-Fi networks, set or clear the portal
-password, wipe. Useful on the bench, before the ESP32 goes into the radio.
+password, wipe, install a new firmware. Useful on the bench, before the ESP32
+goes into the radio.
 
 Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
   - an ESP32 running this firmware, powered from its own USB;
@@ -20,7 +21,20 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
     python3 tools/lua_link.py /dev/ttyUSB0 status        # needs: pip install pyserial
     python3 tools/lua_link.py /dev/cu.usbmodemflip_XXX1 list
     python3 tools/lua_link.py /dev/ttyUSB0 add "My Wi-Fi"   # asks for the password twice
+    python3 tools/lua_link.py /dev/ttyUSB0 update firmware-xiao_esp32c3.bin
     python3 tools/lua_link.py --self-test                # runs test/vectors/lua_link.txt
+
+`update FILE` installs a new firmware over the link (docs/lua-link.md, section 7).
+FILE is the app image firmware-<env>.bin that CI and tools/merge_bin.sh publish,
+never merged-*.bin (that one starts with the bootloader: flash it over USB). The
+file is checked first (ESP32-C3 app image, TimeSync descriptor, board and variant
+equal to the running firmware's, size, its appended SHA-256): nothing is sent if
+it doesn't fit. It asks before installing (add --yes to skip that). The transfer
+takes ~2-3 minutes at 115200 baud over a USB-UART adapter, about the same over the
+Flipper's bridge; progress goes to stderr. Ctrl-C before the end cancels (the
+running firmware is untouched). Afterwards the ESP32 restarts and the new firmware
+is on trial until a request reaches it over the link: this tool sends that request
+and reports "updated: old -> new", or a rollback.
 
 SSIDs are printed with non-printable bytes as \\xHH (and a backslash as \\\\); the
 SSID arguments accept the same escapes. Passwords are read with getpass (or one
@@ -29,11 +43,14 @@ ADD/PPWSET with a password), and never printed: -v and monitor show the password
 fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an echoing
 adapter), and in a line that doesn't parse they mask every run of hex digits.
 
-Exit codes: 0 = OK, 1 = an ER reply, no reply, or a malformed reply, 2 = usage error.
+Exit codes: 0 = OK, 1 = an ER reply, no reply, a malformed reply, or an update that
+was refused, cancelled, failed or rolled back, 2 = usage error.
 """
 import argparse
+import base64
 import datetime as dt
 import getpass
+import hashlib
 import os
 import random
 import re
@@ -49,6 +66,7 @@ MAX_REPLY_LEN = 200
 MAX_REQUEST_FIELDS = 4
 MAX_REPLY_FIELDS = 12
 MAX_FIELD_LEN = 128
+MAX_UDATA_FIELD_LEN = 208  # UDATA's data field (section 7): 156 bytes as base64
 
 ER_TEXT = {
     "CRC": "the line was damaged on the way (CRC mismatch)",
@@ -77,6 +95,15 @@ ER_TEXT = {
     "NOPORTAL": "the setup portal can't run (stored password unusable, or a firmware self-check failed): "
                 "wipe, or hold BOOT at power-up",
     "INTERNAL": "a reply didn't fit (a firmware bug)",
+    "NOOTA": "the ESP32 has no inactive OTA slot: no update possible over the link",
+    "SIZE": "the image doesn't fit the ESP32's inactive slot (detail: the most it takes)",
+    "NOSESS": "no update session (it timed out after 15 s, or the ESP32 restarted)",
+    "GAP": "a chunk was lost on the way (detail: the next chunk the ESP32 wants)",
+    "IMAGE": "the ESP32 refused the image's head (detail: why)",
+    "FLASH": "flash write failed: the running firmware is untouched",
+    "HASH": "the received image doesn't match its SHA-256: nothing installed",
+    "VERIFY": "the ESP32's own check of the written image failed: nothing installed",
+    "STATE": "not ready for that step of the update",
 }
 
 # Requests whose fields carry a password: (command, index of the field in the tokens). That
@@ -136,8 +163,8 @@ def decode_int(field):
     return v
 
 
-def _valid_field(f):
-    return 1 <= len(f) <= MAX_FIELD_LEN and all(0x21 <= b <= 0x7E and b != 0x2A for b in f)
+def _valid_field(f, limit=MAX_FIELD_LEN):
+    return 1 <= len(f) <= limit and all(0x21 <= b <= 0x7E and b != 0x2A for b in f)
 
 
 def parse_line(line, request=False):
@@ -174,7 +201,9 @@ def parse_line(line, request=False):
         raise ProtocolError("bad word")
     if len(fields) > (MAX_REQUEST_FIELDS if request else MAX_REPLY_FIELDS):
         raise ProtocolError("too many fields")
-    if not all(_valid_field(f) for f in fields):
+    # Every field holds at most 128 bytes, except UDATA's data field (its second): 208.
+    if not all(_valid_field(f, MAX_UDATA_FIELD_LEN if word == b"UDATA" and i == 1 else MAX_FIELD_LEN)
+               for i, f in enumerate(fields)):
         raise ProtocolError("bad field")
     if crc16(body) != int(crc, 16):
         raise ProtocolError("CRC mismatch")
@@ -227,6 +256,12 @@ def _text(f):
     return decode_text(f)
 
 
+def _uint(f):
+    if decode_int(f) < 0:
+        raise ProtocolError("negative")
+    return f
+
+
 def _any(f):
     return f
 
@@ -265,6 +300,13 @@ REPLY_SHAPES = {
     "PPWCLR": [[]],
     "WIPE": [[]],
     "PORTAL": [[]],
+    "UINFO": [[("fw", _any), ("board", _oneof("XIAO", "SUPERMINI", "OTHER")), ("variant", _oneof("NMEA")),
+               ("max", _uint), ("boot", _oneof("NEW", "RB", "-")), ("sess", _oneof("IDLE", "RECV", "READY"))]],
+    "UBEGIN": [[("chunk", _uint), ("count", _uint)]],
+    "UDATA": [[("next", _uint)]],
+    "UEND": [[]],
+    "UAPPLY": [[]],
+    "UABORT": [[]],
 }
 
 
@@ -348,8 +390,21 @@ def redact(line):
         idx = SECRET_FIELD.get(tokens[0])
         if idx is not None and idx < len(tokens):
             tokens = tokens[:idx] + ["<hidden>"]
+        if tokens[0] == "UDATA" and len(tokens) == 3:
+            tokens = tokens[:2] + ["<%d bytes>" % _b64_len(tokens[2])]
         return "TS1 %s %s*%s" % (pid, " ".join(tokens), line[-4:].decode("ascii"))
+    m = _UDATA_HEAD.match(line)
+    if m:       # a damaged UDATA line (an echo): no secret in it, but no need for 200 bytes of base64
+        return "%s<damaged, %d bytes>" % (m.group(0).decode("ascii"), len(line) - len(m.group(0)))
     return _HEXRUN.sub(lambda m: "?" * len(m.group(0)), printable(line))
+
+
+_UDATA_HEAD = re.compile(rb"TS1 [0-9A-F]{4} UDATA ")
+
+
+def _b64_len(field):
+    """The number of bytes a base64 field decodes to (from its length and padding)."""
+    return len(field) // 4 * 3 - len(field) + len(field.rstrip("="))
 
 
 def parse_escaped(arg):
@@ -368,6 +423,122 @@ def parse_escaped(arg):
             out += os.fsencode(c)
             i += 1
     return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# Firmware images (docs/lua-link.md section 7.1)
+# --------------------------------------------------------------------------
+
+CHUNK = 156               # bytes per UDATA
+SECTOR = 4096
+HEAD_LEN = 352            # what the ESP32 checks before it writes anything
+MIN_IMAGE = 384
+DESC_OFFSET = 288
+DESC_LEN = 64
+APP_DESC_MAGIC = 0xABCD5432
+CHIP_ESP32C3 = 0x0005
+MERGED_APP_OFFSET = 0x10000   # where merged-*.bin carries the app (after the bootloader)
+BOARDS = ("XIAO", "SUPERMINI", "OTHER")
+VARIANTS = ("NMEA", "CRSF")
+
+IMAGE_TEXT = {
+    "SMALL": "too small for a firmware image (%d bytes at least)" % MIN_IMAGE,
+    "MAGIC": "not an ESP app image (no 0xE9 magic byte)",
+    "SEGMENT": "bad segment table (count not 1-16, or the first segment is not flash data of 320+ bytes)",
+    "CHIP": "not an ESP32-C3 image",
+    "NOHASH": "the image carries no appended SHA-256",
+    "APPDESC": "no IDF app descriptor at offset 32",
+    "DESC": "no TimeSync descriptor at offset 288 (not this project's firmware, or one too old for "
+            "link updates)",
+    "MERGED": "this is a merged-*.bin (bootloader + partitions + app, for flashing over USB): use "
+              "firmware-<env>.bin",
+    "HASH": "damaged: its SHA-256 doesn't match the digest at its end",
+}
+
+
+class ImageError(ValueError):
+    def __init__(self, code):
+        ValueError.__init__(self, code)
+        self.code = code
+
+    def __str__(self):
+        return IMAGE_TEXT.get(self.code, self.code)
+
+
+def _u32(b, off):
+    return int.from_bytes(b[off:off + 4], "little")
+
+
+def check_head(head):
+    """The first 352 bytes of an image -> {board, variant, version}; raises ImageError with the
+    ESP32's own reason codes (MAGIC, SEGMENT, CHIP, NOHASH, APPDESC, DESC)."""
+    if len(head) < HEAD_LEN:
+        raise ImageError("SMALL")
+    if head[0] != 0xE9:
+        raise ImageError("MAGIC")
+    if not 1 <= head[1] <= 16:
+        raise ImageError("SEGMENT")
+    if int.from_bytes(head[12:14], "little") != CHIP_ESP32C3:
+        raise ImageError("CHIP")
+    if head[23] != 1:
+        raise ImageError("NOHASH")
+    if not 0x3C000000 <= _u32(head, 24) <= 0x3C7FFFFF or _u32(head, 28) < 320:
+        raise ImageError("SEGMENT")
+    if _u32(head, 32) != APP_DESC_MAGIC:
+        raise ImageError("APPDESC")
+    return parse_descriptor(head[DESC_OFFSET:DESC_OFFSET + DESC_LEN])
+
+
+def parse_descriptor(d):
+    """The 64-byte TimeSync descriptor -> {board, variant, version}, or ImageError("DESC").
+
+    "TSYNC-IMAGE 1 <board> <variant> <version>", single spaces, then NULs to the end (at least one).
+    """
+    nul = d.find(b"\0")
+    if len(d) != DESC_LEN or nul < 0 or any(d[nul:]) or any(not 0x20 <= b <= 0x7E for b in d[:nul]):
+        raise ImageError("DESC")
+    parts = d[:nul].decode("ascii").split(" ")
+    if (len(parts) != 5 or parts[:2] != ["TSYNC-IMAGE", "1"] or parts[2] not in BOARDS
+            or parts[3] not in VARIANTS or not _valid_field(parts[4].encode("ascii"), 32)):
+        raise ImageError("DESC")
+    return {"board": parts[2], "variant": parts[3], "version": parts[4]}
+
+
+def check_image(data):
+    """A whole image file (bytes) -> {board, variant, version, size, sha256 (64 uppercase hex)}.
+
+    Checks the head as the ESP32 will, recognises a merged-*.bin, and recomputes the appended
+    SHA-256 (of every byte but the last 32), so a damaged file is refused before anything is sent.
+    """
+    if len(data) < MIN_IMAGE:
+        raise ImageError("SMALL")
+    try:
+        info = check_head(data[:HEAD_LEN])
+    except ImageError:
+        app = data[MERGED_APP_OFFSET:MERGED_APP_OFFSET + HEAD_LEN]
+        if len(app) == HEAD_LEN and app[0] == 0xE9 and _u32(app, 32) == APP_DESC_MAGIC:
+            raise ImageError("MERGED")
+        raise
+    digest = data[-32:]
+    if hashlib.sha256(data[:-32]).digest() != digest:
+        raise ImageError("HASH")
+    info["size"] = len(data)
+    info["sha256"] = digest.hex().upper()
+    return info
+
+
+def chunk_count(size):
+    return (size + CHUNK - 1) // CHUNK
+
+
+def is_sector_chunk(k, count):
+    """Section 7.3 rule 2: the ESP32 writes flash while handling chunk k (it fills a 4 KB sector,
+    or it is the last one), so nothing may follow it before its reply."""
+    return k == count - 1 or CHUNK * (k + 1) // SECTOR > CHUNK * k // SECTOR
+
+
+def udata_field(image, k):
+    return base64.b64encode(image[CHUNK * k:CHUNK * (k + 1)]).decode("ascii")
 
 
 # --------------------------------------------------------------------------
@@ -438,12 +609,12 @@ class Link:
                 return None
             self.buf += self.port.read(max(1, getattr(self.port, "in_waiting", 0) or 0))
 
-    def request(self, tokens):
+    def request(self, tokens, tries_max=None):
         """Send [CMD, field...]; return the reply tokens [OK|ER, field...].
 
         Sets self.resent: the reply came to a re-send after a timeout or an ER CRC, so the first
         send may have been executed (its reply lost). Re-sends after ER RATE/WAIT don't count:
-        those weren't executed.
+        those weren't executed. tries_max: sends without a reply before LinkError (default 3).
         """
         if not self.drained:
             self.drain()
@@ -459,7 +630,7 @@ class Link:
             tries += 1
             reply = self._await(rid)
             if reply is None:
-                if tries < self.TRIES:
+                if tries < (tries_max or self.TRIES):
                     self.resent = True
                     continue
                 raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
@@ -474,7 +645,11 @@ class Link:
             return reply
 
     def _await(self, rid):
-        deadline = self.clock() + self.timeout
+        r = self.next_reply(self.clock() + self.timeout, (rid,))
+        return r and r[1]
+
+    def next_reply(self, deadline, ids):
+        """The next reply (id, tokens) whose id is in `ids`, before `deadline`; else None."""
         while True:
             raw = self.read_line(deadline)
             if raw is None:
@@ -485,13 +660,23 @@ class Link:
                 pid, tokens = parse_line(raw)
             except ProtocolError:
                 continue                    # noise
-            if pid == rid and tokens[0] in ("OK", "ER"):
-                return tokens
+            if pid in ids and tokens[0] in ("OK", "ER"):
+                return pid, tokens
             # a stale reply, or our own request echoed back: ignore
 
-    def call(self, tokens):
+    def send(self, tokens):
+        """Write one request without waiting for its reply (the UDATA pipeline, after HELLO);
+        -> its id."""
+        rid = "%04X" % self._take_id()
+        line = encode_line(rid, tokens, request=True)
+        if self.verbose:
+            self.log("> " + redact(line))
+        self.port.write(line)
+        return rid
+
+    def call(self, tokens, tries_max=None):
         """request() + decode; raises ErReply for ER, LinkError for a malformed reply."""
-        reply = self.request(tokens)
+        reply = self.request(tokens, tries_max)
         try:
             d = decode_tokens(tokens[0], reply)
         except ProtocolError as e:
@@ -727,6 +912,240 @@ def cmd_portal(link, a, out):
         "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
 
 
+# ---- firmware update over the link (docs/lua-link.md section 7)
+
+WINDOW = 4                # UDATA lines without a reply at most (section 7.3 rule 2)
+MAX_RESTARTS = 5          # restarts in a row without progress before giving up (rule 3)
+BUSY_RETRY_S = 2.0
+BUSY_MAX_S = 180.0
+UEND_TIMEOUT = 5.0        # UEND reads the whole slot back: allow more than the usual 1 s
+REBOOT_WAIT_S = 30.0
+
+
+class UpdateFailed(Exception):
+    """The update stopped; the message says why (exit 1)."""
+
+
+def ask_stdin(prompt):
+    """Ask on stderr, read one line from stdin -> the answer, or None without a terminal."""
+    if not sys.stdin.isatty():
+        return None
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().strip()
+
+
+class Progress:
+    """Transfer progress: on a terminal one line redrawn at most 4 times a second, else a plain
+    line every 5 s (and the last)."""
+
+    def __init__(self, link, total, tty):
+        self.link, self.total, self.tty = link, total, tty
+        self.start = link.clock()
+        self.shown_at = None
+
+    def show(self, done_bytes, last=False):
+        now = self.link.clock()
+        if not last and self.shown_at is not None and now - self.shown_at < (0.25 if self.tty else 5.0):
+            return
+        self.shown_at = now
+        el = now - self.start
+        rate = done_bytes / el if el > 0 else 0.0
+        eta = "%d:%02d" % divmod(int((self.total - done_bytes) / rate), 60) if rate > 0 else "?:??"
+        text = "%3d%%  %d/%d KB  %.1f KB/s  ETA %s" % (100 * done_bytes // self.total, done_bytes // 1024,
+                                                     self.total // 1024, rate / 1024, eta)
+        if self.tty:
+            sys.stderr.write("\r" + text + ("\n" if last else ""))
+            sys.stderr.flush()
+        else:
+            self.link.log(text)
+
+
+def send_chunks(link, image, count, progress=None):
+    """Section 7.3 rules 2-3: UDATA 0 .. count-1, at most WINDOW unanswered, nothing after a sector
+    chunk before its reply; ER GAP or 1 s without the oldest's reply -> send again from the oldest
+    not done, forgetting the rest. Raises ErReply, LinkError or UpdateFailed."""
+    done = nxt = fails = 0
+    done_at_fail = 0
+    sent = []                  # (id, seq, time sent), oldest first
+    while done < count:
+        while nxt < count and len(sent) < WINDOW and not (sent and is_sector_chunk(sent[-1][1], count)):
+            sent.append((link.send(["UDATA", str(nxt), udata_field(image, nxt)]), nxt, link.clock()))
+            nxt += 1
+        r = link.next_reply(sent[0][2] + link.timeout, {s[0] for s in sent})
+        restart = r is None
+        if r is not None:
+            tokens = r[1]
+            try:
+                d = decode_tokens("UDATA", tokens)
+            except ProtocolError as e:
+                raise LinkError("malformed reply to UDATA: %s (%s)" % (" ".join(tokens), e))
+            if d["ok"] == "1" or d["err"] == "GAP":
+                n = d.get("next", d.get("detail"))
+                try:
+                    n = int(_uint(n))
+                except (ProtocolError, TypeError):
+                    raise LinkError("malformed reply to UDATA: %s" % " ".join(tokens))
+                if n > count:
+                    raise LinkError("the ESP32 wants chunk %d of %d" % (n, count))
+                done = max(done, n)
+                sent = [s for s in sent if s[1] >= done]
+                restart = d["ok"] == "0"
+                if progress:
+                    progress.show(min(done * CHUNK, len(image)))
+            elif d["err"] in ("CRC", "FORMAT"):
+                # The line was damaged on the way. Not a restart by itself (rule 3: ER GAP or the
+                # timeout): a later line in flight may be a sector chunk the ESP32 is writing now
+                # (when the damaged one was a repeat), and must get its reply first. The next line's
+                # ER GAP, or the 1 s timeout, restarts from it.
+                pass
+            else:
+                raise ErReply(d["err"], d.get("detail"))
+        if restart:
+            if done > done_at_fail:
+                fails = 0
+            done_at_fail = done
+            fails += 1
+            if fails > MAX_RESTARTS:
+                raise UpdateFailed("no progress at chunk %d of %d after %d restarts: check the wiring"
+                                   % (done, count, MAX_RESTARTS))
+            sent, nxt = [], done
+
+
+def _abort(link):
+    """UABORT, best effort (the ESP32 also drops a session 15 s after its last request)."""
+    try:
+        link.call(["UABORT"])
+    except (ErReply, LinkError, ProtocolError, OSError):
+        pass
+
+
+def _ubegin(link, size, sha, out):
+    end = link.clock() + BUSY_MAX_S
+    told = False
+    while True:
+        try:
+            return link.call(["UBEGIN", str(size), sha])
+        except ErReply as e:
+            if e.err != "BUSY":
+                raise
+        if link.clock() >= end:
+            raise UpdateFailed("the ESP32's Wi-Fi was still busy after %d s: try again later" % BUSY_MAX_S)
+        if not told:
+            out("the ESP32's Wi-Fi is busy (a sync or a scan runs): retrying every %d s for up to %d min"
+                % (BUSY_RETRY_S, BUSY_MAX_S // 60))
+            told = True
+        link.sleep(BUSY_RETRY_S)
+
+
+def _after_restart(link, old, new):
+    """Section 7.3 rule 5: HELLO every second until the ESP32 answers, then UINFO. -> exit code."""
+    end = link.clock() + REBOOT_WAIT_S
+    last = None
+    link.sleep(1.0)               # let the old firmware restart first
+    while True:
+        try:
+            link.call(["HELLO"], tries_max=1)
+            last = link.call(["UINFO"])
+        except LinkError:
+            pass
+        if last is not None:
+            if last["boot"] == "NEW" and last["fw"] == new:
+                return "updated: %s -> %s" % (old, new), 0
+            if last["boot"] == "RB":
+                return ("rolled back to %s: the new firmware didn't start (the ESP32 marked it invalid)"
+                        % last["fw"]), 1
+        if link.clock() >= end:
+            break
+        link.sleep(max(0.0, 1.0 - link.timeout) if last is None else 1.0)
+    if last is None:
+        return ("no answer after the restart (%d s): if the new firmware's link doesn't work, the ESP32 "
+                "rolls back by itself within 5 minutes or at its next power cycle" % REBOOT_WAIT_S), 1
+    return ("the update didn't take: the ESP32 runs %s (boot %s, session %s)"
+            % (last["fw"], last["boot"], last["sess"])), 1
+
+
+def cmd_update(link, a, out):
+    try:
+        with open(a.file, "rb") as fh:
+            image = fh.read()
+    except OSError as e:
+        raise UpdateFailed("can't read %s: %s" % (a.file, e.strerror or e))
+    try:
+        img = check_image(image)
+    except ImageError as e:
+        raise UpdateFailed("%s: %s; nothing sent" % (a.file, e))
+    hello = link.call(["HELLO"])
+    try:
+        info = link.call(["UINFO"])
+    except ErReply as e:
+        if e.err == "UNKNOWN":
+            raise UpdateFailed("firmware %s too old for link updates: flash it over USB once" % hello["fw"])
+        raise
+    old, new = info["fw"], img["version"]
+    if img["board"] != info["board"]:
+        raise UpdateFailed("the image is for %s, the ESP32 is a %s: nothing sent" % (img["board"], info["board"]))
+    if img["variant"] != info["variant"]:
+        raise UpdateFailed("the image is the %s variant, the ESP32 runs %s: nothing sent"
+                           % (img["variant"], info["variant"]))
+    if int(info["max"]) == 0:
+        raise UpdateFailed("the ESP32 has no inactive OTA slot: no update possible over the link")
+    if img["size"] > int(info["max"]):
+        raise UpdateFailed("the image (%d bytes) is larger than the ESP32's slot (%s bytes): nothing sent"
+                           % (img["size"], info["max"]))
+    out("firmware: %s -> %s (%s %s, %d bytes)" % (old, new, img["board"], img["variant"], img["size"]))
+    if info["sess"] != "IDLE":
+        out("note: an update session is open on the ESP32 (%s): starting over discards it" % info["sess"])
+    if not a.yes:
+        q = "reinstall %s? [y/N] " % new if new == old else "install %s? [y/N] " % new
+        answer = a.ask(q)
+        if answer is None:
+            raise UsageError("no terminal to ask on: add --yes")
+        if answer.lower() not in ("y", "yes"):
+            out("cancelled: nothing sent")
+            return 1
+    count = chunk_count(img["size"])
+    try:
+        # From the first UBEGIN on, every way out sends UABORT: a session may have started even if
+        # UBEGIN's reply got lost, and UABORT is harmless without one.
+        r = _ubegin(link, img["size"], img["sha256"], out)
+        if r["chunk"] != str(CHUNK) or r["count"] != str(count):
+            raise UpdateFailed("UBEGIN answered chunk %s count %s, expected %d %d"
+                               % (r["chunk"], r["count"], CHUNK, count))
+        progress = Progress(link, img["size"], getattr(a, "tty", False))
+        progress.show(0)
+        send_chunks(link, image, count, progress)
+        progress.show(img["size"], last=True)
+        saved = link.timeout
+        link.timeout = max(saved, UEND_TIMEOUT)
+        try:
+            link.call(["UEND"])
+        finally:
+            link.timeout = saved
+    except KeyboardInterrupt:
+        _abort(link)
+        out("cancelled: the running firmware is untouched")
+        return 1
+    except (ErReply, LinkError, ProtocolError, UpdateFailed):
+        _abort(link)
+        raise
+    out("image received and verified: installing")
+    try:
+        link.call(["UAPPLY"])
+    except ErReply as e:
+        # As for PORTAL OPEN: to a re-send, ER NOSESS means the first UAPPLY worked (its OK was
+        # lost, the ESP32 restarted and has no session now).
+        if e.err != "NOSESS" or not link.resent:
+            _abort(link)
+            raise
+    except LinkError:
+        out("no reply to UAPPLY: checking whether the ESP32 restarted")
+    out("restarting into the new firmware")
+    msg, rc = _after_restart(link, old, new)
+    out(msg)
+    return rc
+
+
 def cmd_raw(link, a, out):
     tokens = [a.cmd] + a.fields
     idx = SECRET_FIELD.get(a.cmd.upper())
@@ -773,7 +1192,7 @@ COMMANDS = {
     "hello": cmd_hello, "status": cmd_status, "list": cmd_list, "scan": cmd_scan, "add": cmd_add,
     "forget": _slot_cmd("FORGET"), "up": _slot_cmd("UP"), "down": _slot_cmd("DOWN"),
     "sync": cmd_sync, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
-    "portal": cmd_portal,
+    "portal": cmd_portal, "update": cmd_update,
     "raw": cmd_raw, "monitor": cmd_monitor,
 }
 
@@ -809,6 +1228,10 @@ def build_parser():
     p.add_argument("--yes", action="store_true", help="required")
     p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
     p.add_argument("--yes", action="store_true", help="required")
+    p = sub.add_parser("update", help="install a new firmware over the link (firmware-<env>.bin, never "
+                                      "merged-*.bin; ~2-3 min at 115200)")
+    p.add_argument("file", help="the app image: firmware-<env>.bin from CI or tools/merge_bin.sh")
+    p.add_argument("--yes", action="store_true", help="don't ask before installing")
     p = sub.add_parser("raw", help="send one request, print the reply and its decode (not ADD/PPWSET with a "
                                    "password: use add / ppw-set)")
     p.add_argument("cmd")
@@ -827,7 +1250,7 @@ def open_serial(a):
 
 
 def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.sleep, start_id=None,
-         out=print, log=None):
+         out=print, log=None, ask=ask_stdin):
     ap = build_parser()
     if "--self-test" in (sys.argv[1:] if argv is None else argv):
         return self_test()
@@ -836,6 +1259,8 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
         ap.error("give a command after the port")
     if a.command in ("ppw-clear", "wipe", "portal") and not a.yes:
         ap.error("%s changes the ESP32's settings: add --yes" % a.command)
+    a.ask = ask
+    a.tty = log is None and sys.stderr.isatty()     # progress: redraw one line, or plain lines
     try:
         port = open_port(a)
     except OSError as e:      # serial.SerialException is one
@@ -852,8 +1277,11 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
         except ErReply as e:
             out("error: %s" % e)
             return 1
-        except (LinkError, ProtocolError) as e:
+        except (LinkError, ProtocolError, UpdateFailed) as e:
             out("error: %s" % e)
+            return 1
+        except KeyboardInterrupt:
+            out("interrupted")
             return 1
         return rc or 0
     finally:
@@ -956,7 +1384,11 @@ def check_record(kind, f):
             return "frame %r: parse refused: %s" % (line, e)
         return None if got == (rid, tokens) else "frame %r: parsed %r" % (line, got)
     if kind == "reject":
-        return None if _refuses(parse_line, u[0]) else "reject %r accepted" % u[0]
+        # Refused as a reply and as a request (the longer request limits must not let it through).
+        for request in (False, True):
+            if not _refuses(parse_line, u[0], request):
+                return "reject %r accepted (request=%s)" % (u[0], request)
+        return None
     if kind == "decode":
         want = _kv(f[2])
         try:
