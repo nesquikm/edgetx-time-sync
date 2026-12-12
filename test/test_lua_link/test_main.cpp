@@ -1,0 +1,969 @@
+// The Lua link (docs/lua-link.md): the line format (lua_link.h) and the
+// commands (link_handler.h). Most cases come from the shared vectors in
+// test/vectors/lua_link.txt, which the Lua and Python clients are tested
+// against too; the rest are the firmware-only rules (rate limit, pacing,
+// repeats, the portal, the flash timing) and a fuzz run under ASan/UBSan.
+#include <unity.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "link_handler.h"
+#include "lua_link.h"
+
+using namespace tsync;
+using namespace tsync::link;
+
+void setUp() {}
+void tearDown() {}
+
+// ------------------------------------------------------------------ fakes --
+
+class MemStore : public NetStore {
+ public:
+  bool hasList = false;
+  std::vector<uint8_t> blob;
+  bool hasPw = false;
+  std::string pw;
+  bool mig = false;
+  int writes = 0;
+  bool failWrites = false;
+  Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
+    if (!hasList) return Read::Absent;
+    if (blob.size() > cap) return Read::Error;
+    memcpy(buf, blob.data(), blob.size());
+    *len = blob.size();
+    return Read::Ok;
+  }
+  bool saveList(const uint8_t* buf, size_t len) override {
+    if (failWrites) return false;
+    ++writes;
+    blob.assign(buf, buf + len);
+    hasList = true;
+    return true;
+  }
+  Read loadPortalPassword(char* out, size_t cap) override {
+    if (!hasPw) return Read::Absent;
+    if (pw.size() + 1 > cap) return Read::Error;
+    memcpy(out, pw.c_str(), pw.size() + 1);
+    return Read::Ok;
+  }
+  bool savePortalPassword(const char* p) override {
+    if (failWrites) return false;
+    ++writes;
+    pw = p;
+    hasPw = true;
+    return true;
+  }
+  bool clearPortalPassword() override {
+    if (failWrites) return false;
+    ++writes;
+    pw.clear();
+    hasPw = false;
+    return true;
+  }
+  bool migrated() override { return mig; }
+  bool setMigrated() override {
+    mig = true;
+    return true;
+  }
+  bool wipe() override {
+    if (failWrites) return false;
+    ++writes;
+    hasList = false;
+    blob.clear();
+    hasPw = false;
+    pw.clear();
+    return true;
+  }
+};
+
+// The fixture of the vectors' header.
+class FakeHost : public LinkHost {
+ public:
+  uint32_t now = 100000;
+  bool portal = false;
+  Status st;
+  ScanState scan = ScanState::None;
+  int scanPollsLeft = 0;
+  std::vector<ScanResult> results;
+  bool syncRunning = false;
+  bool scanBusy = false;  // a sync window is open: SCAN refused
+  bool haveNetworks = true;
+  int listChanges = 0;
+  int flashCalls = 0;
+  uint32_t flashCost = 0;  // ms the fake clock moves per flash-writing command
+  std::vector<uint32_t> tookLog;
+
+  FakeHost() {
+    memset(&st, 0, sizeof st);
+    st.synced = true;
+    st.utc = 1765000000;
+    st.last = 1764999000;
+    st.state = SyncState::Done;
+    st.wifi = WifiUse::Off;
+    st.src = 'S';
+    st.rssi = -61;
+    strcpy(st.ssid, "home");
+    st.ntp = "pool.ntp.org";
+    st.pending = false;
+    add("cafe", -50, true);
+    add("home", -61, false);
+    add("Caf\xC3\xA9 *", -80, true);
+  }
+  void add(const char* s, int32_t rssi, bool open) {
+    ScanResult r;
+    memset(&r, 0, sizeof r);
+    strncpy(r.ssid, s, sizeof r.ssid - 1);
+    r.rssi = rssi;
+    r.open = open;
+    results.push_back(r);
+  }
+  uint32_t nowMs() override { return now; }
+  bool portalRunning() override { return portal; }
+  void status(Status& s) override { s = st; }
+  ScanStart startScan() override {
+    if (scanBusy || syncRunning) return ScanStart::Busy;
+    if (scan == ScanState::Running) return ScanStart::Running;
+    scan = ScanState::Running;
+    scanPollsLeft = 1;
+    return ScanStart::Started;
+  }
+  ScanState scanState() override {
+    if (scan == ScanState::Running && scanPollsLeft-- <= 0) scan = ScanState::Done;
+    return scan;
+  }
+  size_t scanCount() override { return results.size(); }
+  bool scanEntry(size_t i, ScanResult& r) override {
+    if (i >= results.size()) return false;
+    r = results[i];
+    return true;
+  }
+  SyncNow requestSync() override {
+    if (scan == ScanState::Running) return SyncNow::Busy;
+    if (syncRunning) return SyncNow::Running;
+    if (!haveNetworks) return SyncNow::NoNetworks;
+    syncRunning = true;
+    st.state = SyncState::Connecting;
+    st.wifi = WifiUse::Sync;
+    return SyncNow::Started;
+  }
+  void listChanged() override { ++listChanges; }
+  void beforeFlashWrite() override { ++flashCalls; }
+  void flashWriteTook(uint32_t ms) override { tookLog.push_back(ms); }
+};
+
+const NetworkRef kBuiltIn[] = {{"home", "homepassword"}, {"hotspot", nullptr}};
+const LinkInfo kInfo = {"1.0.0", "XIAO"};
+
+struct Rig {
+  MemStore store;
+  FakeHost host;
+  NetworkManager nets;
+  Handler h;
+  explicit Rig(const char* compiledPw = nullptr)
+      : nets(store, compiledPw), h(host, nets, kBuiltIn, 2, kInfo) {
+    NetworkList l;
+    l.save("cafe", "");
+    l.save("home", "homepassword");
+    l.save("work", "workpassword");
+    uint8_t buf[kNetBlobMax];
+    const size_t n = serializeNetworks(l, buf, sizeof buf);
+    store.blob.assign(buf, buf + n);
+    store.hasList = true;
+    store.hasPw = true;
+    store.pw = "portalpass1";
+    nets.load();
+  }
+  // Sends a line (with its terminator) byte by byte; returns the reply ("" = none).
+  std::string send(const std::string& line) {
+    std::string reply;
+    for (unsigned char c : line) {
+      const size_t n = h.feed(c);
+      if (n > 0) {
+        TEST_ASSERT_TRUE_MESSAGE(reply.empty(), "two replies to one line");
+        reply.assign(h.reply(), n);
+      }
+    }
+    return reply;
+  }
+};
+
+// ---------------------------------------------------------------- vectors --
+
+std::string unescape(const std::string& s) {
+  std::string o;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '\\' || i + 1 >= s.size()) {
+      o += s[i];
+      continue;
+    }
+    const char c = s[++i];
+    if (c == '\\') o += '\\';
+    else if (c == 't') o += '\t';
+    else if (c == 'n') o += '\n';
+    else if (c == 'r') o += '\r';
+    else if (c == 'x' && i + 2 < s.size()) {
+      o += static_cast<char>(strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+      i += 2;
+    } else {
+      TEST_FAIL_MESSAGE("bad escape in the vectors");
+    }
+  }
+  return o;
+}
+
+std::vector<std::vector<std::string>> records(const char* kind) {
+  // This file is test/test_lua_link/test_main.cpp: the vectors are two levels up.
+  std::string path = __FILE__;
+  path = path.substr(0, path.rfind('/'));
+  path = path.substr(0, path.rfind('/')) + "/vectors/lua_link.txt";
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) f = fopen("test/vectors/lua_link.txt", "rb");
+  TEST_ASSERT_NOT_NULL_MESSAGE(f, "test/vectors/lua_link.txt not found");
+  std::vector<std::vector<std::string>> out;
+  char buf[4096];
+  while (fgets(buf, sizeof buf, f) != nullptr) {
+    std::string l(buf);
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+    if (l.empty() || l[0] == '#') continue;
+    std::vector<std::string> fields;
+    size_t start = 0;
+    for (;;) {
+      const size_t t = l.find('\t', start);
+      fields.push_back(l.substr(start, t == std::string::npos ? std::string::npos : t - start));
+      if (t == std::string::npos) break;
+      start = t + 1;
+    }
+    if (fields[0] == kind) {
+      for (size_t i = 1; i < fields.size(); ++i) fields[i] = unescape(fields[i]);
+      out.push_back(fields);
+    }
+  }
+  fclose(f);
+  TEST_ASSERT_TRUE_MESSAGE(!out.empty(), kind);
+  return out;
+}
+
+static void test_vectors_crc() {
+  for (const auto& r : records("crc")) {
+    char hex[5];
+    snprintf(hex, sizeof hex, "%04X", crc16(reinterpret_cast<const uint8_t*>(r[1].data()), r[1].size()));
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(r[2].c_str(), hex, r[1].c_str());
+  }
+}
+
+static void test_vectors_hex() {
+  for (const auto& r : records("hex")) {
+    char out[kMaxField + 1];
+    const size_t n = encodeText(reinterpret_cast<const uint8_t*>(r[1].data()), r[1].size(), out, sizeof out);
+    TEST_ASSERT_TRUE(n > 0);
+    TEST_ASSERT_EQUAL_STRING(r[2].c_str(), out);
+    uint8_t back[kMaxField];
+    size_t len = 99;
+    TEST_ASSERT_TRUE(decodeText(r[2].data(), r[2].size(), back, sizeof back, &len));
+    TEST_ASSERT_EQUAL_UINT32(r[1].size(), len);
+    if (len > 0) TEST_ASSERT_EQUAL_MEMORY(r[1].data(), back, len);
+  }
+  for (const auto& r : records("badhex")) {
+    uint8_t back[kMaxField];
+    size_t len = 99;
+    TEST_ASSERT_FALSE_MESSAGE(decodeText(r[1].data(), r[1].size(), back, sizeof back, &len), r[1].c_str());
+    TEST_ASSERT_EQUAL_UINT32(0, len);
+  }
+}
+
+static void test_vectors_int() {
+  for (const auto& r : records("int")) {
+    int32_t v = 7;
+    TEST_ASSERT_TRUE_MESSAGE(decodeInt(r[1].data(), r[1].size(), INT32_MIN, INT32_MAX, &v), r[1].c_str());
+    TEST_ASSERT_EQUAL_INT32(strtoll(r[2].c_str(), nullptr, 10), v);
+    ReplyBuilder b;
+    b.begin(0, "OK");
+    b.integer(v);
+    TEST_ASSERT_TRUE(b.finish() > 0);
+    TEST_ASSERT_TRUE(strstr(b.data(), (" " + r[1] + "*").c_str()) != nullptr);
+  }
+  for (const auto& r : records("badint")) {
+    int32_t v = 7;
+    TEST_ASSERT_FALSE_MESSAGE(decodeInt(r[1].data(), r[1].size(), INT32_MIN, INT32_MAX, &v), r[1].c_str());
+    TEST_ASSERT_EQUAL_INT32(7, v);
+  }
+}
+
+static std::vector<std::string> split(const std::string& s) {
+  std::vector<std::string> t;
+  size_t start = 0;
+  for (;;) {
+    const size_t sp = s.find(' ', start);
+    t.push_back(s.substr(start, sp == std::string::npos ? std::string::npos : sp - start));
+    if (sp == std::string::npos) return t;
+    start = sp + 1;
+  }
+}
+
+static void test_vectors_frame() {
+  for (const auto& r : records("frame")) {
+    const std::string& line = r[1];
+    TEST_ASSERT_EQUAL_CHAR('\n', line.back());
+    const uint16_t id = static_cast<uint16_t>(strtol(r[2].c_str(), nullptr, 16));
+    const std::vector<std::string> tok = split(r[3]);
+    Frame f;
+    TEST_ASSERT_TRUE_MESSAGE(parseLine(line.data(), line.size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok,
+                             line.c_str());
+    TEST_ASSERT_EQUAL_HEX16(id, f.id);
+    TEST_ASSERT_EQUAL_STRING(tok[0].c_str(), std::string(f.word, f.wordLen).c_str());
+    TEST_ASSERT_EQUAL_UINT32(tok.size() - 1, f.fields);
+    for (size_t i = 1; i < tok.size(); ++i) {
+      TEST_ASSERT_EQUAL_STRING(tok[i].c_str(), std::string(f.field[i - 1], f.fieldLen[i - 1]).c_str());
+    }
+    ReplyBuilder b;
+    b.begin(id, tok[0].c_str());
+    for (size_t i = 1; i < tok.size(); ++i) b.field(tok[i].c_str());
+    const size_t n = b.finish();
+    TEST_ASSERT_EQUAL_STRING(line.c_str(), std::string(b.data(), n).c_str());
+  }
+}
+
+static void test_vectors_reject() {
+  for (const auto& r : records("reject")) {
+    std::string line = r[1];
+    if (!line.empty() && line.back() == '\n') line.pop_back();
+    Frame f;
+    const Parse p = parseLine(line.data(), line.size(), kMaxRequestLine, kMaxRequestFields, f);
+    const char* cls = p == Parse::Ignore      ? "IGNORE"
+                      : p == Parse::BadCrc    ? "CRC"
+                      : p == Parse::BadVersion ? "VERSION"
+                      : p == Parse::BadFormat ? "FORMAT"
+                                              : "OK";
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(r[2].c_str(), cls, r[1].c_str());
+    if (r[3] != "-") TEST_ASSERT_EQUAL_HEX16(strtol(r[3].c_str(), nullptr, 16), f.id);
+    // The same verdict when the bytes arrive one by one through the handler:
+    // IGNORE = no reply, anything else = an ER reply with that id.
+    Rig rig;
+    const std::string reply = rig.send(r[1]);
+    if (r[2] == "IGNORE") {
+      TEST_ASSERT_EQUAL_STRING_MESSAGE("", reply.c_str(), r[1].c_str());
+    } else {
+      TEST_ASSERT_TRUE_MESSAGE(reply.find("TS1 " + r[3] + " ER " + r[2]) == 0, reply.c_str());
+    }
+  }
+}
+
+static void test_vectors_exchanges() {
+  Rig rig;
+  int n = 0;
+  for (const auto& r : records("x")) {
+    rig.host.now += 1000;
+    const std::string reply = rig.send(r[1]);
+    const std::string want = r[2] == "-" ? "" : r[2];
+    char msg[64];
+    snprintf(msg, sizeof msg, "exchange #%d", ++n);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(want.c_str(), reply.c_str(), msg);
+  }
+  TEST_ASSERT_TRUE(n > 50);
+}
+
+// Every reply line in the vectors is something this firmware's parser
+// accepts as a frame (except those meant to be broken).
+static void test_vectors_decode_lines_are_frames() {
+  for (const auto& r : records("decode")) {
+    Frame f;
+    TEST_ASSERT_TRUE(parseLine(r[1].data(), r[1].size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+  }
+}
+
+// ------------------------------------------------------------ line reader --
+
+static void test_line_reader() {
+  LineReader r;
+  const std::string in = "\r\nAB\r\nCD\n\n\rEF";
+  std::vector<std::string> got;
+  for (char c : in) {
+    if (r.push(static_cast<uint8_t>(c))) got.push_back(std::string(r.line(), r.length()));
+  }
+  TEST_ASSERT_EQUAL_UINT32(2, got.size());
+  TEST_ASSERT_EQUAL_STRING("AB", got[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("CD", got[1].c_str());
+  TEST_ASSERT_TRUE(r.push('\n'));
+  TEST_ASSERT_EQUAL_STRING("EF", r.line());
+}
+
+// 239 bytes + LF = 240: kept. 240 + LF: dropped whole, and the next line is fine.
+static void test_line_reader_limits() {
+  LineReader r;
+  std::string ok(kMaxRequestLine - 1, 'a');
+  for (char c : ok) TEST_ASSERT_FALSE(r.push(static_cast<uint8_t>(c)));
+  TEST_ASSERT_TRUE(r.push('\n'));
+  TEST_ASSERT_EQUAL_UINT32(kMaxRequestLine - 1, r.length());
+  std::string big(kMaxRequestLine + 500, 'b');
+  for (char c : big) TEST_ASSERT_FALSE(r.push(static_cast<uint8_t>(c)));
+  TEST_ASSERT_FALSE(r.push('\n'));
+  std::string exact(kMaxRequestLine, 'c');
+  for (char c : exact) TEST_ASSERT_FALSE(r.push(static_cast<uint8_t>(c)));
+  TEST_ASSERT_FALSE(r.push('\n'));
+  TEST_ASSERT_FALSE(r.push('x'));
+  TEST_ASSERT_TRUE(r.push('\r'));
+  TEST_ASSERT_EQUAL_STRING("x", r.line());
+}
+
+// --------------------------------------------------------------- the rules --
+
+static std::string req(uint16_t id, const std::string& body) {
+  char head[16];
+  snprintf(head, sizeof head, "TS1 %04X ", id);
+  const std::string b = head + body;
+  char tail[8];
+  snprintf(tail, sizeof tail, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(b.data()), b.size()));
+  return b + tail;
+}
+
+static std::string hex(const std::string& s) {
+  char out[kMaxField + 1];
+  encodeText(reinterpret_cast<const uint8_t*>(s.data()), s.size(), out, sizeof out);
+  return out;
+}
+
+static bool replyIs(const std::string& reply, uint16_t id, const std::string& body) {
+  return reply == req(id, body);
+}
+
+static void test_rate_limit() {
+  Rig rig;
+  for (int i = 0; i < 10; ++i) TEST_ASSERT_TRUE(replyIs(rig.send(req(i, "HELLO")), i, "OK 1 1.0.0 XIAO 5"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, "HELLO")), 10, "ER RATE"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "NET 0")), 11, "ER RATE"));
+  rig.host.now += 999;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(12, "HELLO")), 12, "ER RATE"));
+  rig.host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(13, "HELLO")), 13, "OK 1 1.0.0 XIAO 5"));
+  // Rate-limited changes do nothing.
+  for (int i = 0; i < 10; ++i) rig.send(req(14, "HELLO"));
+  const int w = rig.store.writes;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(15, "FORGET 0 " + hex("cafe"))), 15, "ER RATE"));
+  TEST_ASSERT_EQUAL_INT(w, rig.store.writes);
+  // Noise doesn't count.
+  rig.host.now += 1000;
+  for (int i = 0; i < 50; ++i) TEST_ASSERT_EQUAL_STRING("", rig.send("noise\n").c_str());
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(16, "HELLO")), 16, "OK 1 1.0.0 XIAO 5"));
+}
+
+static void test_write_pacing() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UP 2 " + hex("work"))), 1, "OK 1"));
+  rig.host.now += 499;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UP 1 " + hex("work"))), 2, "ER WAIT"));
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(1).ssid);
+  // Reads are never paced.
+  TEST_ASSERT_TRUE(rig.send(req(3, "NET 0")).find(" OK ") != std::string::npos);
+  rig.host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UP 1 " + hex("work"))), 2, "OK 0"));
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(0).ssid);
+  // Pacing counts from the END of the write.
+  rig.host.flashCost = 0;
+  rig.host.now += 10000;
+}
+
+// A slow write: timed, logged and reported in STATUS; pacing starts after it.
+class SlowHost : public FakeHost {
+ public:
+  void beforeFlashWrite() override {
+    FakeHost::beforeFlashWrite();
+    now += 40;  // waiting for the NMEA gap
+  }
+};
+
+static void test_flash_time_measured() {
+  MemStore store;
+  SlowHost host;
+  NetworkManager nets(store, nullptr);
+  nets.load();
+  // The NetStore write itself is instantaneous here; make the clock move by
+  // wrapping the manager call through a store that advances it.
+  struct TimedStore : public MemStore {
+    FakeHost* h = nullptr;
+    bool saveList(const uint8_t* b, size_t n) override {
+      h->now += 120;
+      return MemStore::saveList(b, n);
+    }
+  } ts;
+  ts.h = &host;
+  NetworkManager n2(ts, nullptr);
+  n2.load();
+  Handler h(host, n2, nullptr, 0, kInfo);
+  auto send = [&](const std::string& l) {
+    std::string out;
+    for (unsigned char c : l) {
+      const size_t k = h.feed(c);
+      if (k) out.assign(h.reply(), k);
+    }
+    return out;
+  };
+  TEST_ASSERT_TRUE(replyIs(send(req(1, "ADD " + hex("lab") + " -")), 1, "OK ADDED 0"));
+  TEST_ASSERT_EQUAL_INT(1, host.flashCalls);
+  TEST_ASSERT_EQUAL_UINT32(1, host.tookLog.size());
+  TEST_ASSERT_EQUAL_UINT32(120, host.tookLog[0]);  // the wait for the gap is not counted
+  TEST_ASSERT_EQUAL_UINT32(120, h.longestFlashMs());
+  const std::string st = send(req(2, "STATUS"));
+  TEST_ASSERT_TRUE_MESSAGE(st.find(" 120 0*") != std::string::npos, st.c_str());
+  host.now += 499;
+  TEST_ASSERT_TRUE(replyIs(send(req(3, "FORGET 0 " + hex("lab"))), 3, "ER WAIT"));
+  host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(send(req(3, "FORGET 0 " + hex("lab"))), 3, "OK"));
+  TEST_ASSERT_EQUAL_UINT32(120, h.longestFlashMs());
+  (void)nets;
+}
+
+static void test_repeat_is_not_executed_again() {
+  Rig rig;
+  const std::string up = req(7, "UP 2 " + hex("work"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "OK 1"));
+  const int w = rig.store.writes;
+  const int changes = rig.host.listChanges;
+  rig.host.now += 600;
+  TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "OK 1"));  // the cached reply
+  rig.host.now += 4399;                                 // 4999 ms after the first
+  TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "OK 1"));
+  TEST_ASSERT_EQUAL_INT(w, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(changes, rig.host.listChanges);
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(1).ssid);
+  // 5 s later the same line is a new request: executed (work moves to 0).
+  rig.host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(up), 7, "ER NOSUCH"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "UP 1 " + hex("work"))), 7, "OK 0"));  // same id, other CRC
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(0).ssid);
+  // A read in between doesn't clear the cache of the last change.
+  rig.host.now += 1000;
+  const std::string down = req(9, "DOWN 0 " + hex("work"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(down), 9, "OK 1"));
+  rig.send(req(10, "STATUS"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(down), 9, "OK 1"));
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(1).ssid);
+}
+
+static void test_portal_answers_portal_only() {
+  Rig rig;
+  rig.host.portal = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "HELLO")), 1, "ER PORTAL"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "WIPE ERASE")), 2, "ER PORTAL"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "SCAN")), 3, "ER PORTAL"));
+  TEST_ASSERT_EQUAL_INT(0, rig.store.writes);
+  TEST_ASSERT_EQUAL_UINT32(3, rig.nets.list().size());
+  TEST_ASSERT_EQUAL_STRING("", rig.send("garbage\n").c_str());
+  // A damaged line still gets its frame error.
+  TEST_ASSERT_TRUE(rig.send("TS1 0004 HELLO*0000\n").find("TS1 0004 ER CRC") == 0);
+}
+
+// The password is write-only: not in any reply, not left in the handler.
+static void test_password_never_echoed() {
+  Rig rig;
+  const std::string pw = "s3cret-Pa55word";
+  const std::string r1 = rig.send(req(1, "ADD " + hex("lab") + " " + hex(pw)));
+  TEST_ASSERT_TRUE(replyIs(r1, 1, "OK ADDED 3"));
+  TEST_ASSERT_EQUAL_STRING(pw.c_str(), rig.nets.list().at(3).pass);
+  std::string all = r1;
+  rig.host.now += 1000;
+  all += rig.send(req(1, "ADD " + hex("lab") + " " + hex(pw)));  // the repeat
+  for (int i = 0; i < 7; ++i) all += rig.send(req(10 + i, "NET " + std::to_string(i)));
+  all += rig.send(req(20, "STATUS"));
+  rig.host.now += 1000;
+  const std::string ppw = "new-portal-pw";
+  all += rig.send(req(21, "PPWSET " + hex(ppw)));
+  TEST_ASSERT_TRUE(all.find(hex(pw)) == std::string::npos);
+  TEST_ASSERT_TRUE(all.find(pw) == std::string::npos);
+  TEST_ASSERT_TRUE(all.find(hex(ppw)) == std::string::npos);
+  TEST_ASSERT_TRUE(all.find("homepassword") == std::string::npos);
+  TEST_ASSERT_TRUE(all.find(hex("homepassword")) == std::string::npos);
+  TEST_ASSERT_TRUE(all.find(hex("workpassword")) == std::string::npos);
+  // The handler's own memory (its object) holds neither password.
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(&rig.h);
+  const std::string mem(reinterpret_cast<const char*>(p), sizeof rig.h);
+  TEST_ASSERT_TRUE(mem.find(pw) == std::string::npos);
+  TEST_ASSERT_TRUE(mem.find(ppw) == std::string::npos);
+  TEST_ASSERT_TRUE(mem.find(hex(pw)) == std::string::npos);
+}
+
+static void test_status_worst_case_fits() {
+  Rig rig;
+  memset(rig.host.st.ssid, 0xFF, kSsidMaxLen);
+  rig.host.st.ssid[kSsidMaxLen] = 0;
+  rig.host.st.utc = INT32_MAX;
+  rig.host.st.last = INT32_MAX;
+  rig.host.st.rssi = -2147483647 - 1;
+  rig.host.st.state = SyncState::NoNetworks;
+  rig.host.st.src = 'P';
+  rig.host.st.wifi = WifiUse::Scan;
+  static const char ntp[] = "a234567890123456789012345678901234567890";  // 40
+  rig.host.st.ntp = ntp;
+  rig.host.st.pending = true;
+  Rig locked("compiledpw");
+  (void)locked;
+  const std::string r = rig.send(req(0xFFFF, "STATUS"));
+  TEST_ASSERT_TRUE_MESSAGE(r.find("TS1 FFFF OK 1 2147483647 2147483647 NONETS SCAN SET P -2147483648 ") == 0,
+                           r.c_str());
+  TEST_ASSERT_TRUE(r.find(ntp) != std::string::npos);
+  TEST_ASSERT_TRUE(r.size() <= kMaxReplyLine);
+  Frame f;
+  TEST_ASSERT_TRUE(parseLine(r.data(), r.size() - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+  TEST_ASSERT_EQUAL_UINT32(12, f.fields);
+}
+
+static void test_status_field_rules() {
+  Rig rig;
+  rig.host.st.ntp = "a2345678901234567890123456789012345678901";  // 41: too long
+  TEST_ASSERT_TRUE(rig.send(req(1, "STATUS")).find(" ? 0 0*") != std::string::npos);
+  rig.host.st.ntp = "time server";
+  TEST_ASSERT_TRUE(rig.send(req(2, "STATUS")).find(" ? 0 0*") != std::string::npos);
+  rig.host.st.ntp = "";
+  TEST_ASSERT_TRUE(rig.send(req(3, "STATUS")).find(" - 0 0*") != std::string::npos);
+  rig.host.st.ntp = nullptr;
+  TEST_ASSERT_TRUE(rig.send(req(4, "STATUS")).find(" - 0 0*") != std::string::npos);
+  // Not synced: utc 0, whatever the host says; no network: "-" and rssi 0.
+  rig.host.st.synced = false;
+  rig.host.st.src = '-';
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "STATUS")), 5, "OK 0 0 1764999000 DONE OFF SET - 0 - - 0 0"));
+  rig.host.st.src = 'X';
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "STATUS")), 6, "OK 0 0 1764999000 DONE OFF SET - 0 - - 0 0"));
+  rig.host.st.src = 'P';
+  rig.host.st.ssid[0] = 0;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "STATUS")), 7, "OK 0 0 1764999000 DONE OFF SET - 0 - - 0 0"));
+  rig.host.now += 2000;
+  rig.host.st.pending = true;
+  rig.host.st.state = SyncState::GaveUp;
+  TEST_ASSERT_TRUE(rig.send(req(8, "STATUS")).find(" GAVEUP ") != std::string::npos);
+  rig.host.st.state = SyncState::Idle;
+  TEST_ASSERT_TRUE(rig.send(req(9, "STATUS")).find(" IDLE ") != std::string::npos);
+  rig.host.st.state = SyncState::WaitNtp;
+  const std::string r = rig.send(req(10, "STATUS"));
+  TEST_ASSERT_TRUE(r.find(" NTP ") != std::string::npos);
+  TEST_ASSERT_TRUE(r.find(" 0 1*") != std::string::npos);
+}
+
+static void test_portal_password_states() {
+  Rig compiled("compiledpw");
+  TEST_ASSERT_TRUE(compiled.send(req(1, "STATUS")).find(" COMPILED ") != std::string::npos);
+  TEST_ASSERT_TRUE(replyIs(compiled.send(req(2, "PPWSET " + hex("abcdefgh"))), 2, "ER FIXED"));
+  compiled.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(compiled.send(req(3, "PPWCLR")), 3, "ER FIXED"));
+  TEST_ASSERT_TRUE(compiled.store.pw == "portalpass1");
+  Rig locked;
+  locked.store.pw = "short";  // invalid in flash: the portal refuses
+  locked.nets.load();
+  TEST_ASSERT_TRUE(locked.send(req(4, "STATUS")).find(" LOCKED ") != std::string::npos);
+  TEST_ASSERT_TRUE(replyIs(locked.send(req(5, "PPWSET " + hex("abcdefgh"))), 5, "OK"));
+  TEST_ASSERT_TRUE(locked.send(req(6, "STATUS")).find(" SET ") != std::string::npos);
+  TEST_ASSERT_TRUE(locked.store.pw == "abcdefgh");
+  // 63 characters fit, 64 don't.
+  Rig r;
+  TEST_ASSERT_TRUE(replyIs(r.send(req(7, "PPWSET " + hex(std::string(63, 'p')))), 7, "OK"));
+  r.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(r.send(req(8, "PPWSET " + hex(std::string(64, 'p')))), 8, "ER PPWLEN"));
+  r.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(r.send(req(9, "PPWSET " + hex(std::string("abcd\0efgh", 9)))), 9, "ER PPWCHARS"));
+  r.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(r.send(req(10, "PPWSET -")), 10, "ER PPWLEN"));
+  r.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(r.send(req(11, "PPWSET")), 11, "ER ARGS"));
+}
+
+static void test_store_failures() {
+  Rig rig;
+  rig.store.failWrites = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " -")), 1, "ER STORE"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "FORGET 0 " + hex("cafe"))), 2, "ER STORE"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "PPWCLR")), 3, "ER STORE"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "WIPE ERASE")), 4, "ER STORE"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.listChanges - 1);  // only the wipe says "changed": its RAM list is empty
+  // After a failed wipe nothing can be changed and the portal is locked.
+  rig.store.failWrites = false;
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "ADD " + hex("lab") + " -")), 5, "ER UNAVAIL"));
+  TEST_ASSERT_TRUE(rig.send(req(6, "STATUS")).find(" LOCKED ") != std::string::npos);
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "WIPE ERASE")), 7, "OK"));
+  TEST_ASSERT_TRUE(rig.send(req(8, "STATUS")).find(" OPEN ") != std::string::npos);
+}
+
+static void test_list_changed_only_on_change() {
+  Rig rig;
+  int c = rig.host.listChanges;
+  rig.send(req(1, "ADD " + hex("work") + " " + hex("workpassword")));  // SAME
+  TEST_ASSERT_EQUAL_INT(c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(2, "UP 0 " + hex("cafe")));  // EDGE
+  TEST_ASSERT_EQUAL_INT(c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(3, "ADD " + hex("lab") + " -"));
+  TEST_ASSERT_EQUAL_INT(++c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(4, "DOWN 0 " + hex("cafe")));
+  TEST_ASSERT_EQUAL_INT(++c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(5, "FORGET 0 " + hex("home")));
+  TEST_ASSERT_EQUAL_INT(++c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(6, "PPWCLR"));
+  TEST_ASSERT_EQUAL_INT(c, rig.host.listChanges);
+  rig.host.now += 1000;
+  rig.send(req(7, "WIPE ERASE"));
+  TEST_ASSERT_EQUAL_INT(++c, rig.host.listChanges);
+}
+
+static void test_ssid_with_nul_never_matches() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "FORGET 2 " + hex(std::string("work\0x", 6)))), 1, "ER NOSUCH"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UP 2 " + hex(std::string("work\0", 5)))), 2, "ER NOSUCH"));
+  TEST_ASSERT_EQUAL_UINT32(3, rig.nets.list().size());
+  TEST_ASSERT_EQUAL_STRING("work", rig.nets.list().at(2).ssid);
+}
+
+static void test_scan_results_and_limits() {
+  Rig rig;
+  rig.host.results.clear();
+  for (int i = 0; i < 20; ++i) rig.host.add(("net" + std::to_string(i)).c_str(), -40 - i, i % 2 == 0);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "SCAN")), 1, "OK RUN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "SCAN")), 2, "OK RUN"));  // already running
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "SCANR 0")), 3, "OK RUN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "SCANR 15")), 4, "OK 16 15 -55 0 " + hex("net15")));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "SCANR 16")), 5, "OK 16"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "SCANR 65535")), 6, "OK 16"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(7, "SCANR 65536")), 7, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(8, "SCANR")), 8, "ER ARGS"));
+  rig.host.now += 1000;
+  rig.host.scan = ScanState::Failed;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(9, "SCANR 0")), 9, "ER SCAN"));
+  rig.host.scanBusy = true;
+  rig.host.scan = ScanState::None;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(10, "SCAN")), 10, "ER BUSY"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(11, "SCAN X")), 11, "ER ARGS"));
+}
+
+class FailingScanHost : public FakeHost {
+ public:
+  ScanStart startScan() override { return ScanStart::Failed; }
+};
+
+static void test_scan_start_failure_and_sync_cases() {
+  MemStore s;
+  FailingScanHost host;
+  NetworkManager n(s, nullptr);
+  n.load();
+  Handler h(host, n, nullptr, 0, kInfo);
+  std::string out;
+  for (unsigned char c : req(1, "SCAN")) {
+    const size_t k = h.feed(c);
+    if (k) out.assign(h.reply(), k);
+  }
+  TEST_ASSERT_TRUE(replyIs(out, 1, "ER SCAN"));
+  Rig rig;
+  rig.host.haveNetworks = false;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "SYNC")), 2, "ER NONETS"));
+  rig.host.scan = ScanState::Running;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "SYNC")), 3, "ER BUSY"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "SYNC 1")), 4, "ER ARGS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(5, "STATUS 1")), 5, "ER ARGS"));
+}
+
+static void test_net_lists_with_no_builtin() {
+  MemStore s;
+  FakeHost host;
+  NetworkManager n(s, nullptr);
+  n.load();
+  Handler h(host, n, nullptr, 3, kInfo);  // a null array counts as empty
+  std::string out;
+  for (unsigned char c : req(1, "NET 0")) {
+    const size_t k = h.feed(c);
+    if (k) out.assign(h.reply(), k);
+  }
+  TEST_ASSERT_TRUE(replyIs(out, 1, "ER RANGE"));
+}
+
+// Within a portal list two identical entries can't exist, but a secrets.h
+// entry may repeat; the second is "unused". An open built-in (nullptr) is
+// identical to an open portal entry ("").
+static void test_net_used_flags() {
+  MemStore s;
+  FakeHost host;
+  NetworkManager n(s, nullptr);
+  n.load();
+  n.addOrUpdate("hotspot", "");
+  n.addOrUpdate("home", "otherpassword");
+  const NetworkRef b[] = {{"home", "homepassword"}, {"hotspot", nullptr}, {"home", "homepassword"}};
+  Handler h(host, n, b, 3, kInfo);
+  auto send = [&](const std::string& l) {
+    std::string out;
+    for (unsigned char c : l) {
+      const size_t k = h.feed(c);
+      if (k) out.assign(h.reply(), k);
+    }
+    return out;
+  };
+  TEST_ASSERT_TRUE(replyIs(send(req(1, "NET 2")), 1, "OK 2 5 S 2 0 0 " + hex("home")));
+  TEST_ASSERT_TRUE(replyIs(send(req(2, "NET 3")), 2, "OK 3 5 P 0 1 0 " + hex("hotspot")));
+  TEST_ASSERT_TRUE(replyIs(send(req(3, "NET 4")), 3, "OK 4 5 P 1 0 1 " + hex("home")));
+}
+
+// Random bytes, and random mutations of valid requests: never a crash (ASan,
+// UBSan), never more than one reply per line, and every reply a valid frame
+// of at most 200 bytes.
+static void test_fuzz() {
+  Rig rig;
+  uint32_t seed = 12345;
+  auto rnd = [&]() {
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 16) & 0x7FFF;
+  };
+  const std::vector<std::string> base = {req(1, "HELLO"), req(2, "NET 1"), req(3, "ADD " + hex("x") + " -"),
+                                         req(4, "UP 1 " + hex("home")), req(5, "SCANR 0"), req(6, "WIPE ERASE"),
+                                         req(7, "PPWSET " + hex("abcdefgh"))};
+  int replies = 0;
+  for (int iter = 0; iter < 20000; ++iter) {
+    std::string l;
+    if (iter % 3 == 0) {
+      const size_t n = rnd() % 300;
+      for (size_t i = 0; i < n; ++i) l += static_cast<char>(rnd() & 0xFF);
+    } else {
+      l = base[rnd() % base.size()];
+      const int muts = 1 + rnd() % 3;
+      for (int m = 0; m < muts && !l.empty(); ++m) {
+        const size_t at = rnd() % l.size();
+        switch (rnd() % 3) {
+          case 0:
+            l[at] = static_cast<char>(rnd() & 0xFF);
+            break;
+          case 1:
+            l.erase(at, 1);
+            break;
+          default:
+            l.insert(at, 1, static_cast<char>(rnd() & 0xFF));
+        }
+      }
+    }
+    for (unsigned char c : l) {
+      const size_t n = rig.h.feed(c);
+      if (n == 0) continue;
+      ++replies;
+      TEST_ASSERT_TRUE(n <= kMaxReplyLine);
+      TEST_ASSERT_EQUAL_CHAR('\n', rig.h.reply()[n - 1]);
+      Frame f;
+      TEST_ASSERT_TRUE(parseLine(rig.h.reply(), n - 1, kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+    }
+    rig.host.now += 150;
+  }
+  TEST_ASSERT_TRUE(replies > 100);
+}
+
+static void test_reply_builder_never_writes_a_bad_line() {
+  ReplyBuilder b;
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());  // no begin()
+  b.begin(1, "OK");
+  b.field("has space");
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.field("star*");
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.field("");
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.field(nullptr);
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.field("tab\tx");
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  for (int i = 0; i < 13; ++i) b.field("1");
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  for (int i = 0; i < 12; ++i) b.field("1");
+  TEST_ASSERT_TRUE(b.finish() > 0);
+  // Length: 200 with the LF is the limit.
+  b.begin(1, "OK");  // "TS1 0001 OK" = 11
+  b.field(std::string(128, 'a').c_str());  // +129 = 140
+  b.field(std::string(54, 'b').c_str());   // +55 = 195; "*XXXX\n" = 6 -> 201
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.field(std::string(128, 'a').c_str());
+  b.field(std::string(53, 'b').c_str());  // 194 + 6 = 200
+  TEST_ASSERT_EQUAL_UINT32(200, b.finish());
+  b.begin(1, "OK");
+  b.field(std::string(129, 'a').c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  b.begin(1, "OK");
+  b.text(reinterpret_cast<const uint8_t*>("x"), 65);  // 130 hex digits
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+  // A second finish() without begin() fails.
+  b.begin(1, "OK");
+  TEST_ASSERT_TRUE(b.finish() > 0);
+  TEST_ASSERT_EQUAL_UINT32(0, b.finish());
+}
+
+static void test_encode_text_caps() {
+  char out[5];
+  const uint8_t two[2] = {0xAB, 0x01};
+  TEST_ASSERT_EQUAL_UINT32(4, encodeText(two, 2, out, 5));
+  TEST_ASSERT_EQUAL_STRING("AB01", out);
+  TEST_ASSERT_EQUAL_UINT32(0, encodeText(two, 2, out, 4));
+  TEST_ASSERT_EQUAL_UINT32(1, encodeText(two, 0, out, 2));
+  TEST_ASSERT_EQUAL_UINT32(0, encodeText(two, 0, out, 1));
+  uint8_t back[1];
+  size_t len = 0;
+  TEST_ASSERT_FALSE(decodeText("AB01", 4, back, 1, &len));  // over cap
+  TEST_ASSERT_TRUE(decodeText("AB", 2, back, 1, &len));
+  TEST_ASSERT_EQUAL_HEX8(0xAB, back[0]);
+}
+
+static void test_decode_int_ranges() {
+  int32_t v = 0;
+  TEST_ASSERT_TRUE(decodeInt("65535", 5, 0, 65535, &v));
+  TEST_ASSERT_FALSE(decodeInt("65536", 5, 0, 65535, &v));
+  TEST_ASSERT_FALSE(decodeInt("-1", 2, 0, 65535, &v));
+  TEST_ASSERT_FALSE(decodeInt("12345678901", 11, INT32_MIN, INT32_MAX, &v));
+  TEST_ASSERT_FALSE(decodeInt("-", 1, INT32_MIN, INT32_MAX, &v));
+  TEST_ASSERT_FALSE(decodeInt("9999999999", 10, INT32_MIN, INT32_MAX, &v));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_vectors_crc);
+  RUN_TEST(test_vectors_hex);
+  RUN_TEST(test_vectors_int);
+  RUN_TEST(test_vectors_frame);
+  RUN_TEST(test_vectors_reject);
+  RUN_TEST(test_vectors_exchanges);
+  RUN_TEST(test_vectors_decode_lines_are_frames);
+  RUN_TEST(test_line_reader);
+  RUN_TEST(test_line_reader_limits);
+  RUN_TEST(test_rate_limit);
+  RUN_TEST(test_write_pacing);
+  RUN_TEST(test_flash_time_measured);
+  RUN_TEST(test_repeat_is_not_executed_again);
+  RUN_TEST(test_portal_answers_portal_only);
+  RUN_TEST(test_password_never_echoed);
+  RUN_TEST(test_status_worst_case_fits);
+  RUN_TEST(test_status_field_rules);
+  RUN_TEST(test_portal_password_states);
+  RUN_TEST(test_store_failures);
+  RUN_TEST(test_list_changed_only_on_change);
+  RUN_TEST(test_ssid_with_nul_never_matches);
+  RUN_TEST(test_scan_results_and_limits);
+  RUN_TEST(test_scan_start_failure_and_sync_cases);
+  RUN_TEST(test_net_lists_with_no_builtin);
+  RUN_TEST(test_net_used_flags);
+  RUN_TEST(test_fuzz);
+  RUN_TEST(test_reply_builder_never_writes_a_bad_line);
+  RUN_TEST(test_encode_text_caps);
+  RUN_TEST(test_decode_int_ranges);
+  return UNITY_END();
+}

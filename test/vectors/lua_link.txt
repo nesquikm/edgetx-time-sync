@@ -1,0 +1,207 @@
+# Shared test vectors for the Lua link, protocol v1 (docs/lua-link.md).
+# The C++ (test/test_lua_link), Lua (test/lua) and Python (tools/lua_link.py --self-test) tests all read this file.
+# Change the protocol here first, then make all three pass.
+#
+# One record per line, fields separated by ONE tab. Lines starting with '#' and empty lines are skipped.
+# Inside a field: \\ = a backslash, \t = tab, \n = LF, \r = CR, \xHH = the byte HH. Nothing else is escaped.
+#
+#   crc        TEXT  HHHH         CRC-16/CCITT-FALSE of TEXT, 4 uppercase hex digits
+#   hex        TEXT  FIELD        how TEXT is encoded as a field (uppercase hex; "" is "-"); FIELD decodes back to TEXT
+#   badhex     FIELD              not a valid text field: every decoder refuses it
+#   int        FIELD VALUE        a valid integer field (decimal, 32-bit signed, no leading zeros, no "+", no "-0")
+#   badint     FIELD              not a valid integer field
+#   frame      LINE  ID  TOKENS   LINE (with its LF) encodes ID + the space-separated TOKENS, and decodes back to them
+#   reject     LINE  CLASS  ID    the ESP32's verdict on LINE: IGNORE (no reply) | CRC | VERSION | FORMAT; ID = the id it
+#                                 echoes in its ER reply ("-" for IGNORE). A client's reply parser must refuse every
+#                                 one of these lines too (the class doesn't matter there)
+#   x          REQUEST  REPLY     an exchange with the fixture below, in file order, each 1 s after the previous one;
+#                                 REPLY "-" = no reply
+#   decode     REPLY  CMD  KV     what a client decodes from REPLY to CMD: "k=v;k=v" (values unescaped, ';' and '='
+#                                 inside values written as \x3B and \x3D); an ER reply is ok=0;err=CODE[;detail=...]
+#   baddecode  REPLY  CMD         a reply a client must refuse for CMD
+#
+# The fixture for the "x" records (test/test_lua_link builds it):
+#   firmware "1.0.0", board XIAO, 5 portal slots
+#   secrets.h networks: home / "homepassword", hotspot / open
+#   portal list:        cafe / open, home / "homepassword", work / "workpassword"; portal password "portalpass1" (stored)
+#   STATUS: synced, utc 1765000000, last sync 1764999000, state DONE, Wi-Fi OFF, network = secrets.h "home" at
+#           -61 dBm, NTP server "pool.ntp.org"; no flash time is measured (the fake clock stands still meanwhile)
+#   SCAN: finishes after the first SCANR that follows it; results: cafe -50 open, home -61, "Caf\xC3\xA9 *" -80 open
+#   SYNC: the first one starts an attempt (state CONNECT, Wi-Fi SYNC); from then on an attempt is running
+#   no sync attempt runs before that, so changes apply at once (pend stays 0)
+
+# ---- CRC-16/CCITT-FALSE
+crc	123456789	29B1
+crc		FFFF
+crc	A	B915
+crc	TS1 0001 HELLO	59C2
+crc	TS1 0001 STATUS	2B9B
+crc	 !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~	CE48
+
+# ---- text <-> hex fields
+hex		-
+hex	cafe	63616665
+hex	Caf\xC3\xA9 *	436166C3A9202A
+hex	a b\\c	6120625C63
+hex	\x01\x7F\xFF	017FFF
+hex	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx	78787878787878787878787878787878787878787878787878787878787878
+hex	pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp	70707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070
+hex	-	2D
+badhex	6c6162
+badhex	ABC
+badhex	ZZ
+badhex	
+badhex	--
+badhex	0G
+badhex	41 42
+badhex	4
+
+# ---- integer fields
+int	0	0
+int	5	5
+int	-61	-61
+int	1765000000	1765000000
+int	2147483647	2147483647
+int	-2147483648	-2147483648
+badint	01
+badint	-0
+badint	+5
+badint	
+badint	-
+badint	1.5
+badint	2147483648
+badint	-2147483649
+badint	12a
+badint	00
+
+# ---- framing: the line <-> id + tokens, both ways
+frame	TS1 0001 HELLO*59C2\n	0001	HELLO
+frame	TS1 FFFF NET 0*4F35\n	FFFF	NET 0
+frame	TS1 00A0 ADD 63616665 -*CA52\n	00A0	ADD 63616665 -
+frame	TS1 1234 OK 1 1.0.0 XIAO 5*FDA0\n	1234	OK 1 1.0.0 XIAO 5
+frame	TS1 BEEF ER VERSION 1*7BD4\n	BEEF	ER VERSION 1
+frame	TS1 0000 OK ~!"#$%&'()+,-./:;<=>?@[\\]^_`{|}*D414\n	0000	OK ~!"#$%&'()+,-./:;<=>?@[\\]^_`{|}
+
+# ---- what a receiver must refuse: IGNORE (no reply) | CRC | VERSION | FORMAT, and the id it may echo
+reject	TS1 0001 HELLO*0000\n	CRC	0001
+reject	ts1 0001 hello*59c2\n	IGNORE	-
+reject	hello world\n	IGNORE	-
+reject	\n	IGNORE	-
+reject	TS1\n	IGNORE	-
+reject	TSX 0001 HELLO*0000\n	IGNORE	-
+reject	TS1 00g1 HELLO*55BE\n	IGNORE	-
+reject	TS1 001 HELLO*AEA9\n	IGNORE	-
+reject	TS2 0002 HELLO*84DF\n	VERSION	0002
+reject	TS1 0003  HELLO*EA55\n	FORMAT	0003
+reject	TS1 0003 HELLO *A218\n	FORMAT	0003
+reject	TS1 0003 hello*A299\n	FORMAT	0003
+reject	TS1 0003 HELLO a*b*50B4\n	FORMAT	0003
+reject	TS1 0003*4F53\n	FORMAT	0003
+reject	TS1 0003 OK\x01*7A29\n	FORMAT	0003
+reject	TS1 0003 TOOLONGCMD*6731\n	FORMAT	0003
+reject	TS1 0003 NET 111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111*DD05\n	FORMAT	0003
+reject	TS1 0003 A B C D E F G H I J K L M N*F9C8\n	FORMAT	0003
+reject	TS1 0004 SYNC*225f\n	FORMAT	0004
+reject	TS1 0004 SYNC*225F0\n	FORMAT	0004
+reject	TS1 0004 SYNC\n	FORMAT	0004
+reject	TS1 0005 ADD AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB*FCC5\n	IGNORE	-
+
+# ---- exchanges with the fixture (header), in order, 1 s apart; '-' = no reply
+x	TS1 0001 HELLO*59C2\n	TS1 0001 OK 1 1.0.0 XIAO 5*E360\n
+x	TS1 0002 STATUS*E3EE\n	TS1 0002 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*7F2F\n
+x	TS1 0003 NET 0*DF59\n	TS1 0003 OK 0 5 S 0 0 1 686F6D65*8D86\n
+x	TS1 0004 NET 1*D63C\n	TS1 0004 OK 1 5 S 1 1 1 686F7473706F74*018A\n
+x	TS1 0005 NET 2*5E3E\n	TS1 0005 OK 2 5 P 0 1 1 63616665*0754\n
+x	TS1 0006 NET 3*969D\n	TS1 0006 OK 3 5 P 1 0 0 686F6D65*6C7F\n
+x	TS1 0007 NET 4*5E1B\n	TS1 0007 OK 4 5 P 2 0 1 776F726B*9C62\n
+x	TS1 0008 NET 5*C4D3\n	TS1 0008 ER RANGE*5AF9\n
+x	TS1 0009 SCANR 0*68F6\n	TS1 0009 ER NOSCAN*9F16\n
+x	TS1 000A SCAN*61F3\n	TS1 000A OK RUN*B509\n
+x	TS1 000B SCANR 0*C796\n	TS1 000B OK RUN*7D7C\n
+x	TS1 000C SCANR 0*2CB5\n	TS1 000C OK 3 0 -50 1 63616665*517E\n
+x	TS1 000D SCANR 2*BD5C\n	TS1 000D OK 3 2 -80 1 436166C3A9202A*D325\n
+x	TS1 000E SCANR 3*465E\n	TS1 000E OK 3*0D47\n
+x	TS1 000F ADD 776F726B 6E657770617373776F7264*A3BA\n	TS1 000F OK UPDATED 2*DA4B\n
+x	TS1 000F ADD 776F726B 6E657770617373776F7264*A3BA\n	TS1 000F OK UPDATED 2*DA4B\n
+x	TS1 0010 ADD 776F726B 6E657770617373776F7264*6427\n	TS1 0010 OK SAME 2*7AB3\n
+x	TS1 0011 ADD 6C6162 -*2618\n	TS1 0011 OK ADDED 3*F7C7\n
+x	TS1 0012 ADD 6C616232 -*CB34\n	TS1 0012 OK ADDED 4*82BF\n
+x	TS1 0013 ADD 6C616233 -*5420\n	TS1 0013 ER FULL*63D3\n
+x	TS1 0014 ADD 6C616233 31323334*D3D0\n	TS1 0014 ER PASS*8176\n
+x	TS1 0015 ADD 7373737373737373737373737373737373737373737373737373737373737373 -*47E5\n	TS1 0015 ER SSID*52E4\n
+x	TS1 0016 ADD 610062 -*952C\n	TS1 0016 ER SSID*7FA0\n
+x	TS1 0017 ADD 6C616233 7061737300776F7264*9D0C\n	TS1 0017 ER PASS*AC32\n
+x	TS1 0018 UP 2 776F726B*F48C\n	TS1 0018 OK 1*9EBB\n
+x	TS1 0018 UP 2 776F726B*F48C\n	TS1 0018 OK 1*9EBB\n
+x	TS1 0019 NET 3*5BA7\n	TS1 0019 OK 3 7 P 1 0 1 776F726B*4581\n
+x	TS1 001A UP 0 63616665*026B\n	TS1 001A ER EDGE*AC33\n
+x	TS1 001B DOWN 4 6C616232*E866\n	TS1 001B ER EDGE*8177\n
+x	TS1 001C FORGET 1 63616665*A598\n	TS1 001C ER NOSUCH*D2AB\n
+x	TS1 001D FORGET 9 776F726B*8D8F\n	TS1 001D ER NOSUCH*FB16\n
+x	TS1 001E FORGET 1 776F726B*19DB\n	TS1 001E OK*C756\n
+x	TS1 001F DOWN 0 63616665*D168\n	TS1 001F OK 1*5B84\n
+x	TS1 0020 SYNC*441D\n	TS1 0020 OK STARTED*A61A\n
+x	TS1 0021 SYNC*01BD\n	TS1 0021 OK RUNNING*8469\n
+x	TS1 0022 SCAN*8A6C\n	TS1 0022 ER BUSY*A217\n
+x	TS1 0023 STATUS*625A\n	TS1 0023 OK 1 1765000000 1764999000 CONNECT SYNC SET S -61 686F6D65 pool.ntp.org 0 0*33A8\n
+x	TS1 0024 PPWSET 73686F7274*CD9C\n	TS1 0024 ER PPWLEN*63FC\n
+x	TS1 0025 PPWSET 7461620970617373776F7264*24B5\n	TS1 0025 ER PPWCHARS*478C\n
+x	TS1 0026 PPWSET 6E6577706F7274616C7077*C6CB\n	TS1 0026 OK*F02D\n
+x	TS1 0027 PPWCLR*79D6\n	TS1 0027 OK*8699\n
+x	TS1 0028 STATUS*B4F5\n	TS1 0028 OK 1 1765000000 1764999000 CONNECT SYNC OPEN S -61 686F6D65 pool.ntp.org 0 0*AE01\n
+x	TS1 0029 WIPE*C5D7\n	TS1 0029 ER ARGS*D61D\n
+x	TS1 002A WIPE YES*1591\n	TS1 002A ER ARGS*5439\n
+x	TS1 002B WIPE ERASE*C1F4\n	TS1 002B OK*78A9\n
+x	TS1 002C NET 0*D49E\n	TS1 002C OK 0 2 S 0 0 1 686F6D65*76EC\n
+x	TS1 002D NET 2*ED98\n	TS1 002D ER RANGE*C2B5\n
+x	TS1 002E FOO*DA35\n	TS1 002E ER UNKNOWN*71B9\n
+x	TS1 002F NET 01*7B35\n	TS1 002F ER ARGS*E592\n
+x	TS1 0030 NET -1*D5FE\n	TS1 0030 ER ARGS*7B84\n
+x	TS1 0031 NET*EE25\n	TS1 0031 ER ARGS*90A7\n
+x	TS1 0032 NET 0 0*A49C\n	TS1 0032 ER ARGS*BDE3\n
+x	TS1 0033 ADD 6c6162 -*F3F5\n	TS1 0033 ER ARGS*56C0\n
+x	TS1 0034 ADD 6C616 -*3615\n	TS1 0034 ER ARGS*E76B\n
+x	TS1 0035 ADD - -*1C8A\n	TS1 0035 ER SSID*8C6E\n
+x	TS1 0036 HELLO X*9056\n	TS1 0036 ER ARGS*210C\n
+x	TS1 0037 HELLO*0000\n	TS1 0037 ER CRC*BEC7\n
+x	TS2 0038 HELLO*BFE4\n	TS1 0038 ER VERSION 1*7EA0\n
+x	TS1 0039  HELLO*566D\n	TS1 0039 ER FORMAT*4905\n
+x	garbage from a boot log\n	-
+x	\x00\xFF\x13TS1\n	-
+x	TS1 003A SCANR 0*5B1D\n	TS1 003A OK 3 0 -50 1 63616665*C26D\n
+
+# ---- what clients decode from replies (k=v;k=v, values unescaped; ER always has ok=0;err=CODE)
+decode	TS1 0001 OK 1 1.0.0 XIAO 5*E360\n	HELLO	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
+decode	TS1 0002 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*7F2F\n	STATUS	ok=1;synced=1;utc=1765000000;last=1764999000;state=DONE;wifi=OFF;ppw=SET;src=S;rssi=-61;ssid=home;ntp=pool.ntp.org;flash=0;pend=0
+decode	TS1 0002 OK 0 0 0 NONETS OFF OPEN - 0 - - 120 1*EFFC\n	STATUS	ok=1;synced=0;utc=0;last=0;state=NONETS;wifi=OFF;ppw=OPEN;src=-;rssi=0;ssid=;ntp=-;flash=120;pend=1
+decode	TS1 0003 OK 3 7 P 1 0 1 776F726B*6F6A\n	NET	ok=1;i=3;n=7;src=P;slot=1;open=0;used=1;ssid=work
+decode	TS1 000A OK RUN*B509\n	SCAN	ok=1;run=1
+decode	TS1 000B OK RUN*7D7C\n	SCANR	ok=1;run=1
+decode	TS1 000D OK 3 2 -80 1 436166C3A9202A*D325\n	SCANR	ok=1;n=3;i=2;rssi=-80;open=1;ssid=Caf\xC3\xA9 *
+decode	TS1 000E OK 3*0D47\n	SCANR	ok=1;n=3
+decode	TS1 000F OK UPDATED 2*DA4B\n	ADD	ok=1;result=UPDATED;slot=2
+decode	TS1 0018 OK 1*9EBB\n	UP	ok=1;slot=1
+decode	TS1 001F OK 1*5B84\n	DOWN	ok=1;slot=1
+decode	TS1 001E OK*C756\n	FORGET	ok=1
+decode	TS1 0020 OK STARTED*A61A\n	SYNC	ok=1;result=STARTED
+decode	TS1 0026 OK*F02D\n	PPWSET	ok=1
+decode	TS1 0027 OK*8699\n	PPWCLR	ok=1
+decode	TS1 002B OK*78A9\n	WIPE	ok=1
+decode	TS1 0008 ER RANGE*5AF9\n	NET	ok=0;err=RANGE
+decode	TS1 0038 ER VERSION 1*7EA0\n	HELLO	ok=0;err=VERSION;detail=1
+
+# ---- replies a client must refuse for that command (wrong field count or form)
+baddecode	TS1 0001 OK 1 1.0.0 XIAO*2FA2\n	HELLO
+baddecode	TS1 0002 OK 1 1765000000*59FB\n	STATUS
+baddecode	TS1 0002 OK 2 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*3036\n	STATUS
+baddecode	TS1 0003 OK 0 5 X 0 0 1 686F6D65*744E\n	NET
+baddecode	TS1 0003 OK 0 5 S 0 0 1 686f6d65*03F4\n	NET
+baddecode	TS1 0003 OK 00 5 S 0 0 1 686F6D65*9B03\n	NET
+baddecode	TS1 000C OK 3 0 -50*35CD\n	SCANR
+baddecode	TS1 000F OK MAYBE 2*7C29\n	ADD
+baddecode	TS1 0018 OK*BCA5\n	UP
+baddecode	TS1 001E OK 1*9564\n	FORGET
+baddecode	TS1 0020 OK LATER*762E\n	SYNC
+baddecode	TS1 0008 ER*7A27\n	NET
+baddecode	TS1 0008 MAYBE RANGE*9A25\n	NET
+baddecode	TS1 0008 OK*0000\n	FORGET
