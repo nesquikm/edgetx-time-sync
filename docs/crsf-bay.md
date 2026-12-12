@@ -5,8 +5,8 @@
 
 ## Idea
 
-EdgeTX turns a CRSF **GPS time** frame (type `0x03`) from an external module into a *GPS date/time* telemetry
-sensor. When *Adjust RTC* is on, that sensor calls `rtcAdjust()`, the same function the NMEA GPS route uses
+EdgeTX turns a CRSF **GPS time** frame (type `0x03`) from an external module into a GPS date/time telemetry
+sensor named *Date*. When *Adjust RTC* is on, that sensor calls `rtcAdjust()`, the same function the NMEA GPS route uses
 ([`telemetry/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.cpp)
 `case GPS_TIME_ID`, [`telemetry_sensors.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/telemetry_sensors.cpp)
 `UNIT_DATETIME`). The ESP32 sits in the back module bay and pretends to be a CRSF module that only ever reports the
@@ -36,20 +36,23 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 
 - It only works **while a model with an external CRSF module is selected**. In practice that means a dedicated
   "Clock sync" model that you select for a minute when the clock needs fixing.
-- The date/time sensor has to be created once per model with the telemetry page's **Discover new** button. EdgeTX only
+- The *Date* sensor has to be created once per model with the telemetry page's **Discover new** button. EdgeTX only
   creates new sensors while discovery is running (`allowNewSensors` in `setTelemetryValue`).
 - **The internal RF module must be off in this model.** EdgeTX runs one mixer schedule for both modules and takes
   its period from the internal module whenever that module has set one (`getMixerSchedulerPeriod()` in
   [`mixer_scheduler.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/mixer_scheduler.cpp)). An
-  internal ELRS module sets it to its own packet interval: 2 ms until the module reports its rate, as short as
-  0.85 ms at high packet rates (`crossfireSetupMixerScheduler` in
-  [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp),
+  internal ELRS module sets it to its own packet interval: its baud-rate period (2 ms at the default 921k) until
+  it reports its packet rate, then that rate, as short as 0.85 ms at high packet rates (`crossfireSetupMixerScheduler`
+  in [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp),
+  `INT_CROSSFIRE_PERIOD` in
+  [`telemetry/crossfire.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/crossfire.h), the
+  921k default in [`edgetx.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/edgetx.cpp),
   `MIN_REFRESH_RATE`). Each tick sends a frame to every module (`pulsesSendChannels` in
   [`pulses/pulses.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/pulses.cpp)), so the
-  external port would get a frame every 1–2 ms instead of every 4 or 16 ms: no room for a reply, and the "module"
-  keeps timing out. With the internal module off its period is cleared and the external one sets the pace (✅ source,
-  v2.12.6). EdgeTX itself would allow both modules; the only pairing it forbids is an internal ISRM module with an
-  external Ghost module (`areModulesConflicting()` in
+  external port would get a frame every 1–2 ms instead of every 4 or 16 ms: little room for a reply, so replies
+  would often collide, and the "module" would keep timing out. With the internal module off its period is cleared
+  and the external one sets the pace (✅ source, v2.12.6). EdgeTX itself would allow both modules; the only pairing
+  it forbids is an internal ISRM module with an external Ghost module (`areModulesConflicting()` in
   [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp)).
 - The bay's power is the raw 2S battery (6.6–8.4 V), so you need a **5 V buck converter** (spec under
   [Wiring](#wiring)).
@@ -75,8 +78,19 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   15.5 ms or 13.7 ms of 16 ms. The firmware polls once per millisecond, so its reply should fit in the gap.
 - The firmware replies **every 250 ms**. EdgeTX declares a module dead when it hasn't sent a valid frame for 500 ms
   (`MODULE_ALIVE_TIMEOUT`), and sends the model-ID frame again when it comes back; replying at half that period keeps
-  the "module" alive. If a reply ever collides with a radio frame, the radio drops it (bad CRC) and the next one
-  comes 250 ms later. The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
+  the "module" alive. If a reply collides with a radio frame, the radio usually just drops it (bad CRC) and takes
+  the next one 250 ms later. A reply that the radio receives cut short is different
+  (the radio stops listening while it transmits, `_half_duplex_output` in
+  [`stm32_usart_driver.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/common/arm/stm32/stm32_usart_driver.cpp)):
+  EdgeTX keeps an incomplete frame and waits for the rest (`crossfireProcessFrame`, `_processFrames` in
+  [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)), and
+  then skips to the next byte that looks like a header. In 2026 the year is sent as `07 EA`, and `0xEA` is a valid
+  header byte. So a reply cut off after 9 or more bytes can leave a leftover that never completes and swallows
+  every later reply, until the model is selected again or the radio restarts (both reset the buffer,
+  `crossfireInit`). Then the *Date* sensor stops updating. It never sets a wrong time, and it is rare: a reply has
+  to be cut short first (✅ source, v2.12.6; 🟡 when it sticks is from a simulation of that code: only for replies
+  dated August to November 2026; in other months, and from 2027 on, the radio recovers within a few replies).
+  The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
   waiting for NTP (a re-sync with `TSYNC_RESYNC_HOURS`) or while the setup portal is open, so that Wi-Fi can't delay
   a reply into the next radio frame.
 - The bay's power follows the external module, so selecting the "Clock sync" model and leaving it again quickly
@@ -109,8 +123,8 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   has to erase a full or outdated NVS partition, `initArduino()`); while the firmware sets up its UART, the pin
   also has a weak pull-up for a moment. Through the 1 kΩ resistor this is harmless, and the radio discards it (no
   valid frame). Keep VBAT well away from the S.Port wire: PA9 is an FT_u pin, and with EdgeTX's pull-down enabled it
-  must not see more than about 3.6 V (VDD + 0.3 V: DS12556 Table 48, note 6; Table 9 note 4 caps FT pins at 4 V while
-  a pull is enabled).
+  must not see more than about 3.6 V (MIN(VDD, VDDA, VDD33USB) + 0.3 V: DS12556 Table 48, note 6; Table 9
+  note 4 caps FT pins at 4 V while a pull is enabled).
 
 ## Wiring
 
@@ -123,9 +137,14 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 ```
 
 The buck converter:
-- **input rated 20 V or more** (24 V or more is better): the bay's power is switched on hard (PD4), and a
-  hot-switched 8.4 V pack can ring to twice its voltage or more, ~17–20 V (AN88 measured 2.4×: 57 V from a 24 V
-  step; [electrical.md §1.4](electrical.md#14-power-supply-regulator-current));
+- **input rated 24 V or more** (28 V or more is better): the bay's power is switched on hard (PD4), and a
+  hot-switched 8.4 V pack can ring to about twice its voltage or more. AN88 measured 2.38×, 57.2 V from a 24 V
+  step (✅ Linear Technology Application Note 88, an88f, March 2001, Table 1); 2.38 × 8.4 V is 20 V, so a 20 V
+  part would have no margin ([electrical.md §1.4](electrical.md#14-power-supply-regulator-current));
+- **a 22–47 µF aluminium electrolytic across the buck's input**, rated 25 V or more, + to VBAT: its series
+  resistance damps that ringing. In AN88 a 47 µF / 35 V aluminium electrolytic, added across a 22 µF ceramic, kept
+  the peak to 25 V from a 24 V step (✅ Table 3, trace Ch1; 🟡 not measured on this wiring). Never a solid tantalum here, as on the AUX route
+  ([electrical.md §1.4](electrical.md#14-power-supply-regulator-current));
 - **output 5 V, at least 0.5 A** (Wi-Fi peaks; the ESP32-C3 datasheet asks for a 0.5 A supply).
 
 **Probe the bay carefully:** its connector carries the battery voltage (up to 8.4 V) next to PA9, which must stay
@@ -161,14 +180,20 @@ strain relief, antenna placement) follow step 6, *Mount the board*, of the READM
 
 ## Radio setup (dedicated "Clock sync" model)
 
+> ⚠️ **Only on the ground, with every model powered off.** The "Clock sync" model has its internal RF module off,
+> so selecting it stops the radio link: a powered or flying model goes to failsafe. Select it only
+> with the aircraft unpowered, and select your flying model again before you power one up.
+
 1. Create a new model. *Internal RF*: **OFF** (required: an active internal module would set the external
    module's frame rate, see [Limits](#limits-that-make-this-the-second-choice)). *External RF*: **CRSF**, baud
    **400k** (recommended; **115k**, the default, also works: the firmware detects either).
 2. *SYS → Radio Settings → GPS* (the GPS sub-page's header reads *Radio Setup / GPS*): **Adjust RTC = ON**, and set
    your *Time zone*.
 3. Power on the ESP32 (it gets power from the bay once the external module is enabled), wait for NTP, then
-   on the model's telemetry page press **Discover new** until a GPS date/time sensor appears. Then press **Stop**.
-4. From now on: select this model for about 2 minutes whenever you want the clock fixed. Remember that `rtcAdjust`
+   on the model's telemetry page press **Discover new** until a sensor named *Date* appears. Then press **Stop**.
+4. From now on, **on the ground only**: select this model for about 2 minutes whenever you want the clock fixed.
+   If the *Date* sensor stops updating, select the model again (or restart the radio): see the cut-off reply case
+   under [Limits](#limits-that-make-this-the-second-choice). Remember that `rtcAdjust`
    does nothing in the first ~60 s after the radio boots.
 
 ## Build
