@@ -260,6 +260,14 @@ that predates it answers `ER UNKNOWN`.
 authentication failed, authentication failed, handshake timeout), `NOAP` for 200 and 201 (beacon timeout, no access
 point found). They are hints, not proof: a very weak signal can also time out a handshake.
 
+Reading the fields together:
+- A scan that returns after the window's time ran out gives `fail` `WINDOW` with `ncand` set and `cand` `0`.
+- A window that synced can still show an earlier attempt's `fail` (e.g. `RADIO` in attempt 1, `OK` in attempt 2):
+  `res` decides, `fail` is history.
+- `prio` counts in the list the ESP32 actually tries, so it can be lower than the entry's `NET` index when the `NET`
+  list has entries marked `used` = `0`.
+- `why` and `code` describe the attempt's last join only (earlier candidates that failed before it aren't kept).
+
 The window counter lets a client tell its own window from an older one: read `DIAG`, send `SYNC`, and follow the
 window whose `win` is higher. The ESP32 can't answer while a scan runs (the sync attempt's scan blocks its loop for
 2–4 s), so a client expects a timeout or two right after `SYNC`.
