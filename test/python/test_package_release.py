@@ -371,6 +371,18 @@ class PackageRelease(unittest.TestCase):
         self.refused("--repo-url is needed", url=False)
         self.refused("not an https URL", "--repo-url", "http://example.com/x", url=False)
 
+    def test_refuses_an_odd_short_hash(self):
+        # A git that answers rev-parse oddly (here: upper case); everything else is the real git.
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        wrapper = os.path.join(bindir, "git")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *rev-parse*) echo 1A2B3C4; exit 0 ;; esac\n'
+                    'exec "%s" "$@"\n' % shutil.which("git"))
+        os.chmod(wrapper, 0o755)
+        write_images(self.images, VERSION + "+1A2B3C4")
+        self.refused("isn't 7 hex digits", env={"PATH": bindir + os.pathsep + os.environ["PATH"]})
+
     def test_refuses_build_dir_without_no_build(self):
         r = subprocess.run(["bash", os.path.join(self.repo, "tools", "package_release.sh"), VERSION,
                             self.out, "--build-dir", self.images, "--repo-url", URL],
