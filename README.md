@@ -327,7 +327,8 @@ With the [AUX2 wiring](#optional-the-lua-link-on-aux2) and the [radio settings](
   confirmation.
 
 ⚠️ EdgeTX has no password field: **what you type is visible on the radio's screen** (the tool says so). Passwords
-travel the wire as hex and are never sent back, shown in a list or written to the log.
+travel the wire as hex and are never sent back, shown in a list or written to the log. EdgeTX drops trailing spaces
+and its keyboard has no `^`, `` ` ``, `|` or `~`: set such passwords in the portal.
 
 **SCAN and Sync now switch Wi-Fi on** (at the same capped power, for a few seconds): only when you ask, and never
 in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts. The protocol, the
@@ -412,7 +413,9 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # th
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
 ```
 
-`-v` prints every line on the wire (passwords replaced by `<hidden>`). Watch the USB log meanwhile:
+`-v` prints every line on the wire (passwords replaced by `<hidden>`, also in lines an adapter echoes back; in a line
+that doesn't parse every run of hex digits is masked). `raw` refuses `ADD`/`PPWSET` with a password: use `add` /
+`ppw-set`, which ask for it. Watch the USB log meanwhile:
 `[link] flash write: N ms` after each change (the longest is also in `status` as `flash`; tens of ms is normal,
 over ~250 ms would make the radio's GPS port re-lock).
 
