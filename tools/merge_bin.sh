@@ -2,12 +2,28 @@
 # Build one PlatformIO environment and merge bootloader + partitions + app
 # into a single image that a browser flasher can write at address 0x0.
 #   tools/merge_bin.sh supermini_esp32c3   ->  merged-supermini_esp32c3.bin (in the repo root)
+#   tools/merge_bin.sh --allow-secrets supermini_esp32c3   (see below)
 # Works from any directory.
+#
+# Refuses to run while include/secrets.h exists: its Wi-Fi passwords (and any
+# portal password) would be baked into the image in plain text, and merged
+# images are the ones people share. --allow-secrets builds it anyway, for
+# your own device only.
 set -euo pipefail
-env="${1:?usage: $0 <pio-env>}"
 cd "$(dirname "$0")/.."
 
 die() { echo "merge_bin.sh: $*" >&2; exit 1; }
+
+allow_secrets=0
+if [ "${1:-}" = "--allow-secrets" ]; then
+  allow_secrets=1
+  shift
+fi
+env="${1:?usage: $0 [--allow-secrets] <pio-env>}"
+if [ -f include/secrets.h ] && [ "$allow_secrets" -ne 1 ]; then
+  die "include/secrets.h exists, so the image would contain its Wi-Fi passwords in plain text.
+  Move it away to build a shareable image, or pass --allow-secrets for an image only you will flash."
+fi
 
 command -v pio >/dev/null || die "pio not found on PATH (pip install platformio)"
 pio run -e "$env"
