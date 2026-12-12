@@ -414,7 +414,9 @@ void runPortal() {
     if (wm.process()) break;  // true once credentials were saved and joined
     delay(10);
   }
-  wm.stopConfigPortal();
+  // Every exit above (timeout, Exit button, save) has already shut the portal
+  // down; a second shutdown would dereference its freed web server.
+  if (wm.getConfigPortalActive()) wm.stopConfigPortal();
   g_portalRunning = false;
   wifiOff();
   LOG("[portal] closed\n");
