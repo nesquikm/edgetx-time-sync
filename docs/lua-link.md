@@ -62,19 +62,36 @@ Why these choices:
 | Type | Encoding |
 |---|---|
 | text (SSID, password) | **Uppercase hex** of the bytes, two digits per byte (`cafe` → `63616665`). The empty string is `-`. Hex keeps spaces, `*`, and non-ASCII bytes out of the frame. |
-| integer | Decimal, optional leading `-`, no leading zeros (`0`, `-61`, `1765000000`). |
+| integer | Decimal, optional leading `-`, no leading zeros (`0`, `-61`, `1765000000`); 32-bit signed (`-2147483648` … `2147483647`). |
 | flag | `0` or `1`. |
 | word | Uppercase letters as listed per command. |
 
 A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range numbers.
 
+**Integer ranges in replies.** Only `utc`, `last` (`STATUS`, see *Year 2038* in §4) and `rssi` (`STATUS`, `SCANR`,
+`DIAG`) are signed. Every other integer field of a reply (counts, indexes, slots, sizes, durations, codes, `proto`)
+is **≥ 0**, and so is the detail of `ER GAP <next>`, `ER SIZE <max>` and `ER VERSION <v>`, which must be present. A
+client refuses a reply that breaks this as malformed, as it refuses a word that isn't in the field's list (e.g. a
+`board` other than `XIAO`, `SUPERMINI`, `OTHER`). A new word or a wider range needs a new protocol version.
+
 ## 3. The exchange
 
 - The **radio is the master**: it sends one request, waits for its reply, and only then sends the next.
 - The **ESP32 only ever sends replies**, and one reply per request at most.
-- Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id): **3 sends** in all, then
-  it gives up. A changing
-  command may take a few hundred ms when it writes flash.
+- Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id). A changing command may take
+  a few hundred ms when it writes flash.
+- **Re-sends.** A client re-sends the same line (same id), and only in these cases:
+  - no reply within 1 s, or `ER CRC` / `ER FORMAT` (the line was damaged on the way): at once. Each of these sends
+    counts as a **try**; after **3 tries** the client gives up and reports the last outcome (no reply, or the `ER CRC`
+    / `ER FORMAT`).
+  - `ER RATE` / `ER WAIT`: after 1 s / 0.5 s. The ESP32 executed nothing, so the send it answers is not a try; at most
+    **5** such re-sends per request, then the client reports the `ER RATE` / `ER WAIT`.
+  - Any other reply (`OK` or another `ER` code) ends the request.
+- A send is a **re-send** in the sense of §4 (`PORTAL OPEN`) and §7.2 (`UAPPLY`) when an earlier send of the same
+  line got no reply, `ER CRC` or `ER FORMAT`. After no reply, the earlier send may have run and its reply been lost.
+  After `ER CRC`/`FORMAT` it didn't run, but the clients don't tell the cases apart: the portal is open either way,
+  and after `UAPPLY` the version check of §7.3 rule 5 decides. A re-send that only follows `ER RATE`/`ER WAIT`
+  answers is not one.
 - A new request gets a new id. The Lua tool starts at a pseudo-random id (from `getTime()`) and counts up, wrapping
   `FFFF` → `0001`.
 
@@ -111,7 +128,7 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 
 | Code | Meaning | Retry? |
 |---|---|---|
-| `CRC`, `FORMAT` | The line was damaged or malformed | yes |
+| `CRC`, `FORMAT` | The line was damaged or malformed | at once (a try, see above) |
 | `VERSION` | Protocol version not spoken; detail = the version the ESP32 speaks | no |
 | `UNKNOWN` | Unknown command | no |
 | `ARGS` | Wrong number or form of fields | no |
@@ -147,7 +164,7 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 |---|---|
 | `proto` | `1` |
 | `fw` | firmware version (`TSYNC_FW_VERSION`), a field of `0x21`–`0x7E` |
-| `board` | `XIAO`, `SUPERMINI` or `OTHER` |
+| `board` | `XIAO`, `SUPERMINI` or `OTHER` (no other word) |
 | `maxnets` | `5`, the portal list's size |
 
 ### `STATUS`
@@ -172,8 +189,9 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 **Year 2038:** `utc` and `last` are 32-bit signed integers, like every integer field (and like the firmware's
 `time_t` on Arduino-ESP32 2.x). The last time they can carry is `2147483647` = 2038-01-19 03:14:07 UTC; after it
 they come out negative. That is also when this firmware stops syncing ([README](../README.md), limits: its year
-guard then leaves the radio's clock alone). `tools/lua_link.py` prints a negative value as invalid; a firmware
-built on a 64-bit-`time_t` core would need a new protocol version with wider fields.
+guard then leaves the radio's clock alone). Both clients accept a negative `utc` or `last` and show it as
+invalid (the radio tool's Status page too: the reply is not malformed); a firmware built on a 64-bit-`time_t` core
+would need a new protocol version with wider fields.
 
 ### `NET <i>`: one entry of the priority list
 
@@ -293,9 +311,10 @@ The wired link counts as physical access, so it can open the setup portal direct
 button. The literal `OPEN` is required (`ER ARGS` without it). → `OK`, sent before the portal starts; then the ESP32
 runs the portal exactly as after the power trick (same access point, password, timeouts and TX power cap) and
 restarts when it closes. Meanwhile every request gets `ER PORTAL`, so a client that re-sends after a lost `OK` sees
-`ER PORTAL`: to a **re-send** (after a timeout, `ER CRC` or `ER FORMAT`) of this command that means success, and both clients
-treat it so. To the first send (or a re-send after `ER RATE`/`WAIT`, which weren't executed) it means the portal
-was already open: an error like for any other request. `ER BUSY` while a sync window is open or a scan runs (Wi-Fi in
+`ER PORTAL`: to a **re-send** (§3: an earlier send of the line got no reply, `ER CRC` or `ER FORMAT`) of this
+command that means success, and both clients treat it so. Otherwise (the first send, or re-sends that only followed
+`ER RATE`/`WAIT`, which weren't executed) it means the portal was already open: an error like for any other
+request. `ER BUSY` while a sync window is open or a scan runs (Wi-Fi in
 use: try again once `STATUS` shows `wifi` = `OFF`); `ER NOPORTAL` if the portal can't run (an unusable stored
 password: recover with `WIPE ERASE` or the BOOT button). Not a changing command: no flash write, no pacing, no
 replay cache.
@@ -386,7 +405,7 @@ which starts with the bootloader). The ESP32 checks its first **352 bytes** befo
 | 1 | 1 | segment count 1–16 |
 | 12 | 2 | chip id `0x0005` (ESP32-C3), little-endian |
 | 23 | 1 | `1`: a SHA-256 digest of the image is appended (its last 32 bytes) |
-| 24 | 8 | the first segment: load address `0x3C000000`–`0x3C7FFFFF` (flash data), length ≥ 320 |
+| 24 | 8 | the first segment: load address `0x3C000000`–`0x3C7FFFFF` (flash data), length ≥ 320; both unsigned 32-bit, little-endian (a length of 2³¹ or more passes) |
 | 32 | 4 | `0xABCD5432` (the IDF's `esp_app_desc_t`), little-endian |
 | 288 | 64 | the **TimeSync descriptor**: `TSYNC-IMAGE 1 <board> <variant> <version>`, NUL-padded |
 
@@ -413,7 +432,7 @@ UAPPLY                        -> OK, then the ESP32 restarts into the new firmwa
 UABORT                        -> OK                 (discard, any time)
 ```
 
-- **`UINFO`**: `fw`, `board` as in `HELLO`; `variant` `NMEA`; `max` the largest image the inactive slot holds, bytes
+- **`UINFO`**: `fw`, `board` as in `HELLO`; `variant` `NMEA` (the only build with the link: no other word); `max` the largest image the inactive slot holds, bytes
   (`0`: no update possible); `boot` `NEW` (this boot confirmed a freshly installed firmware, §7.4), `RB` (an update
   was rolled back: the slot it went to is marked invalid; it stays so on every boot until a later update rewrites
   that slot) or `-`; `sess` `IDLE`, `RECV` (receiving) or `READY`
@@ -446,7 +465,8 @@ UABORT                        -> OK                 (discard, any time)
 - A session with no `UBEGIN`, well-formed `UDATA`, `UEND` or `UAPPLY` for **15 s** ends by itself (the same as `UABORT`).
 - The update commands are repeatable: a re-sent `UBEGIN` restarts at chunk 0, `UDATA` below `next` is ignored,
   `UEND` in `READY` is `OK` again, and a re-sent `UAPPLY` reaches the restarted ESP32, which has no session: to a
-  **re-send** of `UAPPLY` (after a timeout, `ER CRC` or `ER FORMAT`), `ER NOSESS` means the first one worked.
+  **re-send** of `UAPPLY` (§3: an earlier send got no reply, `ER CRC` or `ER FORMAT`), `ER NOSESS` means the first
+  one worked; both clients treat it so.
 
 ### 7.3 The sender's rules (radio tool and `tools/lua_link.py`)
 
@@ -456,7 +476,8 @@ UABORT                        -> OK                 (discard, any time)
 2. `UBEGIN`; then `UDATA` with **at most 4 unanswered**, and never anything after a **sector chunk** before its
    reply. Chunk `k` is a sector chunk if it is the last one or if ⌊156(k+1)/4096⌋ > ⌊156k/4096⌋: the ESP32 writes
    flash while handling it, and its receive FIFO (128 bytes) can't take a 234-byte line while flash is busy.
-3. On `OK <n>`: everything below `n` is done. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered chunk:
+3. On `OK <n>`: everything below `n` is done. An `OK <n>` or `ER GAP <n>` whose `n` is above the number of chunks sent
+   so far isn't a reply to this transfer: ignored. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered chunk:
    send again from the oldest not done (`n`), forgetting the others in flight (their late replies are ignored).
    `ER CRC`/`ER FORMAT` to a `UDATA` counts as a lost reply (wait for `ER GAP` or the timeout): if the damaged line was
    a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. `UEND` reads the whole slot
