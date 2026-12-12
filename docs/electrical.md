@@ -63,7 +63,7 @@ The RX wire carries a **1 kΩ series resistor**, soldered straight to the GPIO21
 | ⇒ ESP32 TX → radio RX | 2.64 V > 2.31 V, so a **direct connection is valid**. No level shifter is needed | ✅ from the two rows above |
 | PB5, PB6, PB10, PB11, PA9 | 5 V tolerant at the MCU (PB5 is FT, PB6/PB10/PB11 are FT_f, PA9 is FT_u), but only up to Min(Min(VDD, VDDA, VDD33USB, VBAT) + 4 V, 6 V). With the radio off that leaves about 3.6–4 V: the Table 9 formula with VDD = 0 gives 4 V, and Table 48 note 5 (V<sub>IN</sub> < Max(VDDXXX) + 3.6 V, the condition of the FT leakage spec) gives 3.6 V. Neither is specified with the MCU unpowered: Table 9 note 1 requires all supplies to be connected, and Table 10 note 3 only rules out positive injection below the specified maximum. While a pull-up or pull-down is enabled, Table 9 note 4 caps FT pins at 4 V, and an FT_u pin at MIN(VDD, VDDA, VDD33USB) + 0.3 V ≈ 3.6 V (Table 48 note 6): that is PA9, whose pull-down EdgeTX enables (§2). And the radio may have parts between MCU and header: **EdgeTX itself warns "Warning: Do not exceed 3.3V on TX/RX pins!"** under each non-USB serial port. Treat the header as **3.3 V only**; this design never drives more | ✅ DS12556 Tables 7, 9, 10, 48; [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp) `STR_TTL_WARNING` |
 | ESP32-C3 GPIOs | **not** 5 V tolerant (V<sub>IH</sub> max = VDD + 0.3 V) | ✅ ESP32-C3 datasheet v2.5, Table 5-4 |
-| Radio TX → ESP32 | **not wired on AUX1**: GPS mode needs no return wire. The STM32 drives 3.3 V, which is safe for the ESP32, but it idles high, so while the header's 5 V is switched off it back-powers the ESP32 through its input protection: that can keep the ESP32 half-alive and **defeats the power-cycle portal trick**. The optional Lua link on AUX2 does wire a radio TX to the ESP32, through a Schottky diode that blocks exactly this ([§3.4](#34-back-feeding-through-the-radios-tx-and-why-a-diode)) | 🟡 assumes the header TX is an unbuffered MCU pin |
+| Radio TX → ESP32 | **not wired on AUX1**: GPS mode needs no return wire. The STM32 drives 3.3 V, which is safe for the ESP32, but it idles high, so while the header's 5 V is switched off it back-powers the ESP32 through its input protection: that can keep the ESP32 half-alive and **defeats the power-cycle portal trick**. The optional Lua link on AUX2 does wire a radio TX to the ESP32, through a 1 kΩ and a Schottky diode that blocks exactly this ([§3.4](#34-back-feeding-through-the-radios-tx-and-why-a-diode)) | 🟡 assumes the header TX is an unbuffered MCU pin |
 
 **The 1 kΩ series resistor in the RX wire.** Fit it at the ESP32 end (soldered to the GPIO21 pad, under
 heat-shrink), so that it protects whatever wire ends up on that pad. It limits the current in each of these cases:
@@ -274,12 +274,14 @@ come out on GPIO6; the radio's tool ignores it (no frame).
    5V       NOT CONNECTED (insulate the wire end)
    CS       NOT CONNECTED (insulate the wire end)
    RX   ◄──────────────────────────────[ 1 kΩ ]──  GPIO6   (XIAO D4)
-   TX   ──────────────────────────────|◄────────  GPIO20  (XIAO D7)
-                         small-signal Schottky, band (cathode) towards the radio,
-                         at the ESP32 end: BAT43 / BAT85 / 1N5711 (NOT a 1N5817)
+   TX   ────────────────────[ 1 kΩ ]──────|◄────  GPIO20  (XIAO D7)
+                    1 kΩ on the radio side of a small-signal Schottky, band (cathode)
+                    towards the radio: BAT43 / BAT85 / 1N5711 / BAT54 (NOT a 1N5817)
 ```
 
-Both parts go at the ESP32 end, under heat-shrink, like the AUX1 resistor.
+All three parts go at the ESP32 end, under heat-shrink, like the AUX1 resistor: the diode's anode lead cut short and
+soldered to the GPIO20 pad, the 1 kΩ between its cathode lead and the pigtail's TX wire. Test the diode before the
+heat-shrink goes on (§3.6).
 
 ### 3.4 Back-feeding through the radio's TX, and why a diode
 
@@ -290,34 +292,51 @@ through the pad's protection into the ESP32's 3.3 V rail:
 | | Value | Status |
 |---|---|---|
 | Back-feed through 1 kΩ / 10 kΩ, unprotected | (3.3 − 0.5…0.7) V / R ≈ **2.6–2.8 mA** / **0.26–0.28 mA** | 🟡 assumes a 0.5–0.7 V pad diode; Espressif documents neither the diode nor an injection limit (datasheet v2.5 Table 5-1 lists only supply pins) |
-| What that current charges | the XIAO's ~9.1 µF on 3V3, and through R4 the CHIP_EN capacitor C5 (10 kΩ / 100 nF, τ = 1 ms) | ✅ XIAO ESP32C3 schematic v1.3 sheet 3 |
+| Back-feed through a plain wire (or a bridged or reversed diode with no resistor) | limited only by PB10's output (≲ 50 Ω: V<sub>OH</sub> ≥ VDD − 0.4 V at 8 mA) and the pad: **tens of mA** from one STM32 pin, with the ESP32's rail held at roughly 2.2–2.7 V | 🟡 estimate from DS12556 Table 49; not measured |
+| What that current charges (XIAO) | ~9.1 µF on 3V3, and through R4 the CHIP_EN capacitor C5 (10 kΩ / 100 nF, τ = 1 ms) | ✅ XIAO ESP32C3 schematic v1.3 sheet 3 |
+| What that current charges (SuperMini) | ~23 µF on 3V3 (two 10 µF, three 1 µF and a few 100 nF), about **2.5×** the XIAO's, and CHIP_EN through UR5 10 kΩ / UC7 100 nF (τ = 1 ms, the same) | ✅ [a published SuperMini schematic](https://mischianti.org/wp-content/uploads/2025/07/esp32-c3-supermini-schematics.pdf); 🟡 clones vary |
 | Consequence | the rail never fully discharges, so CHIP_EN may not drop below 0.25 × VDD for the 50 µs a clean reset needs: the ESP32 may stay half-alive, and power-ups may not be **counted** (the portal trick fails), or the chip may come up from an undefined state | 🟡 inference from datasheet Table 2-11 (t<sub>RST</sub> ≥ 50 µs below V<sub>IL_nRST</sub>); the chip's current at 1–2 V is not published |
+
+Without any back-feed, after *Port power* OFF the chip keeps drawing milliamps until its brownout detector trips, so
+3V3 falls through the brownout level within milliseconds on both boards. The rest of the way to near 0 V depends on
+the chip's current at 1–2 V, which isn't published; with ~2.5× the capacitance, a SuperMini takes ~2.5× as long as
+a XIAO. The README's "each OFF at least 2 s" for the portal trick is a guess with margin for both (🟡 not measured):
+if a SuperMini doesn't count the power-ups (the USB log prints the reset reason), leave each OFF for 5 s.
 
 A resistor can't fix both sides: it must be large to make the back-feed negligible, but GPIO20's internal pull-up
 (45 kΩ typical, **no min/max published**) forms a divider with it, and the low level must stay below
 V<sub>IL</sub> max = 0.25 × VDD = 0.825 V. With 10 kΩ the low already reads 3.3 × 10/55 = 0.6 V; any larger value,
 or a stronger pull-up than typical, breaks it.
 
-**The fix: a small-signal Schottky diode in series, anode at GPIO20, cathode towards the radio.** The radio can
-then only *pull* GPIO20 low; it can never push current into it. The high level comes from GPIO20's own pull-up,
-which the firmware enables (and which is on from reset anyway), so it follows the ESP32's own rail.
+**The fix: a small-signal Schottky diode in series, anode at GPIO20, cathode towards the radio, and a 1 kΩ resistor
+between the diode and the radio's TX.** The radio can then only *pull* GPIO20 low; it can never push current into
+it. The high level comes from GPIO20's own pull-up, which the firmware enables (and which is on from reset anyway),
+so it follows the ESP32's own rail. The 1 kΩ is the seat belt: if the diode is ever bridged by solder, fitted the
+wrong way round or fails short, the back-feed is limited to the 2.6–2.8 mA of the first row instead of tens of mA,
+which PB10 survives (20 mA per pin, DS12556 Table 10) and which the check of §3.6 shows. It costs at most 0.16 V of
+low level and nothing measurable in rise time.
 
-| Check (BAT43, 25 °C) | Value | Status / source |
+| Check (BAT43, 25 °C, unless noted) | Value | Status / source |
 |---|---|---|
-| Pull-up current with the radio's TX low | 3.3 V / 45 kΩ ≈ **73 µA** | ✅ typical R<sub>PU</sub>, datasheet v2.5 Table 5-4 |
-| Low level at GPIO20 | radio V<sub>OL</sub> (a few tens of mV at 73 µA) + V<sub>F</sub>(73 µA) ≈ 0.2 V ⇒ **≈ 0.22 V**; worst case from datasheet maxima only: 0.4 V + 0.33 V = **0.73 V**, still under V<sub>IL</sub> max **0.825 V** | ✅ DS12556 Table 49 (V<sub>OL</sub> ≤ 0.4 V at 4–8 mA), Vishay BAT43 doc 85660 Rev 2.2 (V<sub>F</sub> ≤ 330 mV at 2 mA; ~0.2 V at 0.1 mA read from its Fig. 2) |
-| Rise time, radio TX low → high | node = C<sub>IN</sub> 2 pF + C<sub>D</sub> 7 pF = 9 pF; τ = 45 kΩ × 9 pF = 0.41 µs; reaching V<sub>IH</sub> (0.75 × VDD) takes ln 4 × τ = **0.56 µs = 6.5 % of the 8.68 µs bit** (0.87 µs, 10 %, with 5 pF of stray capacitance). The wire's own capacitance hangs on the radio side of the diode, driven push-pull: that's why the diode goes at the ESP32 end | ✅ datasheet v2.5 Table 5-4 (C<sub>IN</sub>), BAT43 C<sub>D</sub> 7 pF typ at 1 V |
+| Pull-up current with the radio's TX low | (3.3 − 0.3) V / 45 kΩ ≈ **67 µA** | ✅ typical R<sub>PU</sub>, datasheet v2.5 Table 5-4 |
+| Low level at GPIO20, typical | radio V<sub>OL</sub> (~0.01 V at 67 µA) + 1 kΩ × 67 µA (0.07 V) + V<sub>F</sub>(67 µA) ≈ 0.2 V ⇒ **≈ 0.28 V** | ✅ Vishay BAT43 doc 85660 Rev 2.2 (~0.2 V at 0.1 mA read from its Fig. 2); 🟡 V<sub>OL</sub> |
+| Low level at GPIO20, worst case | assume R<sub>PU</sub> ≥ 20 kΩ (no minimum is published) ⇒ ≤ (3.3 − 0.2) V / 20 kΩ ≈ **155 µA**. Then V<sub>OL</sub> ≤ 0.02 V (Table 49's 0.4 V at 4 mA, i.e. ≤ 100 Ω, scaled to 155 µA) + 1 kΩ × 155 µA = 0.16 V + V<sub>F</sub> ≤ 0.33 V (BAT43's limit at 2 mA, so pessimistic at 155 µA) + 0.07 V for the cold (V<sub>F</sub> rises ~1–2 mV/°C below 25 °C; −10 °C) ⇒ **≤ 0.58 V**. BAT85, BAT54 (≤ 0.32 V at 1 mA): ≤ 0.57 V. 1N5711 (≤ 0.41 V at 1 mA): **≤ 0.66 V**, the least margin. All under V<sub>IL</sub> max **0.825 V** | ✅ DS12556 Table 49 (V<sub>OL</sub> ≤ 0.4 V at 4–8 mA); V<sub>F</sub> limits: Vishay BAT43 doc 85660, MCC BAT85 rev. B, Diodes BAT54 DS11005, ST 1N5711; 🟡 the R<sub>PU</sub> bound, the V<sub>OL</sub> scaling and the temperature term |
+| Rise time, radio TX low → high | node = C<sub>IN</sub> 2 pF + C<sub>D</sub> 7 pF = 9 pF; τ = 45 kΩ × 9 pF = 0.41 µs; reaching V<sub>IH</sub> (0.75 × VDD) takes ln 4 × τ = **0.56 µs = 6.5 % of the 8.68 µs bit** (0.87 µs, 10 %, with 5 pF of stray capacitance). With a 10 pF part (BAT85, BAT54 maximum): 0.75 µs, 8.6 % (1.06 µs, 12 %, with the stray 5 pF). The 1 kΩ only charges the diode's few pF on its far side (~0.01 µs), and the wire's own capacitance hangs on the radio side, driven push-pull: that's why both parts go at the ESP32 end | ✅ datasheet v2.5 Table 5-4 (C<sub>IN</sub>), BAT43 C<sub>D</sub> 7 pF typ at 1 V; BAT85/BAT54 ≤ 10 pF, 1N5711 ≤ 2 pF |
 | Same with a **1N5817** | C<sub>J</sub> 125 pF ⇒ τ ≈ 5.7 µs, **7.9 µs = 91 % of a bit: fails** (and up to 1 mA leakage at 20 V) | ✅ Vishay 1N5817 doc 88525 |
-| Back-feed into the unpowered ESP32 | the diode's reverse leakage at ~3.3 V: **< 0.5 µA** guaranteed (specified at 25 V), ~0.05–0.1 µA typical | ✅ BAT43 I<sub>R</sub> ≤ 0.5 µA at 25 V; typical from its Fig. 3 |
+| Back-feed into the unpowered ESP32 | the diode's reverse leakage at ~3.3 V, at 25 °C: **≤ 0.5 µA** (BAT43, specified at 25 V; ~0.05–0.1 µA typical), ≤ 0.2 µA (1N5711, at 50 V), **≤ 2 µA** (BAT85, BAT54, at 25 V). Leakage roughly doubles every 10 °C: **a few µA at 50 °C** | ✅ the datasheets above (BAT43 typical from its Fig. 3); 🟡 the temperature scaling |
 
-So with the diode the back-feed is three to four orders of magnitude below the unprotected case: the ESP32 powers
+So with the diode the back-feed is about three orders of magnitude below the unprotected case: the ESP32 powers
 down as if the link weren't there. The data sheet's 45 kΩ is typical only; even at twice that, the rise takes
-~1.1 µs (13 % of a bit). For more margin, add an external 10 kΩ pull-up from GPIO20 to the ESP32's **3V3** pin
-(τ ≈ 0.1 µs; low level ≈ 0.25 V): optional. Never pull up to the radio's side or to 5 V.
+~1.1 µs (13 % of a bit), or ~2.1 µs (24 %) with a 10 pF part and 5 pF of stray capacitance, still well short of the
+middle of the bit, where the UART samples. No external pull-up is needed. If you add one anyway, make it **22 kΩ or
+more**, from GPIO20 to the ESP32's **3V3** pin, never to the radio's side or to 5 V: a stronger pull-up pushes more
+current through the 1 kΩ and the diode and lifts the low level (22 kΩ: worst case ~0.75 V with a BAT43, too close
+to 0.825 V for a 1N5711, which doesn't need one at 2 pF).
 
-Equivalent parts: BAT85, 1N5711 (DO-35, easy to solder), BAT54 (SOT-23). Any small-signal Schottky with
-C<sub>D</sub> ≤ ~15 pF and V<sub>F</sub> ≤ ~0.35 V at 0.1 mA will do; a power Schottky (1N5817, SS14, the
-optional 5V diode of §1.5) will not.
+Equivalent parts: BAT85, 1N5711 (DO-35, easy to solder), **plain BAT54** (SOT-23: pin 1 anode, pin 3 cathode, pin 2
+not connected; not the BAT54A, BAT54C or BAT54S, which hold two diodes). Any small-signal Schottky with
+C<sub>D</sub> ≤ 10 pF and V<sub>F</sub> ≤ ~0.45 V at 1 mA will do (above ~0.4 V the low level gets close to its
+limit, as with the 1N5711); a power Schottky (1N5817, SS14, the optional 5V diode of §1.5) will not.
 
 ### 3.5 The other direction: ESP32 TX → radio RX
 
@@ -327,10 +346,20 @@ optional 5V diode of §1.5) will not.
 - **ESP32 unpowered, radio on**: PB11 is an input with its pull-up off in UART mode (§3.1), so only its leakage
   (≤ ±250 nA, ✅ DS12556 Table 48) can flow into GPIO6: negligible. (If some future EdgeTX enabled PB11's 30–50 kΩ
   pull-up, that would be ~80 µA: still far below the unprotected RX case, but measure, §3.6.)
+- **A pull-up on the mainboard** (not in the MCU) on AUX2's RX would be a different matter. Step 6 of the measuring
+  procedure shows it: the RX wire reads ~3.3 V before the 10 kΩ test, and from its voltage V under that test
+  R<sub>PU</sub> ≈ 10 kΩ × (3.3 V − V) / V. With the ESP32 unpowered it feeds GPIO6's pad through the 1 kΩ:
+  (3.3 − ~0.6) V / (R<sub>PU</sub> + 1 kΩ), **≈ 0.25 mA for 10 kΩ**, the size of §3.4's unprotected 10 kΩ case
+  (❓ no such pull-up is known; nobody has measured). A series diode can't block this one: turned so that it blocks
+  the back-feed, it also stops the ESP32 from pulling the line low against that pull-up. It only matters while AUX1
+  is off with the radio on, i.e. for the *Port power* trick: if you find such a pull-up, open the portal with the
+  tool's *Open setup portal* button instead, and expect the §3.6 check to show a small rise.
 - **ESP32 powered, radio off**: can't happen inside the radio, since the ESP32 is powered only from AUX1's switched
   5V, which is off with the radio (🟡: measured in install step 3 of the README). On the bench (ESP32 on USB, radio
-  off), GPIO6 idles at 3.3 V into an unpowered FT_f pin: within the 4 V that Table 9's formula gives with VDD = 0,
-  with no positive injection path (Table 10 note 3), and the 1 kΩ limits anything else. ✅/🟡 as in §1.3.
+  off), GPIO6 idles at 3.3 V into an unpowered FT_f pin: within the 4 V that Table 9's formula gives with VDD = 0
+  and the 3.6 V of Table 48 note 5, with no positive injection path (Table 10 note 3), and the 1 kΩ limits anything
+  else. The pin's leakage is then no longer the ±250 nA of a powered MCU: Table 48 allows up to 1500 nA for an FT
+  pin above its supply. ✅/🟡 as in §1.3.
 
 ### 3.6 The portal trick, and measuring it
 
@@ -339,9 +368,36 @@ as before (🟡 untested on a radio). And it's no longer needed: with the link w
 portal** button (`PORTAL OPEN`, [lua-link.md](lua-link.md)) opens the portal directly; a wired connection counts as
 physical access, like the trick and the BOOT button.
 
-Check it once, case open, after soldering: radio on, AUX1 = GPS with *Port power* **OFF**, AUX2 = LUA, everything
-plugged in. Measure the ESP32's **3V3** pin against GND: it should read **below ~0.3 V** (a rail held at 1–2 V
-means the diode is missing, reversed, or bridged). Then *Port power* ON: the ESP32 starts as usual.
+**Before the first power-up, test the diode** with the meter in diode mode, the AUX2 pigtail unplugged, before the
+heat-shrink goes over the joints. Red probe on the **GPIO20 pad**, black on the joint between the diode and the
+1 kΩ:
+
+- **~0.15–0.45 V**: the diode conducts the right way (the reading depends on the meter's test current). Swap the
+  probes: it must read **OL**.
+- **OL** one way and a reading only with the probes swapped: the diode is **reversed**. Refit it.
+- **~0 V both ways**: **bridged** (a solder blob, or a shorted diode). Fix it.
+- **OL both ways**: **open** (a dry joint, or a dead diode). Harmless, but the link won't work.
+
+Then, in resistance mode, the same joint to the pigtail's TX contact reads ~1 kΩ.
+
+**After soldering, check the back-feed once**, case open. It means something only with **AUX2 = LUA**, the mode the
+link runs in: with AUX2 OFF, EdgeTX doesn't start the port's UART (`serialInit()` returns before the UART init when
+the mode has no baud rate, [`serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/serial.cpp) lines
+481–483), so PB10 doesn't drive the line and the check proves nothing. Radio on, AUX1 = GPS with *Port power*
+**OFF**, AUX2 = LUA, the AUX1 pigtail plugged in:
+
+1. **AUX2 pigtail unplugged**: measure the ESP32's **5V** pad and its **3V3** pin against GND, and write both down.
+   They needn't be 0 V: a switched-off 5V may float, and whatever reaches the 5V pad shows on 3V3 too. That's not the
+   link's doing.
+2. **Plug in the AUX2 pigtail** and measure 3V3 again. It should change by **less than ~50 mV**.
+3. **A bigger rise** means something feeds the unpowered ESP32. If it is ~1 V or more (typically up to ~2.5 V), the
+   diode is reversed or bridged, and current flows from PB10 (limited by the 1 kΩ). Either way: **AUX1 *Port power*
+   ON or the radio off at once**, unplug the AUX2 pigtail, and redo the diode test. If the diode tests fine, the
+   feed comes through GPIO6 from a pull-up on the radio's RX (§3.5).
+
+No change means nothing feeds back, but an **open** diode also passes this check: the link is then dead, not
+harmful, and the diode test above (or the tool's *No answer from the ESP32*) tells. Then *Port power* ON: the ESP32
+starts as usual.
 
 ### 3.7 Without the link
 
@@ -409,4 +465,7 @@ JST-GH pigtail and measure at its loose wire ends**. Strip them and land each on
    as 5V, RX, TX, GND, CS), or just pick one: wire it as RX, and if the TimeSync tool says *No answer from the
    ESP32*, swap the two. The 1 kΩ in that wire makes a wrong guess harmless. The other one, like 5V, stays
    **unconnected**, cut short and insulated.
-   Solder per §3.3: 1 kΩ at GPIO6, the Schottky at GPIO20 with its band towards the radio, then check §3.6.
+   If AUX2's RX reads ~3.3 V *before* the 10 kΩ test, the mainboard has a pull-up on it: note the voltage under the
+   test and see §3.5.
+   Solder per §3.3: 1 kΩ at GPIO6; the Schottky at GPIO20 with its band towards the radio, and a 1 kΩ between it and
+   the TX wire. Test the diode, then check the back-feed (both §3.6).
