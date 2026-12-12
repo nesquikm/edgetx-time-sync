@@ -68,6 +68,7 @@ enum class NetResult : uint8_t {
   PortalPwFixed,    // compiled in: can't be set or cleared
   StoreFailed,      // nothing changed
   Unavailable,      // storage unreadable at load: no changes allowed
+  Unchanged,        // addOrUpdate: saved with this password already (nothing written)
 };
 
 // A short English description, for pages and logs.
@@ -111,6 +112,8 @@ class NetworkManager {
   NetResult commitSave(const char* ssid, const char* pass, const char* newPortalPw);
   // Without the portal-password requirement (a channel that is already
   // trusted, e.g. a wired one): add at the bottom or update in place.
+  // Added / Updated, or Unchanged (same SSID and password already: no flash
+  // write, so a repeated request costs nothing).
   NetResult addOrUpdate(const char* ssid, const char* pass);
   // index and SSID must BOTH match the entry.
   NetResult forget(size_t index, const char* ssid);

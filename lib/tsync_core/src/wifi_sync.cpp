@@ -84,6 +84,13 @@ void SyncMachine::finish(bool ok) {
   }
 }
 
+SyncRequest SyncMachine::requestSync(bool haveNetworks) {
+  if (radioActive()) return SyncRequest::AlreadyRunning;
+  if (!haveNetworks) return SyncRequest::NoNetworks;
+  openWindow(hal_.nowMs());
+  return SyncRequest::Started;
+}
+
 void SyncMachine::step() {
   const uint32_t now = hal_.nowMs();
   switch (state_) {

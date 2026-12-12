@@ -471,6 +471,25 @@ static void test_add_goes_to_bottom_update_keeps_place() {
   TEST_ASSERT_TRUE(listsEqual(m.list(), storedList()));
 }
 
+// The same SSID and password again: nothing written, Unchanged; an open
+// network ("" or nullptr) likewise. A different password still updates.
+static void test_add_same_again_writes_nothing() {
+  storedWith(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.addOrUpdate("lab", "labpassword") == NetResult::Added);
+  TEST_ASSERT_TRUE(m.addOrUpdate("open", nullptr) == NetResult::Added);
+  const int w = store->writes;
+  TEST_ASSERT_TRUE(m.addOrUpdate("lab", "labpassword") == NetResult::Unchanged);
+  TEST_ASSERT_TRUE(m.addOrUpdate("open", "") == NetResult::Unchanged);
+  TEST_ASSERT_TRUE(m.addOrUpdate("open", nullptr) == NetResult::Unchanged);
+  TEST_ASSERT_EQUAL_INT(w, store->writes);
+  TEST_ASSERT_TRUE(m.addOrUpdate("lab", "labpassword2") == NetResult::Updated);
+  TEST_ASSERT_TRUE(m.addOrUpdate("lab", "1234567") == NetResult::InvalidPassword);
+  TEST_ASSERT_EQUAL_INT(w + 1, store->writes);
+  TEST_ASSERT_EQUAL_STRING("Already saved with this password: nothing changed.", describe(NetResult::Unchanged));
+}
+
 static void test_visitor_commit_is_last() {
   storedWith(2);
   NetworkManager m(*store, nullptr);
@@ -813,7 +832,7 @@ static void test_migrate_unavailable_store() {
 // ---------------------------------------------------------------- describe
 
 static void test_describe_every_result() {
-  for (int i = static_cast<int>(NetResult::Ok); i <= static_cast<int>(NetResult::Unavailable); ++i) {
+  for (int i = static_cast<int>(NetResult::Ok); i <= static_cast<int>(NetResult::Unchanged); ++i) {
     const char* s = describe(static_cast<NetResult>(i));
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_TRUE(strlen(s) > 1);
@@ -907,6 +926,7 @@ int main() {
   RUN_TEST(test_check_save_validation_results);
   RUN_TEST(test_check_save_full_list);
   RUN_TEST(test_add_goes_to_bottom_update_keeps_place);
+  RUN_TEST(test_add_same_again_writes_nothing);
   RUN_TEST(test_visitor_commit_is_last);
   RUN_TEST(test_add_full_list_writes_nothing);
   RUN_TEST(test_add_invalid_input);

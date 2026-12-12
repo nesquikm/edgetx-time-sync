@@ -36,6 +36,12 @@ enum class SyncEvent : uint8_t {
   GaveUp,           // no more attempts until the next power-up
 };
 
+enum class SyncRequest : uint8_t {
+  Started,         // a fresh window is open: the first attempt starts at the next step()
+  AlreadyRunning,  // an attempt is running: nothing changed
+  NoNetworks,      // nothing to join: nothing changed
+};
+
 struct SyncConfig {
   uint8_t maxAttempts;
   uint32_t retryMs;
@@ -81,6 +87,12 @@ class SyncMachine {
   void begin(bool haveNetworks);
   // Advances the schedule. Call it often (every ~20 ms).
   void step();
+  // "Sync now" (the Lua link): opens a fresh window now, exactly like the one
+  // at power-up (attempts counted from 0, the radio forced off windowMs from
+  // now, a scheduled re-sync replaced), whatever state the machine is in,
+  // unless an attempt is running (AlreadyRunning) or there is no network
+  // (NoNetworks); in those two cases nothing changes.
+  SyncRequest requestSync(bool haveNetworks);
 
   SyncState state() const { return state_; }
   uint8_t attempts() const { return attempts_; }
@@ -94,6 +106,8 @@ class SyncMachine {
   uint32_t windowEndMs() const { return windowEndMs_; }
   // True while Wi-Fi may be transmitting (radio on).
   bool radioActive() const { return state_ == SyncState::Connecting || state_ == SyncState::WaitNtp; }
+  // True while a window is open: an attempt runs or one is due (Idle).
+  bool windowOpen() const { return state_ == SyncState::Idle || radioActive(); }
 
  private:
   static bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }

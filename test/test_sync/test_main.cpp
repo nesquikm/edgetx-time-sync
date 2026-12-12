@@ -652,6 +652,144 @@ static void test_each_attempt_restarts_at_the_top() {
   TEST_ASSERT_EQUAL(1, h.joined[3]);
 }
 
+
+// ---------------------------------------------------------------- sync now
+
+// From NoNetworks (none at boot, one added later): a full window, as at boot.
+static void test_request_sync_from_no_networks() {
+  FakeHal h;
+  h.joinBlocksMs = 2000;
+  h.connectAfterMs = 1000;
+  h.ntpAfterMs = 1000;
+  SyncMachine m(h, kFirmware);
+  m.begin(false);
+  run(m, h, 5000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::NoNetworks);
+  TEST_ASSERT_TRUE(m.requestSync(false) == SyncRequest::NoNetworks);
+  TEST_ASSERT_TRUE(m.state() == SyncState::NoNetworks);
+  TEST_ASSERT_EQUAL(0, h.joins);
+  const uint32_t t = h.now;
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  TEST_ASSERT_TRUE(m.windowOpen());
+  TEST_ASSERT_FALSE(m.radioActive());
+  TEST_ASSERT_EQUAL_UINT32(t + kFirmware.windowMs, m.windowEndMs());
+  TEST_ASSERT_EQUAL(0, h.joins);  // the attempt starts at the next step()
+  m.step();
+  TEST_ASSERT_EQUAL(1, h.joins);
+  run(m, h, 10000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_TRUE(m.everSynced());
+  TEST_ASSERT_FALSE(m.windowOpen());
+}
+
+// After giving up: attempts counted from zero again, both of them.
+static void test_request_sync_after_gave_up() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 400000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_FALSE(m.windowOpen());
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  run(m, h, 400000);
+  TEST_ASSERT_EQUAL(4, h.joins);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::GaveUp));
+  TEST_ASSERT_FALSE(h.radio);
+}
+
+// After a success: a new sync, and the machine settles in Done again.
+static void test_request_sync_after_done() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 500;
+  h.ntpAfterMs = 500;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 10000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  run(m, h, 10000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::NtpSynced));
+}
+
+// While an attempt runs, connecting or waiting for NTP: nothing changes.
+static void test_request_sync_while_running_changes_nothing() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 3000;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 100);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Connecting);
+  const uint32_t end = m.windowEndMs();
+  const uint8_t att = m.attempts();
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::AlreadyRunning);
+  TEST_ASSERT_TRUE(m.requestSync(false) == SyncRequest::AlreadyRunning);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Connecting);
+  TEST_ASSERT_EQUAL_UINT32(end, m.windowEndMs());
+  TEST_ASSERT_EQUAL_UINT8(att, m.attempts());
+  run(m, h, 4000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::AlreadyRunning);
+  TEST_ASSERT_TRUE(m.state() == SyncState::WaitNtp);
+  TEST_ASSERT_EQUAL_UINT32(end, m.windowEndMs());
+  TEST_ASSERT_EQUAL(1, h.joins);
+}
+
+// Between attempts (Idle, a retry due): a fresh window, attempts from zero,
+// the attempt now instead of after the retry pause.
+static void test_request_sync_between_attempts() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 40000);  // attempt 1 fails after its 30 s budget; the retry waits 30 s
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  TEST_ASSERT_EQUAL_UINT8(1, m.attempts());
+  TEST_ASSERT_TRUE(m.windowOpen());
+  const uint32_t t = h.now;
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  TEST_ASSERT_EQUAL_UINT8(0, m.attempts());
+  TEST_ASSERT_EQUAL_UINT32(t + kFirmware.windowMs, m.windowEndMs());
+  m.step();
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL_UINT8(1, m.attempts());
+}
+
+// The window opened by a request is a hard limit too, and a scheduled
+// re-sync is rescheduled from the new result.
+static void test_request_sync_window_hard_limit_and_resync() {
+  const SyncConfig cfg = {2, 30000, 30000, 30000, 50000, 3600000, 10000};
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 500;
+  h.ntpAfterMs = 500;
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  run(m, h, 5000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  h.connectAfterMs = -1;  // from now on nothing joins
+  const uint32_t t = h.now;
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  run(m, h, 60000);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_TRUE(h.lastRadioOff - t <= 50000 + 20);
+  // Synced before and re-syncs are on: back to Done, the next re-sync an hour on.
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::ResyncFailed));
+  const int scans = h.joins;
+  run(m, h, 3500000);
+  TEST_ASSERT_EQUAL(scans, h.joins);
+  run(m, h, 120000);
+  TEST_ASSERT_EQUAL(scans + 1, h.joins);  // the re-sync's first attempt (its retry comes 30 s after it fails)
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -682,5 +820,11 @@ int main(int, char**) {
   RUN_TEST(test_scan_past_the_window_joins_nothing);
   RUN_TEST(test_walk_across_the_wrap);
   RUN_TEST(test_each_attempt_restarts_at_the_top);
+  RUN_TEST(test_request_sync_from_no_networks);
+  RUN_TEST(test_request_sync_after_gave_up);
+  RUN_TEST(test_request_sync_after_done);
+  RUN_TEST(test_request_sync_while_running_changes_nothing);
+  RUN_TEST(test_request_sync_between_attempts);
+  RUN_TEST(test_request_sync_window_hard_limit_and_resync);
   return UNITY_END();
 }

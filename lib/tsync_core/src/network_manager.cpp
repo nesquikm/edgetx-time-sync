@@ -36,6 +36,8 @@ const char* describe(NetResult r) {
       return "Could not write to flash: nothing changed.";
     case NetResult::Unavailable:
       return "The settings in flash could not be read: nothing can be changed.";
+    case NetResult::Unchanged:
+      return "Already saved with this password: nothing changed.";
   }
   return "?";
 }
@@ -189,6 +191,10 @@ NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const c
 
 NetResult NetworkManager::addOrUpdate(const char* ssid, const char* pass) {
   if (unavailable_) return NetResult::Unavailable;
+  const int at = list_.find(ssid);
+  if (at >= 0 && validNetworkPassword(pass) && strcmp(list_.at(static_cast<size_t>(at)).pass, pass ? pass : "") == 0) {
+    return NetResult::Unchanged;
+  }
   NetworkList next = list_;
   switch (next.save(ssid, pass)) {
     case NetworkList::SaveResult::Invalid:
