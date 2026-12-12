@@ -253,6 +253,30 @@ do
   eq(L.decode("UBEGIN", L.encode_frame(6, { "OK", "156", "-1" })), nil, "UBEGIN: negative count refused")
   eq(L.decode("UDATA", L.encode_frame(6, { "ER", "GAP", "12" })).detail, "12", "GAP detail")
 end
+-- DIAG: every enum value of res/fail/why decodes, a neighbour of each doesn't, the 12 fields are typed
+do
+  local function diag(over)
+    local t = { "OK", "2", "RUN", "2", "3", "1", "2", "1", "-61", "686F6D65", "JOIN", "PASS", "15" }
+    for k, v in pairs(over or {}) do t[k] = v end
+    return L.decode("DIAG", L.encode_frame(7, t))
+  end
+  for _, v in ipairs({ "-", "RUN", "OK", "FAIL" }) do eq(diag({ [3] = v }) and diag({ [3] = v }).res, v, "DIAG res " .. v) end
+  for _, v in ipairs({ "-", "RADIO", "NONE", "JOIN", "NTP", "WINDOW" }) do
+    eq(diag({ [11] = v }) and diag({ [11] = v }).fail, v, "DIAG fail " .. v)
+  end
+  for _, v in ipairs({ "-", "PASS", "NOAP", "TIMEOUT", "OTHER" }) do
+    eq(diag({ [12] = v }) and diag({ [12] = v }).why, v, "DIAG why " .. v)
+  end
+  for i, bad in pairs({ [2] = "-1", [3] = "DONE", [4] = "-1", [5] = "-1", [6] = "-1", [7] = "-1", [8] = "-1",
+    [9] = "x", [10] = "686f", [11] = "TIMEOUT", [12] = "JOIN", [13] = "-1" }) do
+    eq(diag({ [i] = bad }), nil, "DIAG field " .. (i - 1) .. " refuses " .. bad)
+  end
+  eq(diag({ [9] = "-2147483648" }).rssi, "-2147483648", "DIAG rssi is a signed int")
+  eq(diag().ssid, "home", "DIAG ssid is text")
+  local e = L.decode("DIAG", L.encode_frame(7, { "ER", "UNKNOWN" }))
+  eq(e and e.err, "UNKNOWN", "DIAG: ER UNKNOWN from an older firmware decodes")
+  count("DIAG schema")
+end
 
 -- civil time
 eq(L.fmt_utc(0), "1970-01-01 00:00:00", "epoch")

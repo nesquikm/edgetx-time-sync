@@ -257,6 +257,12 @@ local SCHEMA = {
   DOWN = { { { "slot", T.uint } } },
   FORGET = { {} },
   SYNC = { { { "result", enum("STARTED", "RUNNING") } } },
+  DIAG = { {
+    { "win", T.uint }, { "res", enum("-", "RUN", "OK", "FAIL") }, { "att", T.uint }, { "max", T.uint },
+    { "cand", T.uint }, { "ncand", T.uint }, { "prio", T.uint }, { "rssi", T.int }, { "ssid", T.text },
+    { "fail", enum("-", "RADIO", "NONE", "JOIN", "NTP", "WINDOW") },
+    { "why", enum("-", "PASS", "NOAP", "TIMEOUT", "OTHER") }, { "code", T.uint },
+  } },
   PPWSET = { {} },
   PPWCLR = { {} },
   WIPE = { {} },
