@@ -359,7 +359,10 @@ function M.new_transfer(o)
       local n = L.dec_int(res.detail or "")
       if n and n <= t.next then restart(n) end
     elseif err == "CRC" or err == "FORMAT" then
-      restart(t.base)
+      -- like a lost reply: the next ER GAP or the oldest line's 1 s timeout restarts. Not at
+      -- once: if the damaged line was a repeat, a later line in flight may be the sector chunk
+      -- the ESP32 is writing now, and new lines would overflow its RX FIFO (spec §7.3 rule 3).
+      return
     elseif err == "IMAGE" then
       fail("The ESP32 refused the image: " .. (IMAGE_TEXT[res.detail or ""] or tostring(res.detail)) ..
         ". Nothing was written.")

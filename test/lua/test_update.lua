@@ -1099,19 +1099,89 @@ do -- GAP beyond what was sent: ignored
   count("engine")
 end
 
-do -- ER CRC: from the oldest not done at once
+do -- ER CRC: like a lost reply (no restart at once); the oldest's timeout restarts
   local P = scripted(5000)
+  local n = #P.written
   P.reply(0x101, "ER", "CRC")
+  P.reply(0x102, "ER", "FORMAT")
   P.step()
-  eq(P.t.stats.restarts, 1, "ER CRC: restart")
-  local p = L.parse(P.written[4], "request")
-  eq(p and p.fields[1], "0", "ER CRC: chunk 0 again in the same step")
-  eq(p and p.id, 0x103, "ER CRC: with a new id")
-  -- the late OK to the forgotten 0x102 is ignored
+  eq(P.t.stats.restarts, 0, "ER CRC: no restart at once")
+  eq(P.t.phase, "data", "ER CRC / FORMAT: no failure either")
+  eq(#P.written, n + 1, "ER CRC: the window goes on (chunk 2; the FIFO budget allows one)")
+  P.step(5)
+  eq(#P.written, n + 2, "ER CRC: chunk 3")
+  P.step(5)
+  eq(#P.written, n + 2, "ER CRC: nothing more (4 unanswered)")
+  P.step(85) -- 1 s after chunk 0 was sent
+  eq(P.t.stats.restarts, 1, "ER CRC: the timeout of the oldest restarts")
+  P.step(5)
+  local p = L.parse(P.written[n + 3], "request")
+  eq(p and p.fields[1], "0", "ER CRC: then chunk 0 again")
+  check(p and p.id > 0x104, "ER CRC: with a new id")
+  -- late OKs to the forgotten lines (or a foreign id) are ignored
   P.reply(0x102, "OK", "1")
   P.reply(0x7777, "OK", "1")
   P.step()
   eq(P.t.base, 0, "a reply to a forgotten line (or a foreign id) is ignored")
+  count("engine")
+end
+
+do -- ER CRC to a repeat while a sector chunk is in flight: nothing written until its reply
+  local P = scripted(8000)
+  local answered = {}
+  local function answer_below(limit)
+    for _, l in ipairs(P.written) do
+      local p = L.parse(l, "request")
+      if p and p.word == "UDATA" and not answered[p.id] then
+        local k = L.dec_int(p.fields[1])
+        if k < limit then answered[p.id] = true P.reply(p.id, "OK", tostring(k + 1)) end
+      end
+    end
+  end
+  local ids = {}
+  for _ = 1, 200 do
+    answer_below(24)
+    P.step()
+    for _, l in ipairs(P.written) do
+      local p = L.parse(l, "request")
+      if p and p.word == "UDATA" then ids[L.dec_int(p.fields[1])] = p.id end
+    end
+    if ids[26] then break end
+  end
+  check(ids[24] and ids[25] and ids[26], "sector case: 24, 25 and the sector chunk 26 in flight")
+  check(U.is_sector(26, (8000 + 155) // 156), "sector case: 26 is a sector chunk")
+  local n = #P.written
+  -- 24 was a repeat (the ESP32's next is already 27) and arrived damaged; 26 is being written
+  P.reply(ids[24], "ER", "CRC")
+  for _ = 1, 10 do P.step() end -- 500 ms
+  eq(#P.written, n, "sector case: no line while the sector chunk is unanswered")
+  eq(P.t.stats.restarts, 0, "sector case: no restart")
+  P.reply(ids[26], "OK", "27")
+  P.step()
+  eq(P.t.base, 27, "sector case: its reply moves on")
+  check(#P.written > n, "sector case: sending goes on after the sector chunk's reply")
+  eq(L.parse(P.written[n + 1], "request").fields[1], "27", "sector case: from chunk 27")
+  -- the same without the reply: nothing until the oldest's 1 s timeout
+  local Q = scripted(8000)
+  answered, ids = {}, {}
+  P = Q
+  for _ = 1, 200 do
+    answer_below(24)
+    Q.step()
+    for _, l in ipairs(Q.written) do
+      local p = L.parse(l, "request")
+      if p and p.word == "UDATA" then ids[L.dec_int(p.fields[1])] = ids[L.dec_int(p.fields[1])] or { p.id, Q.now } end
+    end
+    if ids[26] then break end
+  end
+  local m = #Q.written
+  Q.reply(ids[24][1], "ER", "CRC")
+  while Q.now - ids[24][2] < 99 do Q.step(1) end
+  eq(#Q.written, m, "sector case, no reply: nothing before 1 s")
+  Q.step(1)
+  Q.step(5)
+  eq(Q.t.stats.restarts, 1, "sector case, no reply: the timeout restarts")
+  eq(L.parse(Q.written[m + 1], "request").fields[1], "24", "sector case, no reply: from the oldest not done")
   count("engine")
 end
 
