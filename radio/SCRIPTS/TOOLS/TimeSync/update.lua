@@ -31,7 +31,7 @@ M.BUSY_GIVEUP = 18000 -- ticks (3 minutes) of ER BUSY, then give up
 M.HELLO_EVERY = 100   -- ticks between HELLOs after UAPPLY
 M.REBOOT_WAIT = 3000  -- ticks (30 s) to wait for the restarted ESP32
 M.MAX_FILES = 20      -- files listed (each costs two small reads)
-M.EST_RATE = 4300     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.6 KB/s)
+M.EST_RATE = 4300     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.4 KB/s)
 
 -- ---------------------------------------------------------------------------------------------
 -- base64 (RFC 4648: A-Z a-z 0-9 + /, '=' padding, no line breaks, unused bits zero)
