@@ -5,7 +5,9 @@
 // saved Wi-Fi), /restart and /info. The upload lets anyone near an open
 // portal flash their own firmware, the other three reboot without our
 // credential restore, and /info shows the saved SSID, MACs and chip ID (the
-// /wifi form still shows the saved SSID: it needs it). src/main.cpp registers a 404 handler for each route below before
+// /wifi form shows the driver's current SSID, unescaped, as a placeholder:
+// empty, as the driver keeps no network; see runPortal()). src/main.cpp
+// registers a 404 handler for each route below before
 // WiFiManager registers its own (the ESP32 WebServer uses the first match),
 // and refuses to open the portal at all if the list no longer covers
 // WiFiManager's routes or WiFiManager is not the audited version.
