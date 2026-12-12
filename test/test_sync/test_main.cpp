@@ -1,12 +1,13 @@
 // The Wi-Fi / NTP schedule (wifi_sync.h) against a fake clock and a fake
 // network: attempts, retry interval, the hard window limit, millis() wrap,
 // one scan per attempt (no rescans), the candidates tried in order, and the
-// periodic re-sync.
+// periodic re-sync; and which station disconnects end a join (join_watch.h).
 #include <unity.h>
 
 #include <initializer_list>
 #include <vector>
 
+#include "join_watch.h"
 #include "wifi_sync.h"
 
 using namespace tsync;
@@ -818,6 +819,80 @@ static void test_request_sync_window_hard_limit_and_resync() {
   TEST_ASSERT_EQUAL(scans + 1, h.joins);  // the re-sync's first attempt (its retry comes 30 s after it fails)
 }
 
+// ---------------------------------------------------------------- JoinWatch
+
+static const uint8_t kApA[6] = {1, 2, 3, 4, 5, 6};
+static const uint8_t kApB[6] = {1, 2, 3, 4, 5, 7};
+
+// A watch past the core's one-off retry (the first disconnect of the boot).
+static void pastCoreRetry(JoinWatch& w) {
+  w.begin(kApA);
+  w.onDisconnect(false, kApA);
+  TEST_ASSERT_FALSE(w.failed());
+}
+
+static void test_watch_core_retry_and_own_leave_ignored() {
+  JoinWatch w;
+  w.begin(kApA);
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(true, kApA);  // ours
+  TEST_ASSERT_FALSE(w.failed());
+  TEST_ASSERT_EQUAL_UINT32(1, w.leaves());
+  w.onDisconnect(false, kApA);  // the core retries this one
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(true, kApA);
+  TEST_ASSERT_FALSE(w.failed());
+  TEST_ASSERT_EQUAL_UINT32(2, w.leaves());
+  w.onDisconnect(false, kApA);  // the retry failed too
+  TEST_ASSERT_TRUE(w.failed());
+}
+
+static void test_watch_only_the_joined_access_point() {
+  JoinWatch w;
+  pastCoreRetry(w);
+  w.begin(kApB);
+  w.onDisconnect(false, kApA);
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(false, nullptr);
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(false, kApB);
+  TEST_ASSERT_TRUE(w.failed());
+}
+
+// Not pinned to an access point (the scan had no BSSID): any counts.
+static void test_watch_unpinned_counts_any() {
+  JoinWatch w;
+  pastCoreRetry(w);
+  w.begin(nullptr);
+  w.onDisconnect(false, kApB);
+  TEST_ASSERT_TRUE(w.failed());
+  w.begin(nullptr);
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(false, nullptr);
+  TEST_ASSERT_TRUE(w.failed());
+  // Pinned again: only that one.
+  w.begin(kApA);
+  w.onDisconnect(false, kApB);
+  TEST_ASSERT_FALSE(w.failed());
+}
+
+// A failure handled for one join never carries over to the next, even on
+// the same access point (same SSID, the next password).
+static void test_watch_new_join_starts_clean() {
+  JoinWatch w;
+  pastCoreRetry(w);
+  w.onDisconnect(false, kApA);
+  TEST_ASSERT_TRUE(w.failed());
+  w.begin(kApA);
+  TEST_ASSERT_FALSE(w.failed());
+  w.onDisconnect(false, kApA);
+  TEST_ASSERT_TRUE(w.failed());
+  // Before any join: nothing to fail.
+  JoinWatch fresh;
+  TEST_ASSERT_FALSE(fresh.failed());
+  TEST_ASSERT_EQUAL_UINT32(0, fresh.leaves());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -855,5 +930,9 @@ int main(int, char**) {
   RUN_TEST(test_request_sync_while_running_changes_nothing);
   RUN_TEST(test_request_sync_between_attempts);
   RUN_TEST(test_request_sync_window_hard_limit_and_resync);
+  RUN_TEST(test_watch_core_retry_and_own_leave_ignored);
+  RUN_TEST(test_watch_only_the_joined_access_point);
+  RUN_TEST(test_watch_unpinned_counts_any);
+  RUN_TEST(test_watch_new_join_starts_clean);
   return UNITY_END();
 }

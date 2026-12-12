@@ -25,6 +25,7 @@
 #include "config.h"
 #include "crsf.h"
 #include "civil_time.h"
+#include "join_watch.h"
 #include "link_handler.h"
 #include "network_manager.h"
 #include "network_priority.h"
@@ -173,6 +174,7 @@ UsedNetwork g_syncNet;
 // One scan's candidates, with the access point to join for each.
 struct JoinTarget {
   uint8_t network;  // into g_prio
+  bool hasBssid;    // false: the scan gave none, the driver picks the access point
   uint8_t bssid[6];
   int32_t channel;
   int32_t rssi;
@@ -181,10 +183,8 @@ constexpr size_t kScanMax = 48;  // scan results looked at (more are ignored)
 JoinTarget g_targets[kPrioMax > 0 ? kPrioMax : 1];
 uint8_t g_targetCount = 0;
 
-// Join failure detection (set from the Wi-Fi event task).
-volatile uint8_t g_joinBssid[6];
-volatile bool g_joinFailed = false;
-volatile bool g_coreRetryPending = true;
+// Join failure detection (fed from the Wi-Fi event task).
+tsync::JoinWatch g_joinWatch;
 
 HardwareSerial& RadioSerial = Serial1;
 
@@ -197,7 +197,7 @@ class EspSyncHal : public tsync::SyncHal {
   uint8_t scan() override;
   void join(uint8_t i) override;
   bool connected() override { return WiFi.status() == WL_CONNECTED; }
-  bool joinFailed() override { return g_joinFailed; }
+  bool joinFailed() override { return g_joinWatch.failed(); }
   bool startNtp() override;
   uint32_t ntpSyncCount() override { return g_syncCount; }
   void radioOff() override;
@@ -449,24 +449,12 @@ void wifiOff() {
   WiFi.mode(WIFI_OFF);
 }
 
-// A station disconnect that ends a join for good, so the sync machine can
-// move on without waiting for TSYNC_WIFI_JOIN_TIMEOUT_S. With auto-reconnect
-// off, the core still retries once, after the first disconnect of the boot
-// (any reason but our own ASSOC_LEAVE: WiFiGeneric.cpp "first_connect"); that
-// one is mirrored here and not counted. Only a disconnect from the access
-// point being joined counts, so a late event from the previous one can't
-// fail the next.
+// A station disconnect that may end a join for good, so the sync machine can
+// move on without waiting for TSYNC_WIFI_JOIN_TIMEOUT_S (tsync::JoinWatch
+// decides which ones count).
 void onStaDisconnected(arduino_event_id_t, arduino_event_info_t info) {
   const wifi_event_sta_disconnected_t& d = info.wifi_sta_disconnected;
-  if (d.reason == WIFI_REASON_ASSOC_LEAVE) return;
-  if (g_coreRetryPending) {
-    g_coreRetryPending = false;
-    return;
-  }
-  for (int k = 0; k < 6; ++k) {
-    if (d.bssid[k] != g_joinBssid[k]) return;
-  }
-  g_joinFailed = true;
+  g_joinWatch.onDisconnect(d.reason == WIFI_REASON_ASSOC_LEAVE, d.bssid);
 }
 
 // Erases a network the Wi-Fi driver kept in its own flash copy (old
@@ -575,7 +563,8 @@ uint8_t EspSyncHal::scan() {
     JoinTarget& t = g_targets[i];
     t.network = cand[i].network;
     const uint8_t* b = WiFi.BSSID(cand[i].scan);
-    if (b != nullptr) {
+    t.hasBssid = b != nullptr;
+    if (t.hasBssid) {
       memcpy(t.bssid, b, 6);
     } else {
       memset(t.bssid, 0, 6);
@@ -590,20 +579,34 @@ uint8_t EspSyncHal::scan() {
   return g_targetCount;
 }
 
+// How long join() waits for its own ASSOC_LEAVE to come through.
+constexpr uint32_t kJoinFenceMs = 300;
+
 // Starts joining candidate i; the sync machine polls connected()/joinFailed().
 void EspSyncHal::join(uint8_t i) {
   if (i >= g_targetCount) return;
   const JoinTarget& t = g_targets[i];
   const tsync::PriorityNetwork& p = g_prio[t.network];
-  if (i > 0) WiFi.disconnect(false, false);  // leave the previous one (ASSOC_LEAVE: not a failure)
-  for (int k = 0; k < 6; ++k) g_joinBssid[k] = t.bssid[k];
-  g_joinFailed = false;
+  if (i > 0) {
+    // Leave the previous one (ASSOC_LEAVE: not a failure). Unless its end
+    // was seen already, its own disconnect may still be queued in the event
+    // task: wait until ours has come through behind it (or a short while, if
+    // the driver had nothing to leave), so it is handled for the old join.
+    const bool settled = g_joinWatch.failed();
+    const uint32_t leaves = g_joinWatch.leaves();
+    WiFi.disconnect(false, false);
+    const uint32_t t0 = millis();
+    while (!settled && g_joinWatch.leaves() == leaves && millis() - t0 < kJoinFenceMs) delay(5);
+  }
+  g_joinWatch.begin(t.hasBssid ? t.bssid : nullptr);
   LOG("[wifi] trying %s (%u of %u, %ld dBm, channel %ld)\n", p.ssid, static_cast<unsigned>(i + 1),
       static_cast<unsigned>(g_targetCount), static_cast<long>(t.rssi), static_cast<long>(t.channel));
   // begin()'s return value is no use here: it returns WiFi.status(), which
   // may still be the previous candidate's WL_CONNECT_FAILED. A begin() that
   // didn't start just runs into the join timeout.
-  WiFi.begin(p.ssid, p.pass, t.channel, t.bssid);
+  // No BSSID from the scan: an all-zero one would be pinned (and never
+  // found), so the driver chooses.
+  WiFi.begin(p.ssid, p.pass, t.channel, t.hasBssid ? t.bssid : nullptr);
 }
 
 // False (the machine ends the attempt) if the power read back is above the
@@ -1423,6 +1426,17 @@ void runPortal() {
   esp_restart();
 }
 
+// The radio runs only during a sync attempt, a link scan or the portal. A
+// disconnect handled late (after wifiOff()) can still make the core's
+// one-off retry (WiFiGeneric.cpp "first_connect") call WiFi.begin(), which
+// switches the station back on: switch it off again.
+void radioGuard() {
+  if (g_sync.radioActive() || g_linkScanning || g_portalRunning) return;
+  if (WiFi.getMode() == WIFI_OFF) return;
+  LOG("[wifi] radio on outside an attempt: off\n");
+  wifiOff();
+}
+
 }  // namespace
 
 void setup() {
@@ -1537,5 +1551,6 @@ void loop() {
 #else
   g_sync.step();
 #endif
+  radioGuard();
   delay(20);
 }
