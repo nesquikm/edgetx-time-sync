@@ -178,15 +178,20 @@ every push to `main` are only in the CI run's artifacts; only tagged releases ar
 
 | File | Use it for |
 |---|---|
-| `merged-<env>.bin` | First install over USB: flash it at **0x0** ([browser flasher](#without-a-toolchain-browser-flasher) or `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin`) |
-| `firmware-<env>.bin` | NMEA builds: [update from the radio](#updating-the-firmware-from-the-radio), copied to `/SCRIPTS/TOOLS/TimeSync/update/` on the SD card, then *SYS → Apps → TimeSync → Update firmware*. Never at 0x0 |
+| `merged-<env>.bin` | Every install over USB, first or later, all four builds: flash it at **0x0** ([browser flasher](#without-a-toolchain-browser-flasher) or `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin`) |
+| `firmware-<env>.bin` | NMEA builds only: [update from the radio](#updating-the-firmware-from-the-radio), copied to `/SCRIPTS/TOOLS/TimeSync/update/` on the SD card, then *SYS → Apps → TimeSync → Update firmware*. Not for USB |
 | `TimeSync-lua-<version>.zip` | The radio's tool: unzip onto the SD card's root (`SCRIPTS/TOOLS/TimeSync/*.lua` and an empty `update/` folder) |
 | `SHA256SUMS` | `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux): every line `OK` |
 
 `<env>`: `xiao_esp32c3` or `supermini_esp32c3` (GPS on AUX1, Lua link on AUX2), `xiao_esp32c3_crsf` or
 `supermini_esp32c3_crsf` (the [CRSF route](docs/crsf-bay.md)). The board must match: a XIAO image never goes onto a
-SuperMini, nor the other way round. A `firmware-*_crsf.bin` can't be installed over the Lua link (the CRSF builds have
-no link, and the NMEA firmware refuses a CRSF image): use its merged image, or `esptool` at **0x10000**.
+SuperMini, nor the other way round. A release has a merged image for all four, but app images (`firmware-<env>.bin`)
+only for the two NMEA builds: the CRSF builds have no link, and the NMEA firmware refuses a CRSF image.
+
+Over USB, always flash the **merged** image at **0x0**, also to update a board that already runs TimeSync. It
+includes the boot selection (`boot_app0` at 0xe000), so the new firmware boots even after updates over the Lua link
+have moved the running firmware to the second app slot. An app image written at 0x10000 can "do nothing" for that
+reason ([troubleshooting](#troubleshooting)).
 
 ### Build and flash with PlatformIO
 
@@ -201,7 +206,9 @@ pio run -e supermini_esp32c3 -t upload   # ESP32-C3 SuperMini
 pio device monitor                # USB log at 115200: Wi-Fi, NTP, the UTC time
 ```
 
-If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, then upload again.
+If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, then upload again. `-t upload` writes the
+bootloader, the partition table and `boot_app0` (at 0xe000) along with the app, so like the merged image it also
+works on a board that was updated over the Lua link.
 
 ### Without a toolchain (browser flasher)
 
@@ -212,16 +219,19 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
    because the image would then contain them in plain text; move the file away first, or pass `--allow-secrets` for
    an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`, which writes
    `merged-<env>-PRIVATE.bin`). The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
-   `supermini_esp32c3`); a [release](#download-a-release) has all four. For the [CRSF route](docs/crsf-bay.md),
-   take a release's image or build it yourself:
-   `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf`.
+   `supermini_esp32c3`); a [release](#download-a-release) has merged images for all four. For the
+   [CRSF route](docs/crsf-bay.md), take a release's image or build it yourself:
+   `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf` (it also writes a
+   `firmware-*_crsf.bin` app image: that one isn't for USB, flash the merged one).
 2. Open Espressif's web flasher **https://espressif.github.io/esptool-js/** in Chrome or Edge. Connect the board
    (BOOT-button dance if needed). Flash the merged file at address **0x0**.
 3. Or from a terminal: `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin` (esptool v5 spells it
    `esptool --chip esp32c3 write-flash 0x0 merged-<env>.bin`).
 
 A locally built image is fine for flashing your own board. Maintainers: release images come from CI only; never
-attach a locally built `.bin` to a GitHub release, because it embeds paths from the machine that built it.
+attach a locally built `.bin` to a GitHub release, because it embeds paths from the machine that built it and its
+local build time. The release procedure, and how to recover from a failed release run, is in
+[RELEASING.md](RELEASING.md).
 
 ### Wi-Fi setup: no credentials in the repo
 
@@ -408,8 +418,8 @@ What protects you:
   restart does that). If it doesn't within 5 minutes (`TSYNC_UPDATE_TRIAL_S`), or the ESP32 is reset before that,
   the bootloader starts the previous firmware again and the tool says it was rolled back. So switching the radio off
   right after an update also brings the old firmware back: harmless, update again.
-- A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing, with
-  the radio open as for the first install.
+- A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing (the
+  merged image at 0x0), with the radio open as for the first install.
 - During the update Wi-Fi is off (the tool waits until a running sync is over) and the NMEA output keeps going; a
   rare slow flash erase can make the radio's GPS port re-lock (~10 s), never a wrong time.
 - Firmware from before this feature (1.0.0) can't be updated this way: the tool says *"too old"*; flash it over USB
@@ -674,6 +684,7 @@ against `check_nmea.py`.)
 | TimeSync *Test*: the difference stays over 20 s | *Adjust RTC* ON (the tool warns when the saved settings say OFF); AUX1 = GPS; the ESP32 GPIO21 → 1 kΩ → AUX1 **RX** wire; EdgeTX checks at most once a minute and not in the first minute after power-on, so give it 2 minutes |
 | TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
 | Update: the file is greyed out | Its reason is shown: use `firmware-<env>.bin` for **your** board (not `merged-*.bin`, not a CRSF build); a too-big or damaged file needs a fresh copy |
+| Flashed over USB, but the old firmware still runs (the tool or the USB log shows the old version, or NMEA instead of CRSF) | An app image (`firmware-*.bin`) written at 0x10000: after an odd number of updates over the Lua link the boot selection points at the second app slot (0x150000), so the old firmware keeps booting and esptool still reports success. Flash the **merged** image at **0x0**: it resets the boot selection |
 | Update: "too old to update from the radio" | The ESP32 runs firmware from before link updates: flash it over USB once |
 | Update: "rolled back" | The new firmware crashed or was reset before the tool confirmed it (or, seen later on the Update page, nothing used the link within 5 min of the restart, or the radio went off first): the old one runs again. Retry with the tool kept open; if it rolls back again, check that firmware on the bench (`lua_link.py update`, USB log) |
 | Update: "No answer after the restart" | Keep the tool open a little longer; otherwise power-cycle the radio: you then get the old firmware back (rollback) or, if it had been confirmed, the new one |

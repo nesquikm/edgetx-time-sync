@@ -10,22 +10,21 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
 | File | What it is | Use it for |
 |---|---|---|
-| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (GPS on AUX1, Lua link on AUX2): bootloader + partitions + app | First install over USB, at address **0x0** |
-| `merged-supermini_esp32c3.bin` | ESP32-C3 SuperMini, NMEA: bootloader + partitions + app | First install over USB, at address **0x0** |
-| `merged-xiao_esp32c3_crsf.bin` | XIAO, [CRSF route]({{REPO_URL}}/blob/{{TAG}}/docs/crsf-bay.md): bootloader + partitions + app | Install over USB, at address **0x0** |
-| `merged-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: bootloader + partitions + app | Install over USB, at address **0x0** |
-| `firmware-xiao_esp32c3.bin` | XIAO, NMEA: the app image alone | Update from the radio's SD card over the Lua link |
-| `firmware-supermini_esp32c3.bin` | SuperMini, NMEA: the app image alone | Update from the radio's SD card over the Lua link |
-| `firmware-xiao_esp32c3_crsf.bin` | XIAO, CRSF: the app image alone | USB only (`esptool` at **0x10000**); not installable over the Lua link |
-| `firmware-supermini_esp32c3_crsf.bin` | SuperMini, CRSF: the app image alone | USB only (`esptool` at **0x10000**); not installable over the Lua link |
+| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (GPS on AUX1, Lua link on AUX2): bootloader + partitions + app | Any install over USB, at address **0x0** |
+| `merged-supermini_esp32c3.bin` | ESP32-C3 SuperMini, NMEA: bootloader + partitions + app | Any install over USB, at address **0x0** |
+| `merged-xiao_esp32c3_crsf.bin` | XIAO, [CRSF route]({{REPO_URL}}/blob/{{TAG}}/docs/crsf-bay.md): bootloader + partitions + app | Any install over USB, at address **0x0** |
+| `merged-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: bootloader + partitions + app | Any install over USB, at address **0x0** |
+| `firmware-xiao_esp32c3.bin` | XIAO, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
+| `firmware-supermini_esp32c3.bin` | SuperMini, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
 | `TimeSync-lua-{{VERSION}}.zip` | The radio's TimeSync tool, laid out as on the SD card | Unzip onto the SD card's root |
 | `SHA256SUMS` | SHA-256 of every file above | Checking the downloads |
 
-A **XIAO image never goes onto a SuperMini** and vice versa (their LED and flash settings differ). A
-`firmware-*_crsf.bin` can't be installed over the Lua link: the CRSF builds have no link, and the NMEA firmware
-refuses a CRSF image. For CRSF use the merged image, or `esptool` at 0x10000. Never flash a `firmware-*.bin` at 0x0.
+A **XIAO image never goes onto a SuperMini** and vice versa (their LED and flash settings differ). The CRSF builds
+have no Lua link, so they come as merged images only. Over USB always flash the **merged** image at **0x0**, also
+when updating: it resets the boot selection, so the new firmware boots even after updates over the Lua link. A
+`firmware-*.bin` is not for USB (at 0x10000 it may leave the old firmware running; at 0x0 it doesn't boot).
 
-## Flash over USB (first install)
+## Flash over USB (first install, or any update over USB)
 
 XIAO: **attach the U.FL antenna before the first USB power-up**, flashing included.
 

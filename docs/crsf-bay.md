@@ -204,5 +204,9 @@ strain relief, antenna placement) follow step 6, *Mount the board*, of the READM
 pio run -e supermini_esp32c3_crsf -t upload   # or xiao_esp32c3_crsf
 ```
 
-The CI artifact only holds the NMEA images. For the browser flasher, build a merged CRSF image yourself with
-`tools/merge_bin.sh supermini_esp32c3_crsf` (or `xiao_esp32c3_crsf`).
+Without a toolchain: take `merged-supermini_esp32c3_crsf.bin` (or `merged-xiao_esp32c3_crsf.bin`) from a
+[release](../README.md#download-a-release) and flash it at **0x0** with the browser flasher. The CI artifact only
+holds the NMEA images; to build a merged CRSF image yourself, run `tools/merge_bin.sh supermini_esp32c3_crsf` (or
+`xiao_esp32c3_crsf`). It also writes a `firmware-*_crsf.bin` app image: that one isn't for USB. Always flash the
+merged image at 0x0, especially on a board that ran the NMEA build and was updated over the Lua link: an app image
+at 0x10000 can leave the old firmware running ([troubleshooting](../README.md#troubleshooting)).
