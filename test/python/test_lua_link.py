@@ -1,0 +1,617 @@
+"""Unit tests for tools/lua_link.py: the shared vectors, the client, and every subcommand
+against a fake ESP32 that behaves like the fixture in test/vectors/lua_link.txt.
+
+    python3 -m unittest discover -s test/python -v
+"""
+import importlib.util
+import io
+import os
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "..", "..", "tools", "lua_link.py")
+_spec = importlib.util.spec_from_file_location("lua_link", TOOL)
+ll = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ll)
+
+
+def h(b):
+    return ll.encode_text(b)
+
+
+class FakeESP:
+    """The vectors' fixture as a responder for ll.FakePort (frame-level errors aside)."""
+
+    CHANGING = ("ADD", "FORGET", "UP", "DOWN", "PPWSET", "PPWCLR", "WIPE")
+
+    def __init__(self):
+        self.secrets = [(b"home", b"homepassword"), (b"hotspot", b"")]
+        self.portal = [(b"cafe", b""), (b"home", b"homepassword"), (b"work", b"workpassword")]
+        self.ppw = b"portalpass1"
+        self.state, self.wifi = "DONE", "OFF"
+        self.scan = None          # None | "RUN" | list of (ssid, rssi, open)
+        self.portal_open = False
+        self.last_change = None   # (line, reply)
+        self.lines = []           # every request line received
+
+    def __call__(self, line):
+        self.lines.append(line)
+        try:
+            rid, tokens = ll.parse_line(line, request=True)
+        except ll.ProtocolError:
+            return None
+        if self.portal_open:
+            return ll.encode_line(rid, ["ER", "PORTAL"], request=False)
+        if tokens[0] in self.CHANGING and self.last_change and self.last_change[0] == line:
+            return self.last_change[1]
+        reply = ll.encode_line(rid, self.handle(tokens[0], tokens[1:]), request=False)
+        if tokens[0] in self.CHANGING:
+            self.last_change = (line, reply)
+        return reply
+
+    def handle(self, cmd, f):
+        try:
+            return getattr(self, "c_" + cmd)(*f)
+        except AttributeError:
+            return ["ER", "UNKNOWN"]
+        except (TypeError, ll.ProtocolError):
+            return ["ER", "ARGS"]
+
+    def c_HELLO(self):
+        return ["OK", "1", "1.0.0", "XIAO", "5"]
+
+    def c_STATUS(self):
+        return ["OK", "1", "1765000000", "1764999000", self.state, self.wifi,
+                "SET" if self.ppw else "OPEN", "S", "-61", h(b"home"), "pool.ntp.org", "0", "0"]
+
+    def _list(self):
+        out, seen = [], []
+        for src, lst in (("S", self.secrets), ("P", self.portal)):
+            for slot, e in enumerate(lst):
+                out.append((src, slot, e[0], e[1], e not in seen))
+                seen.append(e)
+        return out
+
+    def c_NET(self, i):
+        i = ll.decode_int(i)
+        if i < 0:
+            raise ll.ProtocolError("negative")
+        lst = self._list()
+        if i >= len(lst):
+            return ["ER", "RANGE"]
+        src, slot, ssid, pw, used = lst[i]
+        return ["OK", str(i), str(len(lst)), src, str(slot), "0" if pw else "1", "1" if used else "0",
+                h(ssid)]
+
+    def c_SCAN(self):
+        if self.state in ("IDLE", "CONNECT", "NTP"):
+            return ["ER", "BUSY"]
+        self.scan = "RUN"
+        return ["OK", "RUN"]
+
+    def c_SCANR(self, i):
+        i = ll.decode_int(i)
+        if self.scan is None:
+            return ["ER", "NOSCAN"]
+        if self.scan == "RUN":
+            self.scan = [(b"cafe", -50, 1), (b"home", -61, 0), (b"Caf\xc3\xa9 *", -80, 1)]
+            return ["OK", "RUN"]
+        if i >= len(self.scan):
+            return ["OK", str(len(self.scan))]
+        ssid, rssi, op = self.scan[i]
+        return ["OK", str(len(self.scan)), str(i), str(rssi), str(op), h(ssid)]
+
+    def c_ADD(self, ssid, pw):
+        ssid, pw = [ll.decode_text(x).encode("latin-1") for x in (ssid, pw)]
+        if not 1 <= len(ssid) <= 31 or b"\0" in ssid:
+            return ["ER", "SSID"]
+        if pw and (not 8 <= len(pw) <= 64 or b"\0" in pw):
+            return ["ER", "PASS"]
+        for slot, (s, p) in enumerate(self.portal):
+            if s == ssid:
+                if p == pw:
+                    return ["OK", "SAME", str(slot)]
+                self.portal[slot] = (ssid, pw)
+                return ["OK", "UPDATED", str(slot)]
+        if len(self.portal) >= 5:
+            return ["ER", "FULL"]
+        self.portal.append((ssid, pw))
+        return ["OK", "ADDED", str(len(self.portal) - 1)]
+
+    def _find(self, slot, ssid):
+        slot = ll.decode_int(slot)
+        ssid = ll.decode_text(ssid).encode("latin-1")
+        if not 0 <= slot < len(self.portal) or self.portal[slot][0] != ssid:
+            return None
+        return slot
+
+    def c_FORGET(self, slot, ssid):
+        s = self._find(slot, ssid)
+        if s is None:
+            return ["ER", "NOSUCH"]
+        del self.portal[s]
+        return ["OK"]
+
+    def _move(self, slot, ssid, d):
+        s = self._find(slot, ssid)
+        if s is None:
+            return ["ER", "NOSUCH"]
+        if not 0 <= s + d < len(self.portal):
+            return ["ER", "EDGE"]
+        p = self.portal
+        p[s], p[s + d] = p[s + d], p[s]
+        return ["OK", str(s + d)]
+
+    def c_UP(self, slot, ssid):
+        return self._move(slot, ssid, -1)
+
+    def c_DOWN(self, slot, ssid):
+        return self._move(slot, ssid, 1)
+
+    def c_SYNC(self):
+        if not self.secrets and not self.portal:
+            return ["ER", "NONETS"]
+        if self.state == "CONNECT":
+            return ["OK", "RUNNING"]
+        self.state, self.wifi = "CONNECT", "SYNC"
+        return ["OK", "STARTED"]
+
+    def c_PPWSET(self, pw):
+        pw = ll.decode_text(pw).encode("latin-1")
+        if not 8 <= len(pw) <= 63:
+            return ["ER", "PPWLEN"]
+        if not all(0x20 <= b <= 0x7E for b in pw):
+            return ["ER", "PPWCHARS"]
+        self.ppw = pw
+        return ["OK"]
+
+    def c_PPWCLR(self):
+        self.ppw = b""
+        return ["OK"]
+
+    def c_PORTAL(self, word=None):
+        if word != "OPEN":
+            return ["ER", "ARGS"]
+        if self.state != "DONE" or self.scan == "RUN":
+            return ["ER", "BUSY"]
+        self.portal_open = True
+        return ["OK"]
+
+    def c_WIPE(self, word=None):
+        if word != "ERASE":
+            return ["ER", "ARGS"]
+        self.portal, self.ppw = [], b""
+        return ["OK"]
+
+
+class Vectors(unittest.TestCase):
+    """One test per record kind of test/vectors/lua_link.txt."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.records = ll.load_vectors()
+
+    def run_kind(self, kind):
+        n = 0
+        for no, k, f in self.records:
+            if k == kind:
+                n += 1
+                with self.subTest(line=no):
+                    self.assertIsNone(ll.check_record(kind, f))
+        self.assertGreater(n, 0, "no %s records" % kind)
+
+    def test_crc(self):
+        self.run_kind("crc")
+
+    def test_hex(self):
+        self.run_kind("hex")
+
+    def test_badhex(self):
+        self.run_kind("badhex")
+
+    def test_int(self):
+        self.run_kind("int")
+
+    def test_badint(self):
+        self.run_kind("badint")
+
+    def test_frame(self):
+        self.run_kind("frame")
+
+    def test_reject(self):
+        self.run_kind("reject")
+
+    def test_decode(self):
+        self.run_kind("decode")
+
+    def test_baddecode(self):
+        self.run_kind("baddecode")
+
+    def test_x(self):
+        self.run_kind("x")
+
+    def test_no_unknown_kinds(self):
+        counts, failures = ll.check_vectors()
+        self.assertEqual(failures, [])
+        self.assertEqual(set(counts), set(ll.KINDS))
+
+    def test_fake_esp_replays_the_exchanges(self):
+        """The FakeESP below answers every well-formed x request exactly as the vectors say."""
+        esp = FakeESP()
+        for no, k, f in self.records:
+            if k != "x":
+                continue
+            req, rep = ll.unescape(f[0]), ll.unescape(f[1])
+            try:
+                ll.parse_line(req, request=True)
+            except ll.ProtocolError:
+                continue
+            with self.subTest(line=no):
+                self.assertEqual(esp(req), rep)
+
+
+class Protocol(unittest.TestCase):
+    """Edges the vectors don't pin down."""
+
+    def test_crc_check_value_and_str(self):
+        self.assertEqual(ll.crc16(b"123456789"), 0x29B1)
+        self.assertEqual(ll.crc16("123456789"), 0x29B1)
+        self.assertEqual(ll.crc16(b""), 0xFFFF)
+
+    def test_int_limits(self):
+        self.assertEqual(ll.decode_int("-1"), -1)
+        self.assertEqual(ll.decode_int("10"), 10)
+        for bad in ("1 ", " 1", "0x1", "--1", "1-", "٣"):
+            self.assertRaises(ll.ProtocolError, ll.decode_int, bad)
+
+    def test_text(self):
+        self.assertEqual(ll.decode_text("00FF"), "\x00\xff")
+        for bad in ("0", "0g", "-0", "--", "a0", "", "0A0"):
+            self.assertRaises(ll.ProtocolError, ll.decode_text, bad)
+
+    def frame(self, body):
+        body = body.encode() if isinstance(body, str) else body
+        return b"%s*%04X\n" % (body, ll.crc16(body))
+
+    def test_reply_limits(self):
+        ok = self.frame("TS1 0001 OK " + " ".join(["1"] * 12))
+        self.assertEqual(ll.parse_line(ok)[1][0], "OK")
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK " + " ".join(["1"] * 13)))
+        # 200 bytes with the LF is the most a reply may have; 201 is refused.
+        body = "TS1 0001 OK "
+        f128 = "A" * 128
+        line = self.frame(body + f128 + " " + "B" * (200 - 1 - 5 - len(body) - 129))
+        self.assertEqual(len(line), 200)
+        ll.parse_line(line)
+        line = self.frame(body + f128 + " " + "B" * (201 - 1 - 5 - len(body) - 129))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, line)
+        # ... while a request may have 240 bytes and 4 fields, not 5.
+        req = self.frame("TS1 0001 ADD " + "A" * 128 + " " + "B" * (240 - 6 - 13 - 129))
+        self.assertEqual(len(req), 240)
+        ll.parse_line(req, request=True)
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame(req[:-6] + b"C"), True)
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 X 1 2 3 4 5"), True)
+        ll.parse_line(self.frame("TS1 0001 X 1 2 3 4"), True)
+
+    def test_fields(self):
+        ll.parse_line(self.frame("TS1 0001 OK " + "A" * 128))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK " + "A" * 129))
+        ll.parse_line(self.frame("TS1 0001 OK !~"))
+        ll.parse_line(self.frame("TS1 0001 ABCDEFGH"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK a\x7f"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK1"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK 1 "))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame(" TS1 0001 OK"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 OK") + b"x")
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 00001 OK"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, self.frame("TS1 0001 O-K"))
+        self.assertRaises(ll.ProtocolError, ll.parse_line, b"TS1 0001 OK*12A\n")
+        self.assertRaises(ll.ProtocolError, ll.parse_line, b"TS1 0001 OK 1\n")
+
+    def test_decode_er_and_shapes(self):
+        f = self.frame
+        self.assertEqual(ll.decode_reply("NET", f("TS1 0001 ER BUSY")), {"ok": "0", "err": "BUSY"})
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "NET", f("TS1 0001 ER BUSY 1 2"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "NET", f("TS1 0001 ER 12"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "FOO", f("TS1 0001 OK"))
+        # Only OK and ER are replies, even when the fields fit the command's shape.
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "NET", f("TS1 0001 MAYBE 0 5 S 0 0 1 686F6D65"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "FORGET", f("TS1 0001 FORGET"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "SCAN", f("TS1 0001 OK RAN"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "SCANR", f("TS1 0001 OK 3 0 -50 2 41"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "HELLO", f("TS1 0001 OK 1 x ESP 5"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "STATUS",
+                          f("TS1 0001 OK 1 1 1 DONE OFF SET S -61 686F6D65 pool 0 2"))
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "STATUS",
+                          f("TS1 0001 OK 1 1 1 DONE OFF SET Q -61 686F6D65 pool 0 0"))
+        self.assertEqual(ll.decode_reply("UP", f("TS1 0001 OK 0"))["slot"], "0")
+        self.assertRaises(ll.ProtocolError, ll.decode_reply, "UP", f("TS1 0001 OK -"))
+
+    def test_encode_refuses_without_quoting(self):
+        with self.assertRaises(ll.ProtocolError) as cm:
+            ll.encode_line(1, ["PPWSET", "secret*pass"])
+        self.assertNotIn("secret", str(cm.exception))
+        self.assertRaises(ll.ProtocolError, ll.encode_line, 0x10000, ["HELLO"])
+        self.assertEqual(ll.encode_line(0xFFFF, ["NET", "0"]), b"TS1 FFFF NET 0*4F35\n")
+
+    def test_vector_unescape(self):
+        self.assertEqual(ll.unescape(b"a\\\\b\\t\\n\\r\\x00\\xFF"), b"a\\b\t\n\r\x00\xff")
+        self.assertRaises(ValueError, ll.unescape, b"[\\]")
+
+    def test_printable_roundtrip(self):
+        raw = b"Caf\xc3\xa9 \\ \x01"
+        self.assertEqual(ll.printable(raw), "Caf\\xC3\\xA9 \\\\ \\x01")
+        self.assertEqual(ll.parse_escaped(ll.printable(raw)), raw)
+        self.assertEqual(ll.parse_escaped("Café"), "Café".encode())
+
+
+class Client(unittest.TestCase):
+    def test_client_checks(self):
+        self.assertEqual(ll.client_checks(), [])
+
+    def test_crc_error_resent(self):
+        seq = [["ER", "CRC"], ["OK", "1", "1.0.0", "XIAO", "5"]]
+        port = ll.FakePort(lambda req: ll.reply_to(req, seq.pop(0)))
+        link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=5)
+        self.assertEqual(link.call(["HELLO"])["board"], "XIAO")
+        self.assertEqual(len(port.written), 2)
+
+    def test_timeout_then_wait_resets_tries(self):
+        # lost, WAIT, lost, lost, OK: 3 timeouts in total but never 3 in a row.
+        seq = [None, ["ER", "WAIT"], None, None, ["OK"]]
+
+        def r(req):
+            t = seq.pop(0)
+            return ll.reply_to(req, t) if t else None
+        port = ll.FakePort(r)
+        link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=5)
+        link.call(["PPWCLR"])
+        self.assertEqual(len(port.written), 5)
+
+    def test_random_start_id(self):
+        port = ll.FakePort(lambda req: None)
+        ids = {ll.Link(port).next_id for _ in range(50)}
+        self.assertTrue(all(1 <= i <= 0xFFFF for i in ids))
+        self.assertGreater(len(ids), 1)
+
+
+class Commands(unittest.TestCase):
+    """Every subcommand through main(), against FakeESP."""
+
+    def run_cli(self, *argv, esp=None, stdin=None, passwords=None, start_id=0x0100):
+        self.esp = esp or FakeESP()
+        self.port = ll.FakePort(self.esp)
+        out, log = [], []
+        patches = []
+        if stdin is not None:
+            patches.append(mock.patch.object(ll.sys, "stdin", io.StringIO(stdin)))
+        if passwords is not None:
+            patches.append(mock.patch.object(ll.getpass, "getpass", side_effect=list(passwords)))
+        for p in patches:
+            p.start()
+        try:
+            rc = ll.main(["/dev/fake"] + list(argv), open_port=lambda a: self.port, clock=self.port.clock,
+                         sleep=self.port.clock.sleep, start_id=start_id, out=out.append, log=log.append)
+        finally:
+            for p in patches:
+                p.stop()
+        self.out, self.log = "\n".join(out), "\n".join(log)
+        return rc
+
+    def test_hello(self):
+        self.assertEqual(self.run_cli("hello"), 0)
+        self.assertIn("firmware 1.0.0, board XIAO", self.out)
+
+    def test_status(self):
+        self.assertEqual(self.run_cli("status"), 0)
+        for s in ("synced:      yes", "2025-12-06T05:46:40Z", "last sync:   2025-12-06T05:30:00Z (1000 s ago)",
+                  "DONE", "Wi-Fi:       OFF", "portal pw:   SET", "secrets.h home at -61 dBm",
+                  "pool.ntp.org", "0 ms", "pending:     no"):
+            self.assertIn(s, self.out)
+
+    def test_list(self):
+        self.assertEqual(self.run_cli("list"), 0)
+        lines = self.out.splitlines()
+        self.assertEqual(len(lines), 7)
+        self.assertRegex(lines[4], r"^ 3  P +1 +no +no  home$")
+        self.assertRegex(lines[2], r"^ 1  S +1 +yes +yes  hotspot$")
+
+    def test_list_empty_and_odd_ssid(self):
+        esp = FakeESP()
+        esp.secrets, esp.portal = [], []
+        self.assertEqual(self.run_cli("list", esp=esp), 0)
+        self.assertIn("no networks", self.out)
+        esp = FakeESP()
+        esp.portal = [(b"a\x01b\\", b"")]
+        self.run_cli("list", esp=esp)
+        self.assertIn("a\\x01b\\\\", self.out)
+
+    def test_scan(self):
+        self.assertEqual(self.run_cli("scan"), 0)
+        self.assertIn("-80  yes  Caf\\xC3\\xA9 *", self.out)
+        self.assertIn("-61   no  home", self.out)
+        cmds = [ll.parse_line(x, True)[1] for x in self.esp.lines]
+        self.assertEqual(cmds, [["SCAN"], ["SCANR", "0"], ["SCANR", "0"], ["SCANR", "1"], ["SCANR", "2"]])
+
+    def test_scan_busy(self):
+        esp = FakeESP()
+        esp.state = "CONNECT"
+        self.assertEqual(self.run_cli("scan", esp=esp), 1)
+        self.assertIn("ER BUSY", self.out)
+
+    def test_add_getpass(self):
+        self.assertEqual(self.run_cli("-v", "add", "lab", passwords=["labpassword", "labpassword"]), 0)
+        self.assertIn("ADDED slot 3", self.out)
+        self.assertEqual(self.esp.portal[3], (b"lab", b"labpassword"))
+        self.assertNotIn("labpassword", self.out + self.log)
+        self.assertNotIn(h(b"labpassword"), self.out + self.log)
+        self.assertIn("<hidden>", self.log)
+
+    def test_add_mismatch_and_bad(self):
+        self.assertEqual(self.run_cli("add", "lab", passwords=["labpassword", "labpassw0rd"]), 2)
+        self.assertEqual(self.esp.lines, [])
+        self.assertEqual(self.run_cli("add", "lab", passwords=["short", "short"]), 2)
+        self.assertEqual(self.run_cli("add", "lab", passwords=["", ""]), 2)
+        self.assertEqual(self.run_cli("add", "x" * 32, "--open"), 2)
+
+    def test_add_stdin_and_open(self):
+        self.assertEqual(self.run_cli("add", "work", "--password-stdin", stdin="newpassword\n"), 0)
+        self.assertIn("UPDATED slot 2", self.out)
+        self.assertEqual(self.run_cli("add", "cafe", "--open"), 0)
+        self.assertIn("SAME slot 0", self.out)
+
+    def test_add_full(self):
+        esp = FakeESP()
+        esp.portal += [(b"x", b""), (b"y", b"")]
+        self.assertEqual(self.run_cli("add", "z", "--open", esp=esp), 1)
+        self.assertIn("ER FULL: the portal list holds 5 networks", self.out)
+
+    def test_forget(self):
+        self.assertEqual(self.run_cli("forget", "work"), 0)
+        self.assertEqual([s for s, _ in self.esp.portal], [b"cafe", b"home"])
+        self.assertEqual(ll.parse_line(self.esp.lines[-1], True)[1], ["FORGET", "2", "776F726B"])
+
+    def test_forget_refuses_secrets_and_unknown(self):
+        self.assertEqual(self.run_cli("forget", "hotspot"), 1)
+        self.assertIn("secrets.h", self.out)
+        self.assertEqual(self.run_cli("forget", "nowhere"), 1)
+        self.assertIn("not in the portal list", self.out)
+        self.assertTrue(all(b" NET " in x for x in self.esp.lines))
+
+    def test_up(self):
+        self.assertEqual(self.run_cli("up", "work"), 0)
+        self.assertIn("work: slot 2 -> 1", self.out)
+
+    def test_down(self):
+        self.assertEqual(self.run_cli("down", "cafe"), 0)
+        self.assertEqual(self.esp.portal[1][0], b"cafe")
+        self.assertEqual(self.run_cli("down", "work"), 1)
+        self.assertIn("ER EDGE", self.out)
+
+    def test_sync(self):
+        self.assertEqual(self.run_cli("sync"), 0)
+        self.assertIn("STARTED", self.out)
+
+    def test_sync_wait(self):
+        esp = FakeESP()
+        n = [0]
+        orig = esp.c_STATUS
+
+        def status():
+            n[0] += 1
+            if n[0] == 3:
+                esp.state, esp.wifi = "DONE", "OFF"
+            return orig()
+        esp.c_STATUS = status
+        self.assertEqual(self.run_cli("sync", "--wait", esp=esp), 0)
+        self.assertIn("CONNECT", self.out)
+        self.assertIn("DONE", self.out)
+
+    def test_sync_wait_gives_up_after_200s(self):
+        self.assertEqual(self.run_cli("sync", "--wait"), 1)
+        self.assertIn("200 s", self.out)
+
+    def test_ppw_set(self):
+        self.assertEqual(self.run_cli("-v", "ppw-set", passwords=["newportalpw", "newportalpw"]), 0)
+        self.assertEqual(self.esp.ppw, b"newportalpw")
+        self.assertNotIn(h(b"newportalpw"), self.log)
+        self.assertEqual(self.run_cli("ppw-set", passwords=["short", "short"]), 2)
+        self.assertEqual(self.run_cli("ppw-set", passwords=["tab\tpassword"] * 2), 2)
+        self.assertEqual(self.run_cli("ppw-set", passwords=["newportalpw", "other"]), 2)
+        self.assertEqual(self.esp.lines, [])
+
+    def test_ppw_clear(self):
+        with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cli("ppw-clear")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(self.run_cli("ppw-clear", "--yes"), 0)
+        self.assertIn("OPEN first setup", self.out)
+        self.assertEqual(self.esp.ppw, b"")
+
+    def test_wipe(self):
+        with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cli("wipe")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(self.run_cli("wipe", "--yes"), 0)
+        self.assertEqual(self.esp.portal, [])
+        self.assertEqual(ll.parse_line(self.esp.lines[-1], True)[1], ["WIPE", "ERASE"])
+
+    def test_portal(self):
+        with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cli("portal")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(self.run_cli("portal", "--yes"), 0)
+        self.assertTrue(self.esp.portal_open)
+        self.assertIn("192.168.4.1", self.out)
+        self.assertEqual(ll.parse_line(self.esp.lines[-1], True)[1], ["PORTAL", "OPEN"])
+        # A second request (or a retry after a lost OK) meets the open portal: still a success.
+        esp = self.esp
+        self.assertEqual(self.run_cli("portal", "--yes", esp=esp), 0)
+        self.assertEqual(self.run_cli("status", esp=esp), 1)
+        self.assertIn("ER PORTAL", self.out)
+
+    def test_portal_busy(self):
+        esp = FakeESP()
+        esp.state = "CONNECT"
+        self.assertEqual(self.run_cli("portal", "--yes", esp=esp), 1)
+        self.assertIn("ER BUSY", self.out)
+        self.assertFalse(self.esp.portal_open)
+
+    def test_raw(self):
+        self.assertEqual(self.run_cli("raw", "NET", "2"), 0)
+        self.assertIn("OK 2 5 P 0 1 1 63616665", self.out)
+        self.assertIn("ssid=cafe", self.out)
+        self.assertEqual(self.run_cli("raw", "NET", "9"), 1)
+        self.assertIn("ER RANGE", self.out)
+        self.assertEqual(self.run_cli("raw", "FOO"), 1)
+        self.assertEqual(self.run_cli("raw", "NET", "a*b"), 1)   # refused locally
+        self.assertEqual(self.esp.lines, [])
+
+    def test_monitor(self):
+        port = ll.FakePort(lambda req: None)
+        port.rx = b"stale\n"
+        out = []
+
+        def read(n=1, _orig=port.read, _feed=[b"boot noise\r\n", b"TS1 001E OK*C756\n"]):
+            if not port.rx:
+                if not _feed:
+                    raise KeyboardInterrupt
+                port.rx = _feed.pop(0)
+            return _orig(n)
+        port.read = read
+        rc = ll.main(["/dev/fake", "monitor"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out), 2)
+        self.assertIn("noise boot noise", out[0])
+        self.assertIn("frame TS1 001E OK*C756", out[1])
+        self.assertTrue(port.closed)
+
+    def test_no_reply(self):
+        self.esp = None
+        port = ll.FakePort(lambda req: None)
+        out = []
+        rc = ll.main(["/dev/fake", "hello"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(port.written), 3)
+        self.assertIn("no reply", out[0])
+
+    def test_usage(self):
+        with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                ll.main(["/dev/fake"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_self_test(self):
+        with mock.patch.object(ll.sys, "stdout", io.StringIO()) as so:
+            self.assertEqual(ll.main(["--self-test"]), 0)
+        self.assertIn("self-test OK", so.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

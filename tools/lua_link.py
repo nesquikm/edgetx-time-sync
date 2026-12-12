@@ -1,0 +1,1134 @@
+#!/usr/bin/env python3
+"""Host-side client for the ESP32's Lua link (protocol v1, docs/lua-link.md).
+
+Does from a computer what the radio's TimeSync tool does: show the sync status,
+list/add/forget/reorder the saved Wi-Fi networks, set or clear the portal
+password, wipe. Useful on the bench, before the ESP32 goes into the radio.
+
+Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
+  - an ESP32 running this firmware, powered from its own USB;
+  - ESP32 link TX = GPIO6 (XIAO D4) -> adapter RX, through a 1 kOhm series resistor;
+  - adapter TX -> ESP32 link RX = GPIO20 (XIAO D7), through a 10 kOhm series resistor;
+  - GND <-> GND (docs/electrical.md, section 3).
+  - A Flipper Zero works as the adapter: GPIO -> USB-UART Bridge, pins 13 (TX) / 14 (RX),
+    baud rate fixed at 115200 (not "Host").
+  - Or no hardware at all: EdgeTX Companion's simulator with AUX2 (LUA mode) mapped to
+    a host serial port.
+
+    python3 tools/lua_link.py /dev/ttyUSB0 status        # needs: pip install pyserial
+    python3 tools/lua_link.py /dev/cu.usbmodemflip_XXX1 list
+    python3 tools/lua_link.py /dev/ttyUSB0 add "My Wi-Fi"   # asks for the password twice
+    python3 tools/lua_link.py --self-test                # runs test/vectors/lua_link.txt
+
+SSIDs are printed with non-printable bytes as \\xHH (and a backslash as \\\\); the
+SSID arguments accept the same escapes. Passwords are read with getpass (or one
+line from stdin with --password-stdin), never from the command line, and never
+printed, not even with -v.
+
+Exit codes: 0 = OK, 1 = an ER reply, no reply, or a malformed reply, 2 = usage error.
+"""
+import argparse
+import datetime as dt
+import getpass
+import os
+import random
+import re
+import sys
+import time
+
+# --------------------------------------------------------------------------
+# Protocol (pure functions, no I/O)
+# --------------------------------------------------------------------------
+
+MAX_REQUEST_LEN = 240     # bytes, counting the LF
+MAX_REPLY_LEN = 200
+MAX_REQUEST_FIELDS = 4
+MAX_REPLY_FIELDS = 12
+MAX_FIELD_LEN = 128
+
+ER_TEXT = {
+    "CRC": "the line was damaged on the way (CRC mismatch)",
+    "FORMAT": "the line was malformed",
+    "VERSION": "protocol version not spoken (detail: the version the ESP32 speaks)",
+    "UNKNOWN": "unknown command",
+    "ARGS": "wrong number or form of fields",
+    "RATE": "too many requests (more than 10 in a second)",
+    "WAIT": "too soon after a flash write: retry after 0.5 s",
+    "BUSY": "Wi-Fi is busy (a sync attempt or a scan runs): try later",
+    "PORTAL": "the setup portal is open: try again after the ESP32 restarts",
+    "RANGE": "index past the end of the list",
+    "NOSCAN": "no scan made yet: run scan first",
+    "SCAN": "the scan failed: scan again",
+    "NONETS": "no network known: nothing to sync with",
+    "SSID": "SSID not 1-31 bytes",
+    "PASS": "password not empty, 8-63 bytes or 64 hex digits",
+    "FULL": "the portal list holds 5 networks: forget one first",
+    "NOSUCH": "no such entry (slot and SSID must both match): re-read the list",
+    "EDGE": "can't move further up/down",
+    "PPWLEN": "portal password not 8-63 characters",
+    "PPWCHARS": "portal password not printable ASCII",
+    "FIXED": "the portal password is compiled in (TSYNC_PORTAL_PASSWORD): can't be changed here",
+    "STORE": "flash write failed: nothing changed",
+    "UNAVAIL": "saved settings unreadable at boot: nothing can be changed (recovery: wipe)",
+    "NOPORTAL": "the setup portal can't run (stored password unusable, or a firmware self-check failed): "
+                "wipe, or hold BOOT at power-up",
+    "INTERNAL": "a reply didn't fit (a firmware bug)",
+}
+
+# Requests whose fields carry a password: (command, index of the field in the tokens).
+SECRET_FIELD = {"ADD": 2, "PPWSET": 1}
+
+_HEX4 = re.compile(rb"[0-9A-F]{4}")
+_WORD = re.compile(rb"[A-Z]{1,8}")
+_HEXFIELD = re.compile(r"(?:[0-9A-F]{2})+")
+_INT = re.compile(r"-?(?:0|[1-9][0-9]*)")
+_LETTERS = re.compile(r"[A-Z]+")
+
+
+class ProtocolError(ValueError):
+    """A line, field or reply that the protocol refuses."""
+
+
+def crc16(data):
+    """CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, not reflected, no final XOR."""
+    if isinstance(data, str):
+        data = data.encode("latin-1")
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def encode_text(text):
+    """bytes (or a str, one char per byte) -> a text field: uppercase hex, "" -> "-"."""
+    if isinstance(text, str):
+        text = text.encode("latin-1")
+    return text.hex().upper() if text else "-"
+
+
+def decode_text(field):
+    """A text field -> str with one char per byte (latin-1). Strict: uppercase, even length; "-" = ""."""
+    if field == "-":
+        return ""
+    if not isinstance(field, str) or not _HEXFIELD.fullmatch(field):
+        raise ProtocolError("not a text field")
+    return bytes.fromhex(field).decode("latin-1")
+
+
+def decode_int(field):
+    """An integer field -> int. Decimal, 32-bit signed, no leading zeros, no "+", no "-0"."""
+    if not isinstance(field, str) or not _INT.fullmatch(field) or field == "-0":
+        raise ProtocolError("not an integer field")
+    v = int(field)
+    if not -0x80000000 <= v <= 0x7FFFFFFF:
+        raise ProtocolError("integer out of range")
+    return v
+
+
+def _valid_field(f):
+    return 1 <= len(f) <= MAX_FIELD_LEN and all(0x21 <= b <= 0x7E and b != 0x2A for b in f)
+
+
+def parse_line(line, request=False):
+    """Parse one line (bytes, LF optional) -> (id, tokens): id = 4 hex digits, tokens = [word, field...].
+
+    Strict: raises ProtocolError on anything docs/lua-link.md section 2 refuses. Limits: replies
+    (request=False) at most 200 bytes and 12 fields, requests at most 240 bytes and 4 fields.
+    The word may be any command word (A-Z, 1-8 letters); OK / ER are checked by decode_reply.
+    """
+    if isinstance(line, str):
+        line = line.encode("latin-1")
+    if line.endswith(b"\n"):
+        line = line[:-1]
+    limit = MAX_REQUEST_LEN if request else MAX_REPLY_LEN
+    if len(line) + 1 > limit:
+        raise ProtocolError("line too long")
+    if not line or any(b < 0x20 or b > 0x7E for b in line):
+        raise ProtocolError("empty line or a byte outside 0x20-0x7E")
+    if not line.startswith(b"TS1 "):
+        raise ProtocolError("not a TS1 line")
+    star = line.rfind(b"*")
+    if star < 0:
+        raise ProtocolError("no CRC")
+    body, crc = line[:star], line[star + 1:]
+    if not _HEX4.fullmatch(crc):
+        raise ProtocolError("CRC not 4 uppercase hex digits")
+    parts = body.split(b" ")
+    if len(parts) < 3 or any(not p for p in parts):
+        raise ProtocolError("wrong separators or too few parts")
+    _, pid, word, fields = parts[0], parts[1], parts[2], parts[3:]
+    if not _HEX4.fullmatch(pid):
+        raise ProtocolError("bad id")
+    if not _WORD.fullmatch(word):
+        raise ProtocolError("bad word")
+    if len(fields) > (MAX_REQUEST_FIELDS if request else MAX_REPLY_FIELDS):
+        raise ProtocolError("too many fields")
+    if not all(_valid_field(f) for f in fields):
+        raise ProtocolError("bad field")
+    if crc16(body) != int(crc, 16):
+        raise ProtocolError("CRC mismatch")
+    return pid.decode("ascii"), [p.decode("ascii") for p in parts[2:]]
+
+
+def format_id(rid):
+    if isinstance(rid, int):
+        if not 0 <= rid <= 0xFFFF:
+            raise ProtocolError("id out of range")
+        return "%04X" % rid
+    if not _HEX4.fullmatch(rid.encode("ascii")):
+        raise ProtocolError("bad id")
+    return rid
+
+
+def encode_line(rid, tokens, request=None):
+    """id (int or 4 hex digits) + tokens [word, field...] -> the line, bytes with its LF.
+
+    request: the length/field limits to apply (default: a request unless the word is OK/ER).
+    Raises ProtocolError (without quoting the fields: one may be a password) if the result
+    would not parse.
+    """
+    if request is None:
+        request = tokens[0] not in ("OK", "ER")
+    try:
+        body = ("TS1 %s %s" % (format_id(rid), " ".join(tokens))).encode("ascii")
+    except UnicodeEncodeError:
+        raise ProtocolError("non-ASCII token") from None
+    line = b"%s*%04X\n" % (body, crc16(body))
+    try:
+        parse_line(line, request=request)
+    except ProtocolError as e:
+        raise ProtocolError("can't encode the request: %s" % e) from None
+    return line
+
+
+def _flag(f):
+    if f not in ("0", "1"):
+        raise ProtocolError("not a flag")
+    return f
+
+
+def _int(f):
+    decode_int(f)
+    return f
+
+
+def _text(f):
+    return decode_text(f)
+
+
+def _any(f):
+    return f
+
+
+def _oneof(*words):
+    def check(f):
+        if f not in words:
+            raise ProtocolError("not one of " + "/".join(words))
+        return f
+    return check
+
+
+# Reply shapes per command (docs/lua-link.md section 4): a list of alternatives, each a
+# list of (key, converter) for the fields after OK; a "const" key is a literal word.
+_RUN = [("run", "RUN")]
+REPLY_SHAPES = {
+    "HELLO": [[("proto", _int), ("fw", _any), ("board", _oneof("XIAO", "SUPERMINI", "OTHER")),
+               ("maxnets", _int)]],
+    "STATUS": [[("synced", _flag), ("utc", _int), ("last", _int),
+                ("state", _oneof("IDLE", "CONNECT", "NTP", "DONE", "GAVEUP", "NONETS")),
+                ("wifi", _oneof("OFF", "SYNC", "SCAN")),
+                ("ppw", _oneof("COMPILED", "SET", "OPEN", "LOCKED")),
+                ("src", _oneof("S", "P", "-")), ("rssi", _int), ("ssid", _text), ("ntp", _any),
+                ("flash", _int), ("pend", _flag)]],
+    "NET": [[("i", _int), ("n", _int), ("src", _oneof("S", "P")), ("slot", _int), ("open", _flag),
+             ("used", _flag), ("ssid", _text)]],
+    "SCAN": [_RUN],
+    "SCANR": [_RUN, [("n", _int)],
+              [("n", _int), ("i", _int), ("rssi", _int), ("open", _flag), ("ssid", _text)]],
+    "ADD": [[("result", _oneof("ADDED", "UPDATED", "SAME")), ("slot", _int)]],
+    "FORGET": [[]],
+    "UP": [[("slot", _int)]],
+    "DOWN": [[("slot", _int)]],
+    "SYNC": [[("result", _oneof("STARTED", "RUNNING"))]],
+    "PPWSET": [[]],
+    "PPWCLR": [[]],
+    "WIPE": [[]],
+    "PORTAL": [[]],
+}
+
+
+def decode_tokens(command, tokens):
+    """Reply tokens [OK|ER, field...] to `command` -> dict of str (see decode_reply)."""
+    word, fields = tokens[0], tokens[1:]
+    if word == "ER":
+        if not 1 <= len(fields) <= 2 or not _LETTERS.fullmatch(fields[0]):
+            raise ProtocolError("malformed ER reply")
+        d = {"ok": "0", "err": fields[0]}
+        if len(fields) == 2:
+            d["detail"] = fields[1]
+        return d
+    if word != "OK":
+        raise ProtocolError("reply word is neither OK nor ER")
+    if command not in REPLY_SHAPES:
+        raise ProtocolError("unknown command %r" % command)
+    for shape in REPLY_SHAPES[command]:
+        if len(shape) != len(fields):
+            continue
+        d = {"ok": "1"}
+        try:
+            for (key, conv), f in zip(shape, fields):
+                if isinstance(conv, str):
+                    if f != conv:
+                        raise ProtocolError("expected " + conv)
+                    d[key] = "1"
+                else:
+                    d[key] = conv(f)
+        except ProtocolError:
+            continue
+        return d
+    raise ProtocolError("reply doesn't fit %s" % command)
+
+
+def decode_reply(command, line):
+    """A reply line (bytes) to `command` -> dict of str values, as the vectors' decode records.
+
+    OK -> ok=1 + the command's fields (text fields decoded: one char per byte); ER -> ok=0,
+    err=CODE, optional detail. Raises ProtocolError for a line or shape the protocol refuses.
+    """
+    _, tokens = parse_line(line)
+    return decode_tokens(command, tokens)
+
+
+def explain(err):
+    return ER_TEXT.get(err, "unknown error code")
+
+
+def printable(s):
+    """A byte string (or latin-1 str) for printing: non-printable bytes as \\xHH, "\\" as "\\\\"."""
+    if isinstance(s, (bytes, bytearray)):
+        s = bytes(s).decode("latin-1")
+    out = []
+    for c in s:
+        o = ord(c)
+        if c == "\\":
+            out.append("\\\\")
+        elif 0x20 <= o <= 0x7E:
+            out.append(c)
+        else:
+            out.append("\\x%02X" % o)
+    return "".join(out)
+
+
+def parse_escaped(arg):
+    """An SSID argument -> bytes: \\xHH and \\\\ escapes (as printable() writes them), else UTF-8."""
+    out = bytearray()
+    i = 0
+    while i < len(arg):
+        c = arg[i]
+        if c == "\\" and arg[i + 1:i + 2] == "\\":
+            out += b"\\"
+            i += 2
+        elif c == "\\" and re.fullmatch(r"x[0-9A-Fa-f]{2}", arg[i + 1:i + 4]):
+            out.append(int(arg[i + 2:i + 4], 16))
+            i += 4
+        else:
+            out += os.fsencode(c)
+            i += 1
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# Client
+# --------------------------------------------------------------------------
+
+class LinkError(Exception):
+    """No reply, or a reply that doesn't decode."""
+
+
+class ErReply(Exception):
+    def __init__(self, err, detail=None):
+        Exception.__init__(self, err)
+        self.err = err
+        self.detail = detail
+
+    def __str__(self):
+        s = "ER " + self.err + (" " + self.detail if self.detail else "")
+        return "%s: %s" % (s, explain(self.err))
+
+
+class Link:
+    """One request in flight at a time over a pyserial-like port (read/write/in_waiting/
+    reset_input_buffer; read() returns within a short port timeout)."""
+
+    TRIES = 3            # sends of the same line without a reply
+    BACKOFF = {"RATE": 1.0, "WAIT": 0.5, "CRC": 0.0}
+    MAX_BACKOFFS = 5
+
+    def __init__(self, port, timeout=1.0, verbose=False, log=None, clock=time.monotonic,
+                 sleep=time.sleep, start_id=None):
+        self.port = port
+        self.timeout = timeout
+        self.verbose = verbose
+        self.log = log or (lambda s: print(s, file=sys.stderr))
+        self.clock = clock
+        self.sleep = sleep
+        self.next_id = start_id if start_id is not None else random.randint(1, 0xFFFF)
+        self.buf = b""
+        self.drained = False
+
+    def _take_id(self):
+        rid = self.next_id
+        self.next_id = 1 if rid >= 0xFFFF else rid + 1
+        return rid
+
+    def drain(self):
+        reset = getattr(self.port, "reset_input_buffer", None)
+        if reset:
+            reset()
+        while getattr(self.port, "in_waiting", 0):
+            self.port.read(self.port.in_waiting)
+        self.buf = b""
+        self.drained = True
+
+    def read_line(self, deadline):
+        """The next non-empty line (bytes, no terminator) before `deadline`, or None."""
+        while True:
+            m = re.search(rb"[\r\n]", self.buf)
+            while m:
+                raw, self.buf = self.buf[:m.start()], self.buf[m.end():]
+                if raw:
+                    return raw
+                m = re.search(rb"[\r\n]", self.buf)
+            if len(self.buf) > 1024:      # endless noise without a terminator
+                self.buf = self.buf[-256:]
+            if self.clock() >= deadline:
+                return None
+            self.buf += self.port.read(max(1, getattr(self.port, "in_waiting", 0) or 0))
+
+    def _shown(self, tokens, line):
+        idx = SECRET_FIELD.get(tokens[0])
+        if idx is None or idx >= len(tokens):
+            return line.decode("ascii").rstrip("\n")
+        t = list(tokens)
+        t[idx] = "<hidden>"
+        body = line.decode("ascii").rstrip("\n")
+        return "%s %s*%s" % (body[:8], " ".join(t), body[-4:])
+
+    def request(self, tokens):
+        """Send [CMD, field...]; return the reply tokens [OK|ER, field...]."""
+        if not self.drained:
+            self.drain()
+        rid = "%04X" % self._take_id()
+        line = encode_line(rid, tokens, request=True)
+        shown = self._shown(tokens, line)
+        tries = backoffs = 0
+        while True:
+            if self.verbose:
+                self.log("> " + shown)
+            self.port.write(line)
+            tries += 1
+            reply = self._await(rid)
+            if reply is None:
+                if tries < self.TRIES:
+                    continue
+                raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
+            if (reply[0] == "ER" and len(reply) > 1 and reply[1] in self.BACKOFF
+                    and backoffs < self.MAX_BACKOFFS):
+                backoffs += 1
+                tries = 0
+                self.sleep(self.BACKOFF[reply[1]])
+                continue
+            return reply
+
+    def _await(self, rid):
+        deadline = self.clock() + self.timeout
+        while True:
+            raw = self.read_line(deadline)
+            if raw is None:
+                return None
+            if self.verbose:
+                self.log("< " + printable(raw))
+            try:
+                pid, tokens = parse_line(raw)
+            except ProtocolError:
+                continue                    # noise
+            if pid == rid and tokens[0] in ("OK", "ER"):
+                return tokens
+            # a stale reply, or our own request echoed back: ignore
+
+    def call(self, tokens):
+        """request() + decode; raises ErReply for ER, LinkError for a malformed reply."""
+        reply = self.request(tokens)
+        try:
+            d = decode_tokens(tokens[0], reply)
+        except ProtocolError as e:
+            raise LinkError("malformed reply to %s: %s (%s)" % (tokens[0], " ".join(reply), e))
+        if d["ok"] == "0":
+            raise ErReply(d["err"], d.get("detail"))
+        return d
+
+
+# --------------------------------------------------------------------------
+# Subcommands
+# --------------------------------------------------------------------------
+
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_list(link):
+    entries = []
+    try:
+        first = link.call(["NET", "0"])
+    except ErReply as e:
+        if e.err == "RANGE":
+            return entries
+        raise
+    entries.append(first)
+    for i in range(1, int(first["n"])):
+        entries.append(link.call(["NET", str(i)]))
+    return entries
+
+
+def find_portal_slot(link, ssid):
+    """The portal slot of SSID (bytes), or raise UsageError-like LinkError."""
+    want = ssid.decode("latin-1")
+    secrets = False
+    for e in read_list(link):
+        if e["ssid"] == want:
+            if e["src"] == "P":
+                return e["slot"]
+            secrets = True
+    if secrets:
+        raise LinkError("%s is a secrets.h network: read-only here" % printable(ssid))
+    raise LinkError("%s is not in the portal list" % printable(ssid))
+
+
+def cmd_hello(link, a, out):
+    d = link.call(["HELLO"])
+    out("protocol %s, firmware %s, board %s, %s portal slots" % (d["proto"], d["fw"], d["board"],
+                                                                d["maxnets"]))
+
+
+STATE_TEXT = {"IDLE": "a sync attempt is due", "CONNECT": "scanning/joining Wi-Fi",
+              "NTP": "waiting for NTP", "DONE": "synced, done", "GAVEUP": "gave up",
+              "NONETS": "no network known"}
+PPW_TEXT = {"COMPILED": "compiled in", "SET": "set",
+            "OPEN": "none: the next portal is an OPEN first setup",
+            "LOCKED": "unreadable: the portal refuses to open"}
+
+
+def cmd_status(link, a, out):
+    d = link.call(["STATUS"])
+    utc, last = int(d["utc"]), int(d["last"])
+    out("synced:      %s" % ("yes" if d["synced"] == "1" else "no"))
+    out("UTC time:    %s" % (iso(utc) if utc else "unknown (not synced)"))
+    if last:
+        ago = " (%d s ago)" % (utc - last) if utc >= last else ""
+        out("last sync:   %s%s" % (iso(last), ago))
+    else:
+        out("last sync:   never")
+    out("state:       %s (%s)" % (d["state"], STATE_TEXT[d["state"]]))
+    out("Wi-Fi:       %s" % d["wifi"])
+    out("portal pw:   %s (%s)" % (d["ppw"], PPW_TEXT[d["ppw"]]))
+    if d["src"] == "-":
+        out("network:     none")
+    else:
+        out("network:     %s %s at %s dBm" % ("secrets.h" if d["src"] == "S" else "portal",
+                                              printable(d["ssid"]), d["rssi"]))
+    out("NTP server:  %s" % ("none" if d["ntp"] == "-" else d["ntp"]))
+    out("flash write: %s ms (longest since power-up)" % d["flash"])
+    out("pending:     %s" % ("yes (changes wait for the running sync attempt)" if d["pend"] == "1"
+                             else "no"))
+
+
+def cmd_list(link, a, out):
+    entries = read_list(link)
+    if not entries:
+        out("no networks")
+        return
+    out(" #  src slot open used  SSID")
+    for e in entries:
+        out("%2s  %-3s %4s %4s %4s  %s" % (e["i"], e["src"], e["slot"], "yes" if e["open"] == "1" else "no",
+                                         "yes" if e["used"] == "1" else "no", printable(e["ssid"])))
+    out("src: S = secrets.h (read-only), P = portal list; used no = a duplicate above it")
+
+
+def cmd_scan(link, a, out):
+    link.call(["SCAN"])
+    end = link.clock() + 15.0
+    while True:
+        d = link.call(["SCANR", "0"])
+        if d.get("run") != "1":
+            break
+        if link.clock() >= end:
+            raise LinkError("the scan still runs after 15 s")
+        link.sleep(0.3)
+    n = int(d["n"])
+    if n == 0:
+        out("no networks heard")
+        return
+    out(" #  rssi open  SSID")
+    for i in range(n):
+        e = d if i == 0 else link.call(["SCANR", str(i)])
+        if "ssid" not in e:
+            raise LinkError("the scan result changed while reading it")
+        out("%2d  %4s %4s  %s" % (i, e["rssi"], "yes" if e["open"] == "1" else "no", printable(e["ssid"])))
+
+
+class UsageError(Exception):
+    pass
+
+
+def _read_password(a, prompt):
+    if getattr(a, "password_stdin", False):
+        pw = sys.stdin.readline()
+        if pw.endswith("\n"):
+            pw = pw[:-1]
+        if pw.endswith("\r"):
+            pw = pw[:-1]
+        return pw.encode("utf-8")
+    p1 = getpass.getpass(prompt + ": ")
+    p2 = getpass.getpass(prompt + " (again): ")
+    if p1 != p2:
+        raise UsageError("the two passwords differ")
+    return p1.encode("utf-8")
+
+
+def _check_ssid(ssid):
+    if not 1 <= len(ssid) <= 31:
+        raise UsageError("an SSID is 1-31 bytes")
+
+
+def cmd_add(link, a, out):
+    ssid = parse_escaped(a.ssid)
+    _check_ssid(ssid)
+    if a.open:
+        pw = b""
+    else:
+        pw = _read_password(a, "Wi-Fi password for %s" % printable(ssid))
+        if not pw:
+            raise UsageError("empty password: use --open for an open network")
+        if not (8 <= len(pw) <= 63 or (len(pw) == 64 and re.fullmatch(rb"[0-9A-Fa-f]{64}", pw))):
+            raise UsageError("a Wi-Fi password is 8-63 characters or 64 hex digits")
+    d = link.call(["ADD", encode_text(ssid), encode_text(pw)])
+    out("%s slot %s" % (d["result"], d["slot"]))
+
+
+def _slot_cmd(word):
+    def run(link, a, out):
+        ssid = parse_escaped(a.ssid)
+        _check_ssid(ssid)
+        slot = find_portal_slot(link, ssid)
+        d = link.call([word, slot, encode_text(ssid)])
+        if word == "FORGET":
+            out("forgot %s (was slot %s)" % (printable(ssid), slot))
+        else:
+            out("%s: slot %s -> %s" % (printable(ssid), slot, d["slot"]))
+    return run
+
+
+def cmd_sync(link, a, out):
+    d = link.call(["SYNC"])
+    out(d["result"])
+    if not a.wait:
+        return 0
+    start = link.clock()
+    seen_running = d["result"] == "RUNNING"
+    last_state = None
+    while True:
+        s = link.call(["STATUS"])
+        if s["state"] != last_state:
+            out("%5.1f s  %s (%s)" % (link.clock() - start, s["state"], STATE_TEXT[s["state"]]))
+            last_state = s["state"]
+        final = s["state"] in ("DONE", "GAVEUP", "NONETS")
+        if final and (seen_running or link.clock() - start > 3.0):
+            if s["state"] == "DONE" and s["utc"] != "0":
+                out("UTC time: %s" % iso(int(s["utc"])))
+            return 0 if s["state"] == "DONE" else 1
+        if not final:
+            seen_running = True
+        if link.clock() - start > 200.0:
+            out("still not finished after 200 s")
+            return 1
+        link.sleep(1.0)
+
+
+def cmd_ppw_set(link, a, out):
+    pw = _read_password(a, "New portal password")
+    if not 8 <= len(pw) <= 63:
+        raise UsageError("a portal password is 8-63 characters")
+    if not all(0x20 <= b <= 0x7E for b in pw):
+        raise UsageError("a portal password is printable ASCII only")
+    link.call(["PPWSET", encode_text(pw)])
+    out("portal password set")
+
+
+def cmd_ppw_clear(link, a, out):
+    out("warning: after a clear the next portal session is an OPEN first setup: anyone in range who "
+        "saves a network first also chooses the new password. Set a new one instead when you can.")
+    link.call(["PPWCLR"])
+    out("portal password cleared")
+
+
+def cmd_wipe(link, a, out):
+    link.call(["WIPE", "ERASE"])
+    out("portal list and portal password erased (secrets.h networks stay)")
+
+
+def cmd_portal(link, a, out):
+    try:
+        link.call(["PORTAL", "OPEN"])
+    except ErReply as e:
+        if e.err != "PORTAL":  # a retry after a lost OK finds the portal already open
+            raise
+    out("setup portal opening: join the ESP32's access point (TX16S-TimeSync) and browse to 192.168.4.1; "
+        "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
+
+
+def cmd_raw(link, a, out):
+    tokens = [a.cmd] + a.fields
+    reply = link.request(tokens)
+    out(" ".join(reply))
+    try:
+        d = decode_tokens(a.cmd, reply)
+    except ProtocolError as e:
+        out("(no decode: %s)" % e)
+        return 0 if reply[0] == "OK" else 1
+    out(";".join("%s=%s" % (k, printable(v)) for k, v in d.items()))
+    if d["ok"] == "0":
+        out("error: %s" % ErReply(d["err"], d.get("detail")))
+        return 1
+    return 0
+
+
+def cmd_monitor(link, a, out):
+    link.drain()
+    start = link.clock()
+    try:
+        while True:
+            raw = link.read_line(link.clock() + 3600)
+            if raw is None:
+                continue
+            try:
+                parse_line(raw)
+                tag = "frame"
+            except ProtocolError:
+                tag = "noise"
+            out("%10.3f  %-5s %s" % (link.clock() - start, tag, printable(raw)))
+    except KeyboardInterrupt:
+        return 0
+
+
+COMMANDS = {
+    "hello": cmd_hello, "status": cmd_status, "list": cmd_list, "scan": cmd_scan, "add": cmd_add,
+    "forget": _slot_cmd("FORGET"), "up": _slot_cmd("UP"), "down": _slot_cmd("DOWN"),
+    "sync": cmd_sync, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
+    "portal": cmd_portal,
+    "raw": cmd_raw, "monitor": cmd_monitor,
+}
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--self-test", action="store_true", help="run the shared test vectors and exit")
+    ap.add_argument("port", help="serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbmodemflip_XXX1")
+    ap.add_argument("--baud", type=int, default=115200, help="default 115200")
+    ap.add_argument("--timeout", type=float, default=1.0, help="seconds to wait for a reply (default 1.0)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="print every line sent/received (passwords hidden)")
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sub.add_parser("hello", help="protocol, firmware version, board")
+    sub.add_parser("status", help="sync status, time, network, portal password state")
+    sub.add_parser("list", help="the priority list (secrets.h, then portal)")
+    sub.add_parser("scan", help="scan for Wi-Fi networks (switches Wi-Fi on for a few s)")
+    p = sub.add_parser("add", help="add or update a portal-list network (password asked twice)")
+    p.add_argument("ssid")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--open", action="store_true", help="an open network (no password)")
+    g.add_argument("--password-stdin", action="store_true", help="read the password as one line from stdin")
+    for name, what in (("forget", "forget"), ("up", "move up"), ("down", "move down")):
+        p = sub.add_parser(name, help="%s a portal-list network" % what)
+        p.add_argument("ssid")
+    p = sub.add_parser("sync", help="sync now")
+    p.add_argument("--wait", action="store_true", help="poll STATUS until DONE/GAVEUP/NONETS (200 s max)")
+    p = sub.add_parser("ppw-set", help="set the portal password (asked twice)")
+    p.add_argument("--password-stdin", action="store_true", help="read the password as one line from stdin")
+    p = sub.add_parser("ppw-clear", help="clear the portal password (next portal: OPEN first setup)")
+    p.add_argument("--yes", action="store_true", help="required")
+    p = sub.add_parser("wipe", help="erase the portal list and the portal password")
+    p.add_argument("--yes", action="store_true", help="required")
+    p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
+    p.add_argument("--yes", action="store_true", help="required")
+    p = sub.add_parser("raw", help="send one request, print the reply and its decode")
+    p.add_argument("cmd")
+    p.add_argument("fields", nargs="*")
+    sub.add_parser("monitor", help="print every line received, with a timestamp, until Ctrl-C")
+    return ap
+
+
+def open_serial(a):
+    try:
+        import serial  # pyserial
+    except ImportError:
+        sys.exit("pyserial is missing: pip install pyserial")
+    return serial.Serial(a.port, a.baud, timeout=0.05)
+
+
+def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.sleep, start_id=None,
+         out=print, log=None):
+    ap = build_parser()
+    if "--self-test" in (sys.argv[1:] if argv is None else argv):
+        return self_test()
+    a = ap.parse_args(argv)
+    if not a.command:
+        ap.error("give a command after the port")
+    if a.command in ("ppw-clear", "wipe", "portal") and not a.yes:
+        ap.error("%s changes the ESP32's settings: add --yes" % a.command)
+    try:
+        port = open_port(a)
+    except OSError as e:      # serial.SerialException is one
+        out("error: %s" % e)
+        return 1
+    try:
+        link = Link(port, timeout=a.timeout, verbose=a.verbose, log=log, clock=clock, sleep=sleep,
+                    start_id=start_id)
+        try:
+            rc = COMMANDS[a.command](link, a, out)
+        except UsageError as e:
+            out("error: %s" % e)
+            return 2
+        except ErReply as e:
+            out("error: %s" % e)
+            return 1
+        except (LinkError, ProtocolError) as e:
+            out("error: %s" % e)
+            return 1
+        return rc or 0
+    finally:
+        close = getattr(port, "close", None)
+        if close:
+            close()
+
+
+# --------------------------------------------------------------------------
+# Test support: the shared vectors and a fake port (no pyserial needed)
+# --------------------------------------------------------------------------
+
+VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test", "vectors", "lua_link.txt")
+
+
+def unescape(field):
+    """A vector-file field (bytes) -> bytes: \\\\ \\t \\n \\r \\xHH."""
+    out = bytearray()
+    i = 0
+    while i < len(field):
+        c = field[i:i + 1]
+        if c != b"\\":
+            out += c
+            i += 1
+            continue
+        n = field[i + 1:i + 2]
+        if n == b"x":
+            out.append(int(field[i + 2:i + 4], 16))
+            i += 4
+            continue
+        esc = {b"\\": b"\\", b"t": b"\t", b"n": b"\n", b"r": b"\r"}.get(n)
+        if esc is None:
+            raise ValueError("bad escape in the vectors: %r" % field[i:i + 2])
+        out += esc
+        i += 2
+    return bytes(out)
+
+
+def load_vectors(path=VECTORS):
+    """-> list of (line number, kind, [fields as raw bytes, still escaped])."""
+    records = []
+    with open(path, "rb") as fh:
+        for no, line in enumerate(fh.read().split(b"\n"), 1):
+            if not line or line.startswith(b"#"):
+                continue
+            parts = line.split(b"\t")
+            records.append((no, parts[0].decode("ascii"), parts[1:]))
+    return records
+
+
+def _kv(s):
+    d = {}
+    for item in s.split(b";"):
+        k, _, v = item.partition(b"=")
+        d[k.decode("ascii")] = unescape(v).decode("latin-1")
+    return d
+
+
+def _refuses(fn, *args):
+    try:
+        fn(*args)
+    except ProtocolError:
+        return True
+    return False
+
+
+def check_record(kind, f):
+    """Check one vector record (fields still escaped); returns an error message or None."""
+    u = [unescape(x) for x in f]
+    if kind == "crc":
+        got = "%04X" % crc16(u[0])
+        return None if got == u[1].decode() else "crc %r: got %s" % (u[0], got)
+    if kind == "hex":
+        enc = encode_text(u[0])
+        if enc != u[1].decode():
+            return "hex %r: encoded %s" % (u[0], enc)
+        dec = decode_text(enc).encode("latin-1")
+        return None if dec == u[0] else "hex %s: decoded %r" % (enc, dec)
+    if kind == "badhex":
+        return None if _refuses(decode_text, u[0].decode("latin-1")) else "badhex %r accepted" % u[0]
+    if kind == "int":
+        try:
+            v = decode_int(u[0].decode())
+        except ProtocolError as e:
+            return "int %r refused: %s" % (u[0], e)
+        return None if v == int(u[1]) else "int %r: got %d" % (u[0], v)
+    if kind == "badint":
+        return None if _refuses(decode_int, u[0].decode("latin-1")) else "badint %r accepted" % u[0]
+    if kind == "frame":
+        line, rid, tokens = u[0], u[1].decode(), u[2].decode().split(" ")
+        try:
+            enc = encode_line(rid, tokens)
+        except ProtocolError as e:
+            return "frame %r: encode refused: %s" % (line, e)
+        if enc != line:
+            return "frame %r: encoded %r" % (line, enc)
+        try:
+            got = parse_line(line, request=tokens[0] not in ("OK", "ER"))
+        except ProtocolError as e:
+            return "frame %r: parse refused: %s" % (line, e)
+        return None if got == (rid, tokens) else "frame %r: parsed %r" % (line, got)
+    if kind == "reject":
+        return None if _refuses(parse_line, u[0]) else "reject %r accepted" % u[0]
+    if kind == "decode":
+        want = _kv(f[2])
+        try:
+            got = decode_reply(u[1].decode(), u[0])
+        except ProtocolError as e:
+            return "decode %r: refused: %s" % (u[0], e)
+        return None if got == want else "decode %r: got %r, want %r" % (u[0], got, want)
+    if kind == "baddecode":
+        return None if _refuses(decode_reply, u[1].decode(), u[0]) else "baddecode %r accepted" % u[0]
+    if kind == "x":
+        req, rep = u[0], u[1]
+        try:
+            rid, tokens = parse_line(req, request=True)
+        except ProtocolError:
+            # Only the deliberately broken requests: no reply, or ER CRC/VERSION/FORMAT.
+            if rep == b"-":
+                return None
+            try:
+                _, rt = parse_line(rep)
+            except ProtocolError as e:
+                return "x %r: reply %r refused: %s" % (req, rep, e)
+            return None if rt[:2] in (["ER", "CRC"], ["ER", "VERSION"], ["ER", "FORMAT"]) else \
+                "x %r: a broken request got %r" % (req, rep)
+        if encode_line(rid, tokens, request=True) != req:
+            return "x %r: not the encoder's output" % req
+        if rep == b"-":
+            return "x %r: a well-formed request without a reply" % req
+        try:
+            pid, _ = parse_line(rep)
+            decode_reply(tokens[0], rep)
+        except ProtocolError as e:
+            return "x %r -> %r: refused: %s" % (req, rep, e)
+        return None if pid == rid else "x %r: reply id %s" % (req, pid)
+    raise ValueError("unknown record kind %r" % kind)
+
+
+KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x")
+
+
+def check_vectors(path=VECTORS):
+    """-> ({kind: records checked}, [failure messages])."""
+    counts, failures = {}, []
+    for no, kind, f in load_vectors(path):
+        if kind not in KINDS:
+            failures.append("line %d: unknown record kind %r" % (no, kind))
+            continue
+        try:
+            err = check_record(kind, f)
+        except Exception as e:  # a crash is a failure too
+            err = "%s: %s: %r" % (kind, type(e).__name__, e)
+        counts[kind] = counts.get(kind, 0) + 1
+        if err:
+            failures.append("line %d: %s" % (no, err))
+    return counts, failures
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class FakePort:
+    """A pyserial-like port. `responder(line bytes) -> bytes or None` is called for every
+    complete line written; what it returns is what the port then delivers. An idle read()
+    advances the fake clock by 50 ms, as pyserial's timeout would."""
+
+    def __init__(self, responder, clock=None):
+        self.responder = responder
+        self.clock = clock or FakeClock()
+        self.rx = b""
+        self.written = []
+        self.pending = b""
+        self.closed = False
+
+    @property
+    def in_waiting(self):
+        return len(self.rx)
+
+    def reset_input_buffer(self):
+        self.rx = b""
+
+    def read(self, n=1):
+        if not self.rx:
+            self.clock.sleep(0.05)
+            return b""
+        data, self.rx = self.rx[:n], self.rx[n:]
+        return data
+
+    def write(self, data):
+        self.pending += data
+        while b"\n" in self.pending:
+            line, self.pending = self.pending.split(b"\n", 1)
+            self.written.append(line + b"\n")
+            r = self.responder(line + b"\n")
+            if r:
+                self.rx += r
+        return len(data)
+
+    def close(self):
+        self.closed = True
+
+
+def reply_to(req, tokens):
+    """Encode a reply with the id of request line `req`."""
+    rid, _ = parse_line(req, request=True)
+    return encode_line(rid, tokens, request=False)
+
+
+def client_checks():
+    """In-process client tests with a fake port. -> list of failure messages."""
+    failures = []
+
+    def check(cond, msg):
+        if not cond:
+            failures.append("client: " + msg)
+
+    def make(responder, start_id=0x1234, **kw):
+        port = FakePort(responder)
+        logs = []
+        link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=start_id,
+                    log=logs.append, **kw)
+        return port, link, logs
+
+    # 1. A lost reply: the same line (same id) is sent again.
+    n = [0]
+
+    def lose_first(req):
+        n[0] += 1
+        return None if n[0] == 1 else reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"])
+    port, link, _ = make(lose_first)
+    t0 = port.clock()
+    d = link.call(["HELLO"])
+    check(d["fw"] == "1.0.0", "retry: wrong decode %r" % d)
+    check(len(port.written) == 2 and port.written[0] == port.written[1], "retry: not the same line twice")
+    check(port.written[0].startswith(b"TS1 1234 HELLO*"), "retry: id %r" % port.written[0])
+    check(port.clock() - t0 >= 1.0, "retry: re-sent before the 1 s timeout")
+
+    # 2. Never a reply: 3 tries, then LinkError.
+    port, link, _ = make(lambda req: None)
+    try:
+        link.call(["HELLO"])
+        check(False, "no reply: no error")
+    except LinkError:
+        pass
+    check(len(port.written) == 3, "no reply: %d sends, want 3" % len(port.written))
+
+    # 3. Stale bytes before the first request are drained; noise, a foreign id, an echo of
+    #    the request and CR line ends are ignored.
+    def noisy(req):
+        rid, _ = parse_line(req, request=True)
+        other = encode_line("%04X" % ((int(rid, 16) + 7) & 0xFFFF), ["OK", "1", "9.9.9", "XIAO", "5"])
+        return (b"\r\nrst:0x1 boot\r\n\x00\xff" + b"\n" + other + req
+                + reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"]).replace(b"\n", b"\r"))
+    port, link, logs = make(noisy, verbose=True)
+    port.rx = encode_line("1234", ["OK", "1", "STALE", "XIAO", "5"])
+    d = link.call(["HELLO"])
+    check(d["fw"] == "1.0.0", "noise: decoded %r" % d)
+    check(len(port.written) == 1, "noise: re-sent")
+    check(not any("STALE" in s for s in logs), "drain: stale bytes were read")
+
+    # 4. ER WAIT / ER RATE: wait, then re-send the same line.
+    seq = [["ER", "WAIT"], ["ER", "RATE"], ["OK"]]
+
+    def busy(req):
+        return reply_to(req, seq.pop(0))
+    port, link, _ = make(busy)
+    t0 = port.clock()
+    link.call(["FORGET", "1", "63616665"])
+    check(len(port.written) == 3 and len(set(port.written)) == 1, "WAIT/RATE: not the same line re-sent")
+    check(port.clock() - t0 >= 1.5, "WAIT/RATE: waited only %.2f s" % (port.clock() - t0))
+
+    # ...but not forever.
+    port, link, _ = make(lambda req: reply_to(req, ["ER", "RATE"]))
+    try:
+        link.call(["HELLO"])
+        check(False, "endless RATE: no error")
+    except ErReply as e:
+        check(e.err == "RATE", "endless RATE: %s" % e)
+    check(len(port.written) == 1 + Link.MAX_BACKOFFS, "endless RATE: %d sends" % len(port.written))
+
+    # 5. Ids count up and wrap FFFF -> 0001.
+    port, link, _ = make(lambda req: reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"]), start_id=0xFFFE)
+    for _ in range(3):
+        link.call(["HELLO"])
+    ids = [w[4:8] for w in port.written]
+    check(ids == [b"FFFE", b"FFFF", b"0001"], "id wrap: %r" % ids)
+
+    # 6. -v never shows a password, but shows the rest of the line.
+    pw = b"sup3rsecret!"
+    port, link, logs = make(lambda req: reply_to(req, ["OK", "ADDED", "3"]), verbose=True)
+    link.call(["ADD", encode_text(b"lab"), encode_text(pw)])
+    port2, link2, logs2 = make(lambda req: reply_to(req, ["OK"]), verbose=True)
+    link2.call(["PPWSET", encode_text(pw)])
+    text = "\n".join(logs + logs2)
+    check(encode_text(pw) not in text and pw.decode() not in text, "-v: password shown")
+    check("> TS1 1234 ADD 6C6162 <hidden>*" in text, "-v: ADD line not shown hidden: %r" % logs)
+    check("> TS1 1234 PPWSET <hidden>*" in text, "-v: PPWSET line not shown hidden: %r" % logs2)
+    return failures
+
+
+def self_test():
+    counts, failures = check_vectors()
+    failures += client_checks()
+    for f in failures:
+        print("FAIL:", f)
+    print("vectors: " + ", ".join("%s %d" % kv for kv in sorted(counts.items())))
+    if failures:
+        print("self-test FAILED (%d)" % len(failures))
+        return 1
+    print("self-test OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
