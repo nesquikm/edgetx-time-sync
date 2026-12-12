@@ -5,10 +5,10 @@
 // radio's power button. The firmware counts boots that end within a short
 // "quick" window; after `threshold` quick boots in a row it opens the portal.
 //
-// Persistence (NVS) is the caller's job; this class is pure logic:
-//   const BootPlan p = trig.planBoot(kind, loadCount());  saveCount(p.countToStore);
+// The firmware's boot flow, with storage behind BootStore (NVS on the ESP32):
+//   const BootPlan p = beginBoot(store, trig, resetKindFromEspReason(esp_reset_reason()));
 //   ... BOOT-button window ...
-//   saveCount(0);  // the boot is no longer quick: do this BEFORE any RF activity
+//   endQuickWindow(store);  // the boot is no longer quick: BEFORE any RF activity
 //   if (p.openPortal || button) openPortal();
 #pragma once
 
@@ -18,6 +18,32 @@ namespace tsync {
 
 // Why the chip reset, reduced to what matters here.
 enum class ResetKind : uint8_t { PowerOn, Brownout, Software, Watchdog, Panic, Other };
+
+// ESP-IDF esp_reset_reason_t values (esp_system.h, IDF 4.4), mirrored here so
+// the mapping is testable; main.cpp static_asserts that they match.
+namespace esp_reason {
+constexpr int kUnknown = 0, kPowerOn = 1, kExternal = 2, kSoftware = 3, kPanic = 4, kIntWdt = 5, kTaskWdt = 6,
+              kWdt = 7, kDeepSleep = 8, kBrownout = 9, kSdio = 10;
+}
+
+inline ResetKind resetKindFromEspReason(int why) {
+  switch (why) {
+    case esp_reason::kPowerOn:
+      return ResetKind::PowerOn;
+    case esp_reason::kBrownout:
+      return ResetKind::Brownout;
+    case esp_reason::kSoftware:
+      return ResetKind::Software;
+    case esp_reason::kIntWdt:
+    case esp_reason::kTaskWdt:
+    case esp_reason::kWdt:
+      return ResetKind::Watchdog;
+    case esp_reason::kPanic:
+      return ResetKind::Panic;
+    default:
+      return ResetKind::Other;
+  }
+}
 
 // A power-on reset counts as a power-up. So does a brownout: switching the
 // port power off and on may not collapse the rail fully. Crashes, watchdogs
@@ -55,5 +81,26 @@ class PowerCycleTrigger {
  private:
   uint8_t threshold_;
 };
+
+// Where the quick-boot count lives between boots.
+class BootStore {
+ public:
+  virtual ~BootStore() = default;
+  virtual uint8_t loadCount() = 0;
+  virtual void saveCount(uint8_t n) = 0;
+};
+
+// At reset: plan this boot and store its count at once.
+inline BootPlan beginBoot(BootStore& store, const PowerCycleTrigger& trig, ResetKind why) {
+  const BootPlan p = trig.planBoot(why, store.loadCount());
+  store.saveCount(p.countToStore);
+  return p;
+}
+
+// When the quick window is over (before any RF activity): this boot no longer
+// counts as quick. Writes only if needed, to spare the flash.
+inline void endQuickWindow(BootStore& store) {
+  if (store.loadCount() != 0) store.saveCount(0);
+}
 
 }  // namespace tsync

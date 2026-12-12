@@ -1,6 +1,9 @@
 #include <unity.h>
 
+#include <initializer_list>
+
 #include "civil_time.h"
+#include "button.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
 
@@ -77,18 +80,74 @@ static void test_power_cycle_trigger() {
   TEST_ASSERT_FALSE(one.shouldOpenPortal(one.onBoot(0)));
 }
 
-// The boot sequence as main.cpp runs it: planBoot() at reset and its count
-// stored at once; if the boot survives the BOOT-button window (i.e. it gets
-// as far as Wi-Fi), the count is cleared before any RF activity.
-struct FakeNvs {
+// The boot sequence as main.cpp runs it, through the same library calls:
+// beginBoot() at reset; if the boot survives the BOOT-button window (i.e. it
+// gets as far as Wi-Fi), endQuickWindow() before any RF activity.
+struct FakeNvs : BootStore {
   uint8_t boots = 0;
+  int writes = 0;
+  uint8_t loadCount() override { return boots; }
+  void saveCount(uint8_t n) override {
+    boots = n;
+    ++writes;
+  }
 };
 
 static bool boot(FakeNvs& nvs, const PowerCycleTrigger& trig, ResetKind why, bool reachesWifi) {
-  const BootPlan p = trig.planBoot(why, nvs.boots);
-  nvs.boots = p.countToStore;
-  if (reachesWifi) nvs.boots = 0;
+  const BootPlan p = beginBoot(nvs, trig, why);
+  if (reachesWifi) endQuickWindow(nvs);
   return p.openPortal;
+}
+
+static void test_reset_kind_from_esp_reason() {
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kPowerOn) == ResetKind::PowerOn);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kBrownout) == ResetKind::Brownout);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kSoftware) == ResetKind::Software);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kPanic) == ResetKind::Panic);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kIntWdt) == ResetKind::Watchdog);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kTaskWdt) == ResetKind::Watchdog);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kWdt) == ResetKind::Watchdog);
+  // The pin reset (RESET button / EN) and deep-sleep wake-ups aren't power-ups.
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kExternal) == ResetKind::Other);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kDeepSleep) == ResetKind::Other);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kUnknown) == ResetKind::Other);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kSdio) == ResetKind::Other);
+  TEST_ASSERT_TRUE(resetKindFromEspReason(99) == ResetKind::Other);
+}
+
+static void test_end_quick_window_spares_the_flash() {
+  FakeNvs nvs;
+  endQuickWindow(nvs);
+  TEST_ASSERT_EQUAL(0, nvs.writes);  // already 0: no write
+  nvs.boots = 2;
+  endQuickWindow(nvs);
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  TEST_ASSERT_EQUAL(1, nvs.writes);
+}
+
+// The BOOT button: held 100 ms, sampled every 10 ms. A single LOW sample (a
+// glitch or contact bounce) must never count, whatever the timestamp parity.
+static void test_debounce_ignores_a_glitch_at_any_time() {
+  for (uint32_t t0 : {0u, 1u, 1000u, 1001u, 4294967290u, 4294967295u}) {
+    ButtonDebouncer d(100);
+    TEST_ASSERT_FALSE(d.update(true, t0));
+    TEST_ASSERT_FALSE(d.update(false, t0 + 10));
+    for (uint32_t k = 2; k < 40; ++k) TEST_ASSERT_FALSE(d.update(false, t0 + 10 * k));
+  }
+}
+
+static void test_debounce_needs_100_ms_held() {
+  for (uint32_t t0 : {0u, 7u, 1000u, 1001u, 4294967200u}) {  // the last one wraps
+    ButtonDebouncer d(100);
+    uint32_t t = t0;
+    for (int k = 0; k < 10; ++k, t += 10) TEST_ASSERT_FALSE(d.update(true, t));  // 0..90 ms
+    TEST_ASSERT_TRUE(d.update(true, t));                                        // 100 ms
+    // Released and pressed again: the 100 ms start over.
+    TEST_ASSERT_FALSE(d.update(false, t + 10));
+    TEST_ASSERT_FALSE(d.update(true, t + 20));
+    TEST_ASSERT_FALSE(d.update(true, t + 110));
+    TEST_ASSERT_TRUE(d.update(true, t + 120));
+  }
 }
 
 static void test_reset_reason_classification() {
@@ -149,6 +208,10 @@ int main(int, char**) {
   RUN_TEST(test_year_window);
   RUN_TEST(test_power_cycle_trigger);
   RUN_TEST(test_reset_reason_classification);
+  RUN_TEST(test_reset_kind_from_esp_reason);
+  RUN_TEST(test_end_quick_window_spares_the_flash);
+  RUN_TEST(test_debounce_ignores_a_glitch_at_any_time);
+  RUN_TEST(test_debounce_needs_100_ms_held);
   RUN_TEST(test_three_quick_power_ups_open_the_portal_once);
   RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
   RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
