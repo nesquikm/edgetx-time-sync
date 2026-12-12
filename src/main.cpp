@@ -174,7 +174,7 @@ void crsfPinToRx() {
 }
 
 // Sends one frame in the gap after a radio frame, then releases the line.
-void crsfSend(const uint8_t* frame, size_t len) {
+void crsfSend(const uint8_t* frame, size_t len, uint32_t baud) {
   crsfPinToTx();
   RadioSerial.write(frame, len);
   RadioSerial.flush();
@@ -182,9 +182,10 @@ void crsfSend(const uint8_t* frame, size_t len) {
   // the TX-idle flag, which can lag the line on the C3; the echo cannot: the
   // UART hands RX bytes over only after their stop bit plus ~2 idle symbols.
   // So hold the line until the whole echo is in (~0.4 ms at 400k), with a
-  // timeout in case it never comes.
+  // timeout derived from the baud in case it never comes.
+  const uint32_t waitUs = tsync::crsfEchoWaitUs(len, baud);
   const uint32_t t0 = micros();
-  while (RadioSerial.available() < static_cast<int>(len) && micros() - t0 < 3000) {
+  while (RadioSerial.available() < static_cast<int>(len) && micros() - t0 < waitUs) {
   }
   crsfPinToRx();
   while (RadioSerial.available() > 0) RadioSerial.read();  // drop the echo
@@ -214,7 +215,7 @@ void crsfTask(void*) {
         const UtcTime t = nowUtc();
         if (tsync::decideStatus(g_clockSynced, t) == FixStatus::Active &&
             tsync::buildCrsfGpsTime(frame, sizeof frame, t) == sizeof frame) {
-          crsfSend(frame, sizeof frame);
+          crsfSend(frame, sizeof frame, responder.baud());
           responder.onSent(now);
         }
         break;

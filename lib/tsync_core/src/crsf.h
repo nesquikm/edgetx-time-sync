@@ -21,6 +21,16 @@ constexpr uint8_t kCrsfTypeGpsTime = 0x03;
 constexpr size_t kCrsfGpsTimeFrameLen = 13;   // addr, len, type, 9 payload, crc
 constexpr size_t kCrsfMaxFrameLen = 64;
 
+// How long to wait for the echo of our own `len`-byte frame at `baud` (8N1,
+// 10 bits a byte), counted from when the UART reports TX done: the whole
+// frame, plus the 2-symbol RX timeout after which the UART hands bytes over,
+// plus a byte of slack, plus 300 us for task and polling latency. Before
+// this, the wait was a flat 3 ms whatever the baud: at 400k, ~4x longer
+// than needed to hold the line when no echo comes.
+constexpr uint32_t crsfEchoWaitUs(size_t len, uint32_t baud) {
+  return baud == 0 ? 0 : static_cast<uint32_t>((static_cast<uint64_t>(len) + 3) * 10 * 1000000 / baud) + 300;
+}
+
 // CRC-8, polynomial 0xD5 (x^8+x^7+x^6+x^4+x^2+1), init 0, no reflection,
 // no final XOR, as used by CRSF over the type byte and payload.
 uint8_t crsfCrc8(const uint8_t* data, size_t len);
