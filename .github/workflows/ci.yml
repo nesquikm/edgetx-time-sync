@@ -26,6 +26,8 @@ jobs:
         run: pip install "platformio==$PIO_VERSION"
       - name: NMEA checker self-test
         run: python3 tools/check_nmea.py --self-test
+      - name: lib/tsync_core compiles as C++11 (the firmware's standard)
+        run: tools/check_cxx11.sh
       - name: Unit tests (native)
         run: pio test -e native
       - name: Build all boards
