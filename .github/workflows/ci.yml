@@ -26,6 +26,24 @@ jobs:
         run: pip install "platformio==$PIO_VERSION"
       - name: NMEA checker self-test
         run: python3 tools/check_nmea.py --self-test
+      - name: Lua link host tool (shared vectors, unit tests)
+        run: |
+          python3 tools/lua_link.py --self-test
+          python3 -m unittest discover -s test/python -v
+      - name: Bench NMEA sender self-test
+        run: python3 tools/send_nmea.py --self-test
+      # EdgeTX runs Lua 5.3 built with LUA_32BITS; the radio tool is tested on the same build.
+      - name: Radio Lua tool tests (Lua 5.3.6, LUA_32BITS)
+        env:
+          LUA_SHA256: fc5fd69bb8736323f026672b1b7235da613d7177e72558893a0bdcd320466d60
+        run: |
+          mkdir -p "$RUNNER_TEMP/lua" && cd "$RUNNER_TEMP/lua"
+          curl -fsSLo lua.tar.gz https://www.lua.org/ftp/lua-5.3.6.tar.gz
+          echo "$LUA_SHA256  lua.tar.gz" | sha256sum -c -
+          tar xzf lua.tar.gz
+          make -C lua-5.3.6 posix MYCFLAGS=-DLUA_32BITS
+          cd "$GITHUB_WORKSPACE"
+          LUA="$RUNNER_TEMP/lua/lua-5.3.6/src/lua" test/lua/run.sh
       - name: lib/tsync_core compiles as C++11 (the firmware's standard)
         run: tools/check_cxx11.sh
       - name: Unit tests (native)
