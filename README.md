@@ -203,7 +203,8 @@ Pick either option, or both (and with the [Lua link](#optional-manage-it-from-th
 radio's TimeSync tool edits the same portal list):
 
 **A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
-5 minutes without use, and after 10 minutes in any case. Connect to it with a phone, choose *Configure WiFi*, pick
+5 minutes without use, and after 10 minutes in any case (a client that stalls a request can delay that by at most 30 s more: a watchdog then
+switches Wi-Fi off and restarts). Connect to it with a phone, choose *Configure WiFi*, pick
 your network and enter its password. The portal keeps **up to 5 networks** in the ESP32's flash. When the portal
 closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as after any power-up (the restart
 doesn't count towards the three quick power-ups).
@@ -223,7 +224,9 @@ makes an image private (`tools/merge_bin.sh`).
 up to 20 s while the access point stays up. Only a successful join saves it; a failed one saves nothing, and the
 portal keeps running: try again. Saving a network that is already in the list changes its password and keeps its
 place. A **new network goes to the bottom** of the list. When the list is full (5), a new one is **refused**: forget
-one first. Nothing is ever pushed out to make room.
+one first. Nothing is ever pushed out to make room. During an open first setup the portal only adds: a network
+already in the list is not changed (and with a full list nothing can be saved there; set the portal password or
+forget a network with the TimeSync tool, or use the BOOT reset).
 
 **Saved networks page** (menu button *Saved networks*): first, read-only, the networks built in from `secrets.h`
 (tried first); below them the portal's networks in priority order, each with **Up**, **Down** and **Forget**, plus
@@ -570,7 +573,8 @@ against `check_nmea.py`.)
 | Joins the "wrong" network | Networks are tried in priority order, not by signal: `secrets.h` in file order, then the portal's (order on *Saved networks*, Up/Down) |
 | Portal says "The list is full" | Five networks saved: forget one on *Saved networks* first |
 | Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](#forgot-the-portal-password)); erases the portal's networks too |
-| `[portal] the stored setup password is unreadable or invalid: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
+| `[portal] the stored setup password is unreadable, invalid or lost: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
+| `saved network list has an unknown (newer) format` | Written by a newer firmware: kept, but not used; *Forget all* (or the BOOT reset) clears it |
 | Can't open the portal in the radio | With the Lua link: the TimeSync tool's *Open setup portal*. Otherwise toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure AUX1's TX is **not** wired to the ESP32, and that AUX2's TX reaches it only through the Schottky (either would keep the ESP32 powered: with AUX1 power off and AUX2 = LUA, plugging in the AUX2 pigtail must not lift its 3V3); SuperMini: try each OFF for 5 s; otherwise use BOOT on the bench |
 | TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX** (not CS: swap the two if unsure), AUX2 **TX** → 1 kΩ → diode → GPIO20, diode band towards the radio (diode test: [electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)); not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
 | TimeSync tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
