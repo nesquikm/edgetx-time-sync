@@ -23,6 +23,7 @@
 #include "crsf.h"
 #include "civil_time.h"
 #include "nmea.h"
+#include "button.h"
 #include "power_cycle_trigger.h"
 #include "sync_policy.h"
 #include "wifi_sync.h"
@@ -123,14 +124,13 @@ void ledTask(void*) {
 // ------------------------------------------------------------- NMEA task --
 #if !defined(TSYNC_MODE_CRSF)
 void nmeaTask(void*) {
-  char buf[tsync::kNmeaMaxSentence];
+  char buf[tsync::kNmeaPairMax];
   TickType_t last = xTaskGetTickCount();
   for (;;) {
-    const UtcTime t = nowUtc();
-    const FixStatus st = tsync::decideStatus(g_clockSynced, t);
-    size_t n = tsync::buildGga(buf, sizeof buf, t);
-    if (n) RadioSerial.write(reinterpret_cast<const uint8_t*>(buf), n);
-    n = tsync::buildRmc(buf, sizeof buf, t, st);
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    const size_t n = tsync::buildNmeaPair(buf, sizeof buf, static_cast<int64_t>(tv.tv_sec),
+                                          static_cast<uint32_t>(tv.tv_usec), g_clockSynced);
     if (n) RadioSerial.write(reinterpret_cast<const uint8_t*>(buf), n);
     vTaskDelayUntil(&last, pdMS_TO_TICKS(TSYNC_NMEA_PERIOD_MS));
   }
@@ -183,36 +183,36 @@ void crsfSend(const uint8_t* frame, size_t len) {
 }
 
 void crsfTask(void*) {
-  tsync::CrsfFrameScanner scanner;
-  tsync::CrsfBaudHunter hunter(TSYNC_CRSF_BAUD, TSYNC_CRSF_BAUD_ALT, TSYNC_CRSF_BAUD_SWITCH_MS);
+  tsync::CrsfResponder responder(TSYNC_CRSF_BAUD, TSYNC_CRSF_BAUD_ALT, TSYNC_CRSF_BAUD_SWITCH_MS,
+                                 TSYNC_CRSF_PERIOD_MS);
   uint8_t frame[tsync::kCrsfGpsTimeFrameLen];
-  uint32_t lastSentMs = 0;
-  hunter.start(millis());
+  responder.start(millis());
   for (;;) {
-    bool frameEnded = false;  // the LAST byte read ended a valid frame
     while (RadioSerial.available() > 0) {
-      const auto r = scanner.feed(static_cast<uint8_t>(RadioSerial.read()));
-      frameEnded = r == tsync::CrsfFrameScanner::Result::FrameOk;
-      if (frameEnded && hunter.onValidFrame(millis())) LOG("[crsf] radio frames at %lu baud\n", static_cast<unsigned long>(hunter.baud()));
+      if (responder.onByte(static_cast<uint8_t>(RadioSerial.read()), millis())) {
+        LOG("[crsf] radio frames at %lu baud\n", static_cast<unsigned long>(responder.baud()));
+      }
     }
     const uint32_t now = millis();
-    if (hunter.poll(now)) {
-      RadioSerial.updateBaudRate(hunter.baud());
-      scanner.reset();
-      LOG("[crsf] no valid frame, trying %lu baud\n", static_cast<unsigned long>(hunter.baud()));
-      continue;
-    }
-    // Never answer while Wi-Fi is busy: the Wi-Fi tasks may then delay this
-    // one past the gap between radio frames.
-    if (frameEnded && RadioSerial.available() == 0 && !g_sync.radioActive() &&
-        now - lastSentMs >= TSYNC_CRSF_PERIOD_MS) {
-      const UtcTime t = nowUtc();
-      if (tsync::decideStatus(g_clockSynced, t) == FixStatus::Active &&
-          tsync::buildCrsfGpsTime(frame, sizeof frame, t) == sizeof frame) {
-        crsfSend(frame, sizeof frame);
-        scanner.reset();
-        lastSentMs = now;
+    // Never answer while Wi-Fi is busy (a sync or the setup portal): the
+    // Wi-Fi tasks may then delay this one past the gap between radio frames.
+    const bool mayTransmit = !g_sync.radioActive() && !g_portalRunning;
+    switch (responder.poll(now, RadioSerial.available() == 0, mayTransmit)) {
+      case tsync::CrsfResponder::Action::SwitchBaud:
+        RadioSerial.updateBaudRate(responder.baud());
+        LOG("[crsf] no valid frame, trying %lu baud\n", static_cast<unsigned long>(responder.baud()));
+        break;
+      case tsync::CrsfResponder::Action::Send: {
+        const UtcTime t = nowUtc();
+        if (tsync::decideStatus(g_clockSynced, t) == FixStatus::Active &&
+            tsync::buildCrsfGpsTime(frame, sizeof frame, t) == sizeof frame) {
+          crsfSend(frame, sizeof frame);
+          responder.onSent(now);
+        }
+        break;
       }
+      case tsync::CrsfResponder::Action::None:
+        break;
     }
     vTaskDelay(1);
   }
@@ -305,11 +305,12 @@ void EspSyncHal::joinBest(uint32_t budgetMs) { g_wifiMulti.run(budgetMs); }
 void EspSyncHal::startNtp() {
   setTxPower();
   LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
-  tcpip_callback(sntpStartInLwip, nullptr);
+  if (tcpip_callback(sntpStartInLwip, nullptr) != ERR_OK) LOG("[ntp] could not start SNTP\n");
 }
 
 void EspSyncHal::radioOff() {
-  tcpip_callback(sntpStopInLwip, nullptr);  // queued before the netif goes down
+  // Queued before the netif goes down.
+  if (tcpip_callback(sntpStopInLwip, nullptr) != ERR_OK) LOG("[ntp] could not stop SNTP\n");
   wifiOff();
 }
 
@@ -348,56 +349,48 @@ void EspSyncHal::onEvent(SyncEvent e) {
 }
 
 // ------------------------------------------------------------ setup portal --
-tsync::ResetKind resetKind(esp_reset_reason_t why) {
-  switch (why) {
-    case ESP_RST_POWERON:
-      return tsync::ResetKind::PowerOn;
-    case ESP_RST_BROWNOUT:
-      return tsync::ResetKind::Brownout;
-    case ESP_RST_SW:
-      return tsync::ResetKind::Software;
-    case ESP_RST_INT_WDT:
-    case ESP_RST_TASK_WDT:
-    case ESP_RST_WDT:
-      return tsync::ResetKind::Watchdog;
-    case ESP_RST_PANIC:
-      return tsync::ResetKind::Panic;
-    default:
-      return tsync::ResetKind::Other;
-  }
-}
+// The reset-reason mapping lives in lib/tsync_core (tested); make sure its
+// mirror of the IDF values is right.
+static_assert(ESP_RST_POWERON == tsync::esp_reason::kPowerOn && ESP_RST_SW == tsync::esp_reason::kSoftware &&
+                  ESP_RST_PANIC == tsync::esp_reason::kPanic && ESP_RST_INT_WDT == tsync::esp_reason::kIntWdt &&
+                  ESP_RST_TASK_WDT == tsync::esp_reason::kTaskWdt && ESP_RST_WDT == tsync::esp_reason::kWdt &&
+                  ESP_RST_BROWNOUT == tsync::esp_reason::kBrownout,
+              "esp_reset_reason_t values changed: update tsync::esp_reason");
 
-// Returns true if the user asked for the portal: BOOT pressed during the
-// first TSYNC_BOOT_BUTTON_WINDOW_MS after power-up (not held AT power-up:
-// GPIO9 is a strapping pin and holding it at reset enters the ROM
-// bootloader), or TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row.
+// The quick-boot counter in NVS.
+class PrefsBootStore : public tsync::BootStore {
+ public:
+  explicit PrefsBootStore(Preferences& prefs) : prefs_(prefs) {}
+  uint8_t loadCount() override { return prefs_.getUChar("boots", 0); }
+  void saveCount(uint8_t n) override { prefs_.putUChar("boots", n); }
+
+ private:
+  Preferences& prefs_;
+};
+
+// Returns true if the user asked for the portal: BOOT pressed (held 100 ms)
+// during the first TSYNC_BOOT_BUTTON_WINDOW_MS after power-up (not held AT
+// power-up: GPIO9 is a strapping pin and holding it at reset enters the ROM
+// bootloader), or TSYNC_PORTAL_POWER_CYCLES quick power cycles in a row (see
+// tsync::beginBoot). A brownout LOOP caused by Wi-Fi current can't open the
+// portal: the caller ends the quick window right after this function, before
+// the first RF activity, so only boots that end before Wi-Fi starts add up.
 // The NMEA/CRSF output already runs in its own task, so waiting here is fine.
-bool portalRequested(Preferences& prefs) {
+bool portalRequested(tsync::BootStore& store) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
-  // Count power-ups (see tsync::countsAsPowerUp). A brownout LOOP caused by
-  // Wi-Fi current can't open the portal: the caller clears the counter right
-  // after this function, before the first RF activity, so only boots that end
-  // before Wi-Fi ever starts can add up.
   const esp_reset_reason_t why = esp_reset_reason();
-  const uint8_t stored = prefs.getUChar("boots", 0);
-  const tsync::BootPlan plan = trig.planBoot(resetKind(why), stored);
-  prefs.putUChar("boots", plan.countToStore);
+  const tsync::BootPlan plan = tsync::beginBoot(store, trig, tsync::resetKindFromEspReason(why));
   const bool cycles = plan.openPortal;
 
   bool button = false;
   if (!cycles) {
     g_ledManual = true;
     pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
-    uint32_t heldSince = 0;
+    tsync::ButtonDebouncer debounce(100);
     const uint32_t start = millis();
     while (!button && millis() - start < TSYNC_BOOT_BUTTON_WINDOW_MS) {
       const uint32_t now = millis();
-      if (digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW) {
-        if (heldSince == 0) heldSince = now | 1;
-        button = now - heldSince >= 100;  // debounce: held 100 ms
-      } else {
-        heldSince = 0;
-      }
+      button = debounce.update(digitalRead(TSYNC_BOOT_BUTTON_PIN) == LOW, now);
 #if TSYNC_LED_PIN >= 0
       ledWrite((now / 60) % 2);  // flicker: "press BOOT now for the portal"
 #endif
@@ -413,8 +406,9 @@ bool portalRequested(Preferences& prefs) {
   return button || cycles;
 }
 
-void clearQuickBootCounter(Preferences& prefs) {
-  if (prefs.getUChar("boots", 0) != 0) prefs.putUChar("boots", 0);
+bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
+  return memcmp(a.sta.ssid, b.sta.ssid, sizeof a.sta.ssid) == 0 &&
+         memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
 }
 
 void runPortal() {
@@ -425,7 +419,16 @@ void runPortal() {
   // (mode changes inside WiFiManager may reset it).
   WiFi.mode(WIFI_AP_STA);
   setTxPower();
+  // WiFiManager writes new credentials to flash BEFORE it knows whether they
+  // work, over the single saved network. Keep the old one to put it back if
+  // the portal closes without a successful join.
+  wifi_config_t before;
+  const bool haveBefore = esp_wifi_get_config(WIFI_IF_STA, &before) == ESP_OK;
+  // A failed join must not keep retrying (and hopping channels) under the AP.
+  WiFi.setAutoReconnect(false);
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
+  wm.setConnectTimeout(20);      // default 0 = a 60 s wait with the portal frozen
+  wm.setSaveConnectTimeout(20);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TX16S Time Sync");
 #ifdef TSYNC_PORTAL_PASSWORD
@@ -434,13 +437,26 @@ void runPortal() {
   wm.startConfigPortal(TSYNC_PORTAL_SSID);
 #endif
   setTxPower();
+  bool joined = false;
   while (wm.getConfigPortalActive()) {
-    if (wm.process()) break;  // true once credentials were saved and joined
+    if (wm.process()) {  // true once credentials were saved and joined
+      joined = true;
+      break;
+    }
     delay(10);
   }
   // Every exit above (timeout, Exit button, save) has already shut the portal
-  // down; a second shutdown would dereference its freed web server.
+  // down; a second shutdown would call into its web server, already reset to null.
   if (wm.getConfigPortalActive()) wm.stopConfigPortal();
+  if (!joined && haveBefore) {
+    wifi_config_t now;
+    if (esp_wifi_get_config(WIFI_IF_STA, &now) == ESP_OK && !sameStation(now, before)) {
+      WiFi.disconnect(false, false);
+      LOG("[portal] no successful join: previous network restored\n");
+      if (esp_wifi_set_config(WIFI_IF_STA, &before) != ESP_OK) LOG("[portal] restore failed\n");
+    }
+  }
+  WiFi.setAutoReconnect(true);
   g_portalRunning = false;
   wifiOff();
   LOG("[portal] closed\n");
@@ -450,6 +466,9 @@ void runPortal() {
 
 void setup() {
   Serial.begin(115200);
+  // Never block on the USB log: with a host attached but not reading, a
+  // write could otherwise stall the NMEA/CRSF task for 100+ ms.
+  Serial.setTxTimeoutMs(0);
 #if TSYNC_LED_PIN >= 0
   pinMode(TSYNC_LED_PIN, OUTPUT);
   ledWrite(false);
@@ -478,8 +497,9 @@ void setup() {
 
   Preferences prefs;
   prefs.begin("tsync", false);
-  const bool portal = portalRequested(prefs);
-  clearQuickBootCounter(prefs);  // from here on, this boot is no longer "quick"
+  PrefsBootStore store(prefs);
+  const bool portal = portalRequested(store);
+  tsync::endQuickWindow(store);  // from here on, this boot is no longer "quick"
   prefs.end();
 
   LOG("\n[tsync] mode %s, TX pin %d\n",
@@ -492,7 +512,9 @@ void setup() {
 
   if (portal) runPortal();
 
-  WiFi.persistent(false);  // normal operation must not rewrite flash
+  // Normal operation doesn't save Wi-Fi credentials (the driver may still
+  // write its own PHY calibration data to NVS on the first radio start).
+  WiFi.persistent(false);
   loadNetworks();
   if (g_networkCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
   g_sync.begin(g_networkCount > 0);
