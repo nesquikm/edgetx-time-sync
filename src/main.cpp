@@ -67,7 +67,7 @@ HardwareSerial& RadioSerial = Serial1;
 class EspSyncHal : public tsync::SyncHal {
  public:
   uint32_t nowMs() override { return millis(); }
-  void radioOn() override;
+  bool radioOn() override;
   void joinBest(uint32_t budgetMs) override;
   bool connected() override { return WiFi.status() == WL_CONNECTED; }
   void startNtp() override;
@@ -250,8 +250,22 @@ void sntpStopInLwip(void*) {
 }
 
 // ------------------------------------------------------------------ Wi-Fi --
-void setTxPower() {
-  if (!WiFi.setTxPower(TSYNC_WIFI_TX_POWER)) LOG("[wifi] could not set TX power\n");
+// Caps the transmit power; false if that failed. The driver must have
+// started first: WiFi.mode() returns before it has (STA_STARTED_BIT /
+// AP_STARTED_BIT come from its start event), and until then setTxPower()
+// refuses. Without the wait, the cap failed and the next scan or join ran at
+// the default ~20 dBm.
+bool capTxPower(int startedBits) {
+  // Waits for all the bits, but on a timeout returns those that are set.
+  if ((WiFi.waitStatusBits(startedBits, 1000) & startedBits) != startedBits) {
+    LOG("[wifi] driver did not start\n");
+    return false;
+  }
+  if (!WiFi.setTxPower(TSYNC_WIFI_TX_POWER)) {
+    LOG("[wifi] could not set TX power\n");
+    return false;
+  }
+  return true;
 }
 
 void wifiOff() {
@@ -299,10 +313,7 @@ void loadNetworks() {
   if (g_networkCount == 0) wifiOff();
 }
 
-void EspSyncHal::radioOn() {
-  WiFi.mode(WIFI_STA);
-  setTxPower();
-}
+bool EspSyncHal::radioOn() { return WiFi.mode(WIFI_STA) && capTxPower(STA_STARTED_BIT); }
 
 // WiFiMulti.run() scans once, starts joining the strongest known network and
 // waits up to the budget. It may return early (e.g. "SSID not found") while
@@ -312,7 +323,7 @@ void EspSyncHal::radioOn() {
 void EspSyncHal::joinBest(uint32_t budgetMs) { g_wifiMulti.run(budgetMs); }
 
 void EspSyncHal::startNtp() {
-  setTxPower();
+  capTxPower(STA_STARTED_BIT);  // again, in case the join changed it; just logged if it fails
   LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
   if (tcpip_callback(sntpStartInLwip, nullptr) != ERR_OK) LOG("[ntp] could not start SNTP\n");
 }
@@ -327,6 +338,9 @@ void EspSyncHal::onEvent(SyncEvent e) {
   switch (e) {
     case SyncEvent::AttemptStarted:
       LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
+      break;
+    case SyncEvent::RadioFailed:
+      LOG("[wifi] radio not started at the capped TX power: attempt skipped\n");
       break;
     case SyncEvent::Connected:
       break;  // logged by startNtp()
@@ -481,17 +495,23 @@ bool sameStation(const wifi_config_t& a, const wifi_config_t& b) {
          memcmp(a.sta.password, b.sta.password, sizeof a.sta.password) == 0;
 }
 
-// Returns only if the guard refuses to open the portal. Once the AP has
-// started, it ends in a reboot (see the end).
+// Returns only if the portal never started (the guard refused, or the TX
+// power cap failed). Once WiFiManager has run, it ends in a reboot (see the
+// end).
 void runPortal() {
   if (!portalGuardHolds()) return;
   g_portalRunning = true;
   LOG("[portal] AP \"%s\", closes after %u s without activity\n", TSYNC_PORTAL_SSID, TSYNC_PORTAL_TIMEOUT_S);
   WiFiManager wm;
   // Start the radio at low power before the AP comes up, and again after
-  // (mode changes inside WiFiManager may reset it).
-  WiFi.mode(WIFI_AP_STA);
-  setTxPower();
+  // (mode changes inside WiFiManager may reset it). No portal at full power:
+  // if the cap fails now, give up before the AP starts.
+  if (!WiFi.mode(WIFI_AP_STA) || !capTxPower(STA_STARTED_BIT | AP_STARTED_BIT)) {
+    LOG("[portal] not opened: the TX power cap failed\n");
+    wifiOff();
+    g_portalRunning = false;
+    return;
+  }
   // WiFiManager writes new credentials to flash BEFORE it knows whether they
   // work, over the single saved network. Keep the old one to put it back if
   // the portal closes without a successful join.
@@ -519,7 +539,10 @@ void runPortal() {
 #endif
   // Non-blocking, startConfigPortal() returns false even on success.
   if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");
-  setTxPower();
+  if (wm.getConfigPortalActive() && !capTxPower(AP_STARTED_BIT)) {
+    LOG("[portal] closing: the TX power cap failed\n");
+    wm.stopConfigPortal();
+  }
   bool joined = false;
   while (wm.getConfigPortalActive()) {
     if (wm.process()) {  // true once credentials were saved and joined

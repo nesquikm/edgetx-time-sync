@@ -26,7 +26,11 @@ void SyncMachine::startAttempt(uint32_t now) {
   connectEndMs_ = now + budget;
   setState(SyncState::Connecting, now);
   hal_.onEvent(SyncEvent::AttemptStarted);
-  hal_.radioOn();
+  if (!hal_.radioOn()) {
+    hal_.onEvent(SyncEvent::RadioFailed);
+    finish(false);
+    return;
+  }
   hal_.joinBest(budget);  // may block; the next step() re-reads the clock
 }
 

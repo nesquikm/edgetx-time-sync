@@ -21,6 +21,7 @@ enum class SyncState : uint8_t { Idle, Connecting, WaitNtp, Done, GaveUp, NoNetw
 
 enum class SyncEvent : uint8_t {
   AttemptStarted,   // radio on, join started (attempts() is the attempt number)
+  RadioFailed,      // radioOn() failed: attempt over without a scan or join
   Connected,        // station connected, NTP requested
   NotJoined,        // connect budget used up without a connection
   WindowOver,       // the sync window ended (Wi-Fi forced off)
@@ -44,8 +45,10 @@ class SyncHal {
  public:
   virtual ~SyncHal() = default;
   virtual uint32_t nowMs() = 0;
-  // Station mode on, transmit power set. Nothing is transmitted yet.
-  virtual void radioOn() = 0;
+  // Station mode on, transmit power capped. Nothing is transmitted yet.
+  // Returns false if either failed: the attempt then ends (radioOff(), as a
+  // failed attempt) without a scan or join, so nothing is ever sent uncapped.
+  virtual bool radioOn() = 0;
   // One scan, then join the strongest known network. May block for up to
   // `budgetMs`; it may also return early while the join goes on in the
   // background. Called once per attempt, never while a join is in progress.

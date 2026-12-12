@@ -31,12 +31,18 @@ struct FakeHal : SyncHal {
   uint32_t joinBlocksMs = 0;      // how long joinBest() blocks
   int32_t connectAfterMs = -1;    // connected this long after a join starts (-1 = never)
   int32_t ntpAfterMs = -1;        // NTP answers this long after startNtp (-1 = never)
+  int radioOnFailures = 0;        // the next N radioOn() calls fail (the radio is on anyway)
   uint32_t joinStart = 0, ntpStart = 0;
 
   uint32_t nowMs() override { return now; }
-  void radioOn() override {
+  bool radioOn() override {
     if (!radio) radioOnSince = now;
     radio = true;
+    if (radioOnFailures > 0) {
+      --radioOnFailures;
+      return false;
+    }
+    return true;
   }
   void joinBest(uint32_t budgetMs) override {
     TEST_ASSERT_TRUE_MESSAGE(radio, "joinBest() with the radio off");
@@ -373,6 +379,45 @@ static void test_ntp_timeout_across_the_wrap() {
   TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpTimeout));
 }
 
+// radioOn() fails (on the ESP32: the TX power cap didn't take): no scan or
+// join at all, the radio goes off again, and it counts as a failed attempt.
+static void test_radio_failure_skips_the_join() {
+  FakeHal h;
+  h.radioOnFailures = 1;
+  h.connectAfterMs = 2000;
+  h.ntpAfterMs = 100;
+  SyncMachine m(h, kDefaults);
+  const uint32_t t0 = h.now;
+  m.begin(true);
+  m.step();
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RadioFailed));
+  TEST_ASSERT_EQUAL(0, h.joins);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_EQUAL(1, h.radioOffs);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  TEST_ASSERT_FALSE(m.radioActive());
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RetryScheduled));
+  // The second attempt, a retry interval later, works.
+  run(m, h, 60000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.joins);
+  TEST_ASSERT_EQUAL_UINT32(t0 + 30000, h.joinTimes[0]);
+}
+
+static void test_radio_failing_every_time_gives_up() {
+  FakeHal h;
+  h.radioOnFailures = 100;
+  h.connectAfterMs = 0;
+  SyncMachine m(h, kDefaults);
+  m.begin(true);
+  run(m, h, 400000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(2, h.count(SyncEvent::RadioFailed));
+  TEST_ASSERT_EQUAL(0, h.joins);
+  TEST_ASSERT_EQUAL(0, h.ntpStarts);
+  TEST_ASSERT_FALSE(h.radio);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -390,5 +435,7 @@ int main(int, char**) {
   RUN_TEST(test_no_attempt_after_a_stall_past_the_window);
   RUN_TEST(test_ntp_timeout_counts_from_the_connect);
   RUN_TEST(test_ntp_timeout_across_the_wrap);
+  RUN_TEST(test_radio_failure_skips_the_join);
+  RUN_TEST(test_radio_failing_every_time_gives_up);
   return UNITY_END();
 }
