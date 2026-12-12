@@ -84,7 +84,9 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 3. A CRC that doesn't match: `ER CRC`.
 4. Version other than `1` (CRC correct): `ER VERSION 1`.
 5. Any other violation of §2 (CRC correct): `ER FORMAT`.
-6. **Rate limit:** more than 10 requests within one second: `ER RATE` (nothing done).
+6. **Rate limit:** at most 10 requests get past this step in any 1 s span (a sliding window); one more gets
+   `ER RATE` (nothing done). Lines refused in steps 1-5 and requests answered `ER RATE` don't count, so line noise
+   can't lock the radio out, and a client that waits 1 s after an `ER RATE` gets through.
 7. **While the Wi-Fi setup portal runs:** every request gets `ER PORTAL` (nothing done). The ESP32 restarts when the
    portal closes.
 8. **Repeats:** a request that **changes** something (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`)
@@ -198,6 +200,9 @@ slot and gets the new password; a new one goes to the bottom.
 
 → `OK ADDED <slot>`, `OK UPDATED <slot>`, `OK SAME <slot>` (identical: nothing written); or `ER SSID`, `PASS`,
 `FULL`, `STORE`, `UNAVAIL`.
+
+If the ESP32 knew no network (`STATUS` state `NONETS`), an `ADD` that changed the list (`ADDED`/`UPDATED`) also
+starts a sync window, as `SYNC` would (if a scan is running, it doesn't: send `SYNC` once the scan is over).
 
 The password is **write-only**: never echoed, logged or listed. The host client `tools/lua_link.py` reads it
 with `getpass` (or one line from stdin), never from the command line: its `raw` command refuses `ADD`/`PPWSET`
