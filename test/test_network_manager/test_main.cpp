@@ -1,0 +1,878 @@
+// NetworkManager: the saved-network list and the portal password (trust on
+// first use), driven through an in-memory NetStore that can be told to fail
+// any single operation, hold corrupt bytes, or be unreadable.
+#include <unity.h>
+
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+#include "network_manager.h"
+#include "portal_networks.h"
+
+using namespace tsync;
+
+namespace {
+
+// Fails never (0), always (-1), or only on the Nth call (N >= 1).
+struct FailKnob {
+  int failOn = 0;
+  int calls = 0;
+  bool fails() {
+    ++calls;
+    return failOn == -1 || (failOn > 0 && calls == failOn);
+  }
+};
+
+class FakeStore : public NetStore {
+ public:
+  // State "in flash".
+  bool hasList = false;
+  std::vector<uint8_t> listBlob;
+  bool hasPw = false;
+  std::string pw;
+  bool migratedFlag = false;
+
+  // Knobs.
+  bool listReadError = false;
+  bool pwReadError = false;
+  FailKnob saveListFail, savePwFail, clearPwFail, setMigratedFail, wipeFail;
+
+  // Every successful write, in order.
+  std::vector<std::string> log;
+  int writes = 0;
+
+  Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
+    if (listReadError) return Read::Error;
+    if (!hasList) return Read::Absent;
+    if (listBlob.size() > cap) return Read::Error;
+    memcpy(buf, listBlob.data(), listBlob.size());
+    *len = listBlob.size();
+    return Read::Ok;
+  }
+  bool saveList(const uint8_t* buf, size_t len) override {
+    if (saveListFail.fails()) return false;
+    listBlob.assign(buf, buf + len);
+    hasList = true;
+    note("saveList");
+    return true;
+  }
+  Read loadPortalPassword(char* out, size_t cap) override {
+    if (pwReadError) return Read::Error;
+    if (!hasPw) return Read::Absent;
+    if (pw.size() + 1 > cap) return Read::Error;
+    memcpy(out, pw.c_str(), pw.size() + 1);
+    return Read::Ok;
+  }
+  bool savePortalPassword(const char* p) override {
+    if (savePwFail.fails()) return false;
+    pw = p;
+    hasPw = true;
+    note("savePw");
+    return true;
+  }
+  bool clearPortalPassword() override {
+    if (clearPwFail.fails()) return false;
+    pw.clear();
+    hasPw = false;
+    note("clearPw");
+    return true;
+  }
+  bool migrated() override { return migratedFlag; }
+  bool setMigrated() override {
+    if (setMigratedFail.fails()) return false;
+    migratedFlag = true;
+    note("setMigrated");
+    return true;
+  }
+  bool wipe() override {
+    if (wipeFail.fails()) return false;
+    hasList = false;
+    listBlob.clear();
+    hasPw = false;
+    pw.clear();
+    note("wipe");
+    return true;
+  }
+
+  // Helpers for setting up flash contents.
+  void putPassword(const char* p) {
+    hasPw = true;
+    pw = p;
+  }
+  void putList(const NetworkList& l) {
+    uint8_t buf[kNetBlobMax];
+    const size_t n = serializeNetworks(l, buf, sizeof buf);
+    listBlob.assign(buf, buf + n);
+    hasList = true;
+  }
+  void resetLog() {
+    log.clear();
+    writes = 0;
+  }
+
+ private:
+  void note(const char* what) {
+    log.push_back(what);
+    ++writes;
+  }
+};
+
+const char* const kPortalPw = "portal-pw1";
+const char* const kCompiledPw = "compiled-pw";
+
+FakeStore* store;
+
+// A fresh store and nothing else.
+void freshStore() {
+  delete store;
+  store = new FakeStore();
+}
+
+// The list stored in the fake, as the next boot would see it.
+NetworkList storedList() {
+  NetworkList l;
+  if (store->hasList) deserializeNetworks(store->listBlob.data(), store->listBlob.size(), l);
+  return l;
+}
+
+// A manager in Stored mode with `n` networks "net0".."net<n-1>" in flash.
+void storedWith(size_t n, NetworkList* out = nullptr) {
+  NetworkList l;
+  for (size_t i = 0; i < n; ++i) {
+    const std::string s = "net" + std::to_string(i);
+    l.save(s.c_str(), "password1");
+  }
+  store->putList(l);
+  store->putPassword(kPortalPw);
+  if (out != nullptr) *out = l;
+}
+
+bool listsEqual(const NetworkList& a, const NetworkList& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (strcmp(a.at(i).ssid, b.at(i).ssid) != 0 || strcmp(a.at(i).pass, b.at(i).pass) != 0) return false;
+  }
+  return true;
+}
+
+NetResult checkSaveC(const NetworkManager& m, const char* ssid, const char* pass, const char* pw1,
+                     const char* pw2) {
+  return m.checkSave(ssid, ssid ? strlen(ssid) : 0, pass, pass ? strlen(pass) : 0, pw1, pw1 ? strlen(pw1) : 0,
+                     pw2, pw2 ? strlen(pw2) : 0);
+}
+
+}  // namespace
+
+void setUp() { freshStore(); }
+void tearDown() {
+  delete store;
+  store = nullptr;
+}
+
+// ---------------------------------------------------------------- load
+
+static void test_load_absent_is_empty_first_setup() {
+  NetworkManager m(*store, nullptr);
+  bool unavailable = true;
+  TEST_ASSERT_TRUE(m.load(&unavailable) == NetBlobStatus::Ok);
+  TEST_ASSERT_FALSE(unavailable);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_NULL(m.apPassword());
+}
+
+static void test_load_corrupt_blob_is_empty() {
+  storedWith(2);
+  store->listBlob[5] ^= 0x01;  // breaks the CRC
+  NetworkManager m(*store, nullptr);
+  bool unavailable = true;
+  TEST_ASSERT_TRUE(m.load(&unavailable) == NetBlobStatus::Corrupt);
+  TEST_ASSERT_FALSE(unavailable);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+}
+
+static void test_load_garbage_bytes_is_corrupt() {
+  store->hasList = true;
+  store->listBlob = {0x01, 0x02, 0x03};
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(m.load() == NetBlobStatus::Corrupt);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+}
+
+static void test_load_unknown_version() {
+  storedWith(1);
+  std::vector<uint8_t>& b = store->listBlob;
+  b[2] = kNetBlobVersion + 1;
+  const uint32_t crc = crc32(b.data(), b.size() - 4);
+  for (int i = 0; i < 4; ++i) b[b.size() - 4 + i] = static_cast<uint8_t>(crc >> (8 * i));
+  NetworkManager m(*store, nullptr);
+  bool unavailable = true;
+  TEST_ASSERT_TRUE(m.load(&unavailable) == NetBlobStatus::UnknownVersion);
+  TEST_ASSERT_FALSE(unavailable);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+}
+
+static void test_load_valid_list_and_password() {
+  NetworkList l;
+  storedWith(3, &l);
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(m.load() == NetBlobStatus::Ok);
+  TEST_ASSERT_TRUE(listsEqual(l, m.list()));
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, m.apPassword());
+}
+
+static void test_load_list_error_makes_everything_unavailable() {
+  storedWith(2);
+  store->listReadError = true;
+  NetworkManager m(*store, nullptr);
+  bool unavailable = false;
+  m.load(&unavailable);
+  TEST_ASSERT_TRUE(unavailable);
+  TEST_ASSERT_TRUE(checkSaveC(m, "x", "password1", nullptr, nullptr) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.commitSave("x", "password1", nullptr) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.forget(0, "net0") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.moveUp(1, "net1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.moveDown(0, "net0") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::StoreFailed);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_load_password_error_refuses() {
+  store->pwReadError = true;
+  NetworkManager m(*store, nullptr);
+  bool unavailable = false;
+  m.load(&unavailable);
+  TEST_ASSERT_TRUE(unavailable);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_NULL(m.apPassword());
+}
+
+static void test_load_invalid_stored_password_refuses() {
+  const char* bad[] = {"1234567", "control\x01pw", "caf\xc3\xa9-password"};
+  for (const char* p : bad) {
+    freshStore();
+    store->putPassword(p);
+    NetworkManager m(*store, nullptr);
+    m.load();
+    TEST_ASSERT_TRUE_MESSAGE(m.portalAuth() == PortalAuth::Refuse, p);
+    TEST_ASSERT_NULL(m.apPassword());
+  }
+  // 64 characters don't fit the 63+NUL buffer: the store reports Error.
+  freshStore();
+  store->putPassword(std::string(64, 'a').c_str());
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+}
+
+static void test_load_password_limits_accepted() {
+  for (size_t n : {kPortalPwMin, kPortalPwMax}) {
+    freshStore();
+    const std::string p(n, 'p');
+    store->putPassword(p.c_str());
+    NetworkManager m(*store, nullptr);
+    m.load();
+    TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+    TEST_ASSERT_EQUAL_STRING(p.c_str(), m.apPassword());
+  }
+}
+
+// ---------------------------------------------------------------- TOFU
+
+static void test_first_setup_requires_portal_password() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", nullptr, nullptr) == NetResult::PortalPwMissing);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "", "") == NetResult::PortalPwMissing);
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", nullptr) == NetResult::PortalPwMissing);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_first_setup_portal_password_rules() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "abcdefgh", "abcdefgX") == NetResult::PortalPwMismatch);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "abcdefgh", nullptr) == NetResult::PortalPwMismatch);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "abcdefg", "abcdefg") == NetResult::PortalPwLength);
+  const std::string p64(64, 'a');
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", p64.c_str(), p64.c_str()) == NetResult::PortalPwLength);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "caf\xc3\xa9word", "caf\xc3\xa9word") ==
+                   NetResult::PortalPwChars);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "tab\there", "tab\there") == NetResult::PortalPwChars);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", "del\x7fhere", "del\x7fhere") == NetResult::PortalPwChars);
+  const std::string p8(8, 'b'), p63(63, '~');
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", p8.c_str(), p8.c_str()) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", p63.c_str(), p63.c_str()) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", "abcdefg") == NetResult::PortalPwLength);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_first_setup_commit_stores_password_before_list() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::Added);
+  TEST_ASSERT_EQUAL_UINT(2, store->log.size());
+  TEST_ASSERT_EQUAL_STRING("savePw", store->log[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("saveList", store->log[1].c_str());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, m.apPassword());
+  TEST_ASSERT_EQUAL_UINT(1, m.list().size());
+  TEST_ASSERT_EQUAL_STRING("home", m.list().at(0).ssid);
+}
+
+static void test_first_setup_persists_across_reboot() {
+  {
+    NetworkManager m(*store, nullptr);
+    m.load();
+    TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::Added);
+  }
+  NetworkManager m2(*store, nullptr);
+  TEST_ASSERT_TRUE(m2.load() == NetBlobStatus::Ok);
+  TEST_ASSERT_TRUE(m2.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, m2.apPassword());
+  TEST_ASSERT_EQUAL_UINT(1, m2.list().size());
+}
+
+static void test_after_first_setup_portal_fields_ignored() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::Added);
+  store->resetLog();
+  TEST_ASSERT_TRUE(checkSaveC(m, "work", "password2", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "work", "password2", "abc", "xyz") == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.commitSave("work", "password2", "otherpass1") == NetResult::Added);
+  // The portal password is not changed by a later save.
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, m.apPassword());
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, store->pw.c_str());
+  TEST_ASSERT_EQUAL_UINT(1, store->log.size());
+  TEST_ASSERT_EQUAL_STRING("saveList", store->log[0].c_str());
+}
+
+static void test_compiled_password_wins() {
+  store->putPassword(kPortalPw);
+  NetworkManager m(*store, kCompiledPw);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Compiled);
+  TEST_ASSERT_EQUAL_STRING(kCompiledPw, m.apPassword());
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::PortalPwFixed);
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::PortalPwFixed);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Compiled);
+}
+
+static void test_compiled_password_never_needs_portal_pw() {
+  NetworkManager m(*store, kCompiledPw);  // nothing stored: still Compiled
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Compiled);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "password1", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", nullptr) == NetResult::Added);
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_EQUAL_STRING(kCompiledPw, m.apPassword());
+}
+
+static void test_compiled_ignores_invalid_stored_password() {
+  store->putPassword("short");
+  NetworkManager m(*store, kCompiledPw);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Compiled);
+  TEST_ASSERT_EQUAL_STRING(kCompiledPw, m.apPassword());
+}
+
+static void test_commit_password_write_fails() {
+  store->savePwFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::StoreFailed);
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_FALSE(store->hasList);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_NULL(m.apPassword());
+}
+
+static void test_commit_list_write_fails_rolls_back_password() {
+  store->saveListFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::StoreFailed);
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_FALSE(store->hasList);
+  TEST_ASSERT_EQUAL_UINT(2, store->log.size());
+  TEST_ASSERT_EQUAL_STRING("savePw", store->log[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("clearPw", store->log[1].c_str());
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  // And a retry then works.
+  TEST_ASSERT_TRUE(m.commitSave("home", "password1", kPortalPw) == NetResult::Added);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+}
+
+// ---------------------------------------------------------------- validation
+
+static void test_check_save_writes_nothing() {
+  storedWith(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(checkSaveC(m, "new", "password1", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net0", "password9", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_EQUAL_UINT(2, m.list().size());
+  TEST_ASSERT_EQUAL_STRING("password1", m.list().at(0).pass);
+}
+
+static void test_check_save_validation_results() {
+  storedWith(0);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  const std::string ssid32(32, 's');
+  TEST_ASSERT_TRUE(checkSaveC(m, "", "password1", nullptr, nullptr) == NetResult::InvalidSsid);
+  TEST_ASSERT_TRUE(checkSaveC(m, nullptr, "password1", nullptr, nullptr) == NetResult::InvalidSsid);
+  TEST_ASSERT_TRUE(checkSaveC(m, ssid32.c_str(), "password1", nullptr, nullptr) == NetResult::InvalidSsid);
+  // An embedded NUL: the byte count differs from strlen.
+  TEST_ASSERT_TRUE(m.checkSave("ab\0c", 4, "password1", 9, nullptr, 0, nullptr, 0) == NetResult::InvalidSsid);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "short", nullptr, nullptr) == NetResult::InvalidPassword);
+  TEST_ASSERT_TRUE(checkSaveC(m, "home", "", nullptr, nullptr) == NetResult::Ok);  // open network
+  TEST_ASSERT_TRUE(m.commitSave("home", "short", nullptr) == NetResult::InvalidPassword);
+  TEST_ASSERT_TRUE(m.commitSave(nullptr, "password1", nullptr) == NetResult::InvalidSsid);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_check_save_full_list() {
+  storedWith(kPortalMaxNetworks);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.list().full());
+  TEST_ASSERT_TRUE(checkSaveC(m, "visitor", "password1", nullptr, nullptr) == NetResult::ListFull);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net3", "password2", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.commitSave("visitor", "password1", nullptr) == NetResult::ListFull);
+  TEST_ASSERT_TRUE(m.commitSave("net3", "password2", nullptr) == NetResult::Updated);
+  TEST_ASSERT_EQUAL_STRING("password2", m.list().at(3).pass);
+}
+
+// ---------------------------------------------------------------- add / update
+
+static void test_add_goes_to_bottom_update_keeps_place() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.addOrUpdate("visitor", "password1") == NetResult::Added);
+  TEST_ASSERT_EQUAL_UINT(4, m.list().size());
+  TEST_ASSERT_EQUAL_STRING("visitor", m.list().at(3).ssid);
+  TEST_ASSERT_TRUE(m.addOrUpdate("net1", "newpassword") == NetResult::Updated);
+  TEST_ASSERT_EQUAL_STRING("net1", m.list().at(1).ssid);
+  TEST_ASSERT_EQUAL_STRING("newpassword", m.list().at(1).pass);
+  TEST_ASSERT_TRUE(listsEqual(m.list(), storedList()));
+}
+
+static void test_visitor_commit_is_last() {
+  storedWith(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.commitSave("visitor", "password1", nullptr) == NetResult::Added);
+  TEST_ASSERT_EQUAL_STRING("visitor", m.list().at(m.list().size() - 1).ssid);
+  TEST_ASSERT_EQUAL_STRING("net0", m.list().at(0).ssid);
+}
+
+static void test_add_full_list_writes_nothing() {
+  storedWith(kPortalMaxNetworks);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.addOrUpdate("visitor", "password1") == NetResult::ListFull);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_TRUE(m.addOrUpdate("net4", "password2") == NetResult::Updated);
+}
+
+static void test_add_invalid_input() {
+  storedWith(1);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.addOrUpdate("", "password1") == NetResult::InvalidSsid);
+  TEST_ASSERT_TRUE(m.addOrUpdate(nullptr, "password1") == NetResult::InvalidSsid);
+  TEST_ASSERT_TRUE(m.addOrUpdate("home", "1234567") == NetResult::InvalidPassword);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_add_store_failure_changes_nothing() {
+  NetworkList before;
+  storedWith(2, &before);
+  store->saveListFail.failOn = -1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.addOrUpdate("visitor", "password1") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.addOrUpdate("net0", "password9") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(listsEqual(before, m.list()));
+  TEST_ASSERT_TRUE(listsEqual(before, storedList()));
+}
+
+// ---------------------------------------------------------------- forget / move
+
+static void test_forget_needs_index_and_ssid() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.forget(1, "net2") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.forget(3, "net2") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.forget(1, nullptr) == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.forget(static_cast<size_t>(-1), "net0") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_TRUE(m.forget(1, "net1") == NetResult::Ok);
+  TEST_ASSERT_EQUAL_UINT(2, m.list().size());
+  TEST_ASSERT_EQUAL_STRING("net0", m.list().at(0).ssid);
+  TEST_ASSERT_EQUAL_STRING("net2", m.list().at(1).ssid);
+  TEST_ASSERT_TRUE(listsEqual(m.list(), storedList()));
+}
+
+static void test_move_needs_index_and_ssid() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.moveUp(1, "net0") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.moveDown(1, "net2") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.moveUp(5, "net0") == NetResult::NoSuchNetwork);
+  TEST_ASSERT_TRUE(m.moveDown(1, nullptr) == NetResult::NoSuchNetwork);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_move_up_and_down() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.moveUp(2, "net2") == NetResult::Ok);
+  TEST_ASSERT_EQUAL_STRING("net2", m.list().at(1).ssid);
+  TEST_ASSERT_EQUAL_STRING("net1", m.list().at(2).ssid);
+  TEST_ASSERT_TRUE(m.moveDown(0, "net0") == NetResult::Ok);
+  TEST_ASSERT_EQUAL_STRING("net2", m.list().at(0).ssid);
+  TEST_ASSERT_EQUAL_STRING("net0", m.list().at(1).ssid);
+  TEST_ASSERT_TRUE(listsEqual(m.list(), storedList()));
+}
+
+static void test_move_at_edges() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.moveUp(0, "net0") == NetResult::AtEdge);
+  TEST_ASSERT_TRUE(m.moveDown(2, "net2") == NetResult::AtEdge);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_forget_and_move_store_failure() {
+  NetworkList before;
+  storedWith(3, &before);
+  store->saveListFail.failOn = -1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.forget(0, "net0") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.moveUp(1, "net1") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.moveDown(1, "net1") == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(listsEqual(before, m.list()));
+  TEST_ASSERT_TRUE(listsEqual(before, storedList()));
+}
+
+static void test_forget_all() {
+  storedWith(4);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::Ok);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_EQUAL_UINT(0, storedList().size());
+  // The portal password stays.
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  NetworkManager m2(*store, nullptr);
+  TEST_ASSERT_TRUE(m2.load() == NetBlobStatus::Ok);
+  TEST_ASSERT_EQUAL_UINT(0, m2.list().size());
+}
+
+// ---------------------------------------------------------------- portal password
+
+static void test_set_portal_password_stored_mode() {
+  storedWith(1);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.setPortalPassword("newpass1", 8, "newpass2", 8) == NetResult::PortalPwMismatch);
+  TEST_ASSERT_TRUE(m.setPortalPassword("short", 5, "short", 5) == NetResult::PortalPwLength);
+  TEST_ASSERT_TRUE(m.setPortalPassword(nullptr, 0, nullptr, 0) == NetResult::PortalPwMissing);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_TRUE(m.setPortalPassword("newpass1", 8, "newpass1", 8) == NetResult::Ok);
+  TEST_ASSERT_EQUAL_STRING("newpass1", m.apPassword());
+  TEST_ASSERT_EQUAL_STRING("newpass1", store->pw.c_str());
+}
+
+static void test_set_portal_password_not_nul_terminated() {
+  storedWith(0);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  const char buf[] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'X'};  // first 8 bytes only
+  TEST_ASSERT_TRUE(m.setPortalPassword(buf, 8, buf, 8) == NetResult::Ok);
+  TEST_ASSERT_EQUAL_STRING("abcdefgh", m.apPassword());
+}
+
+static void test_set_portal_password_store_failure() {
+  storedWith(1);
+  store->savePwFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.setPortalPassword("newpass1", 8, "newpass1", 8) == NetResult::StoreFailed);
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, m.apPassword());
+  TEST_ASSERT_EQUAL_STRING(kPortalPw, store->pw.c_str());
+}
+
+static void test_clear_portal_password_stored_mode() {
+  storedWith(1);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->clearPwFail.failOn = 1;
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_NULL(m.apPassword());
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_EQUAL_UINT(1, m.list().size());  // the list stays
+}
+
+// Storage unreadable at load ("no changes allowed"): clearing the password must
+// not turn a refused portal into an open one.
+static void test_clear_portal_password_when_unavailable_is_refused() {
+  storedWith(1);
+  store->pwReadError = true;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_TRUE(m.clearPortalPassword() == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+}
+
+// ---------------------------------------------------------------- wipe
+
+static void test_wipe() {
+  storedWith(3);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_NULL(m.apPassword());
+  TEST_ASSERT_FALSE(store->hasList);
+  TEST_ASSERT_FALSE(store->hasPw);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_EQUAL_UINT(2, store->log.size());
+  TEST_ASSERT_EQUAL_STRING("setMigrated", store->log[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("wipe", store->log[1].c_str());
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::AlreadyDone);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+}
+
+static void test_wipe_recovers_from_refuse() {
+  storedWith(2);
+  store->pwReadError = true;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_TRUE(m.addOrUpdate("home", "password1") == NetResult::Added);
+}
+
+static void test_wipe_failure_fails_closed() {
+  storedWith(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->wipeFail.failOn = 1;
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_NULL(m.apPassword());
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(checkSaveC(m, "x", "password1", "abcdefgh", "abcdefgh") == NetResult::Unavailable);
+  // A second, successful wipe recovers.
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+}
+
+static void test_wipe_set_migrated_failure_fails_closed() {
+  storedWith(1);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->setMigratedFail.failOn = 1;
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Refuse);
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Unavailable);
+}
+
+// ---------------------------------------------------------------- migrateLegacy
+
+static void test_migrate_imports_once() {
+  storedWith(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::Imported);
+  TEST_ASSERT_EQUAL_UINT(3, m.list().size());
+  TEST_ASSERT_EQUAL_STRING("old", m.list().at(2).ssid);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_TRUE(listsEqual(m.list(), storedList()));
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::AlreadyDone);
+  TEST_ASSERT_TRUE(m.migrateLegacy("other", "password1") == Migration::AlreadyDone);
+  TEST_ASSERT_EQUAL_UINT(3, m.list().size());
+}
+
+static void test_migrate_open_network() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy("cafe", nullptr) == Migration::Imported);
+  TEST_ASSERT_EQUAL_STRING("", m.list().at(0).pass);
+}
+
+static void test_migrate_nothing_to_import() {
+  for (const char* ssid : {static_cast<const char*>(nullptr), ""}) {
+    freshStore();
+    NetworkManager m(*store, nullptr);
+    m.load();
+    TEST_ASSERT_TRUE(m.migrateLegacy(ssid, "password1") == Migration::NothingToImport);
+    TEST_ASSERT_TRUE(store->migratedFlag);
+    TEST_ASSERT_FALSE(store->hasList);
+  }
+}
+
+static void test_migrate_invalid_not_imported() {
+  const std::string ssid32(32, 's');
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy(ssid32.c_str(), "password1") == Migration::NotImported);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+
+  freshStore();
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.migrateLegacy("home", "12345") == Migration::NotImported);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_FALSE(store->hasList);
+}
+
+static void test_migrate_full_list_not_imported() {
+  NetworkList before;
+  storedWith(kPortalMaxNetworks, &before);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::NotImported);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_TRUE(listsEqual(before, m.list()));
+}
+
+static void test_migrate_list_save_fails() {
+  store->saveListFail.failOn = 1;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::StoreFailed);
+  TEST_ASSERT_FALSE(store->migratedFlag);
+  TEST_ASSERT_EQUAL_UINT(0, m.list().size());
+  // Next boot: works.
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_TRUE(m2.migrateLegacy("old", "password1") == Migration::Imported);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+}
+
+static void test_migrate_flag_fails_then_retry_is_exactly_once() {
+  storedWith(1);
+  store->setMigratedFail.failOn = 1;
+  {
+    NetworkManager m(*store, nullptr);
+    m.load();
+    TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::StoreFailed);
+    TEST_ASSERT_FALSE(store->migratedFlag);
+  }
+  NetworkManager m2(*store, nullptr);
+  m2.load();
+  TEST_ASSERT_EQUAL_UINT(2, m2.list().size());  // the first attempt's list write stuck
+  TEST_ASSERT_TRUE(m2.migrateLegacy("old", "password1") == Migration::Imported);
+  TEST_ASSERT_TRUE(store->migratedFlag);
+  TEST_ASSERT_EQUAL_UINT(2, m2.list().size());
+  TEST_ASSERT_EQUAL_STRING("old", m2.list().at(1).ssid);
+  TEST_ASSERT_EQUAL_UINT(2, storedList().size());
+}
+
+static void test_migrate_unavailable_store() {
+  store->listReadError = true;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::StoreFailed);
+  TEST_ASSERT_FALSE(store->migratedFlag);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+// ---------------------------------------------------------------- describe
+
+static void test_describe_every_result() {
+  for (int i = static_cast<int>(NetResult::Ok); i <= static_cast<int>(NetResult::Unavailable); ++i) {
+    const char* s = describe(static_cast<NetResult>(i));
+    TEST_ASSERT_NOT_NULL(s);
+    TEST_ASSERT_TRUE(strlen(s) > 1);
+    TEST_ASSERT_TRUE(strcmp(s, "?") != 0);
+  }
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_load_absent_is_empty_first_setup);
+  RUN_TEST(test_load_corrupt_blob_is_empty);
+  RUN_TEST(test_load_garbage_bytes_is_corrupt);
+  RUN_TEST(test_load_unknown_version);
+  RUN_TEST(test_load_valid_list_and_password);
+  RUN_TEST(test_load_list_error_makes_everything_unavailable);
+  RUN_TEST(test_load_password_error_refuses);
+  RUN_TEST(test_load_invalid_stored_password_refuses);
+  RUN_TEST(test_load_password_limits_accepted);
+  RUN_TEST(test_first_setup_requires_portal_password);
+  RUN_TEST(test_first_setup_portal_password_rules);
+  RUN_TEST(test_first_setup_commit_stores_password_before_list);
+  RUN_TEST(test_first_setup_persists_across_reboot);
+  RUN_TEST(test_after_first_setup_portal_fields_ignored);
+  RUN_TEST(test_compiled_password_wins);
+  RUN_TEST(test_compiled_password_never_needs_portal_pw);
+  RUN_TEST(test_compiled_ignores_invalid_stored_password);
+  RUN_TEST(test_commit_password_write_fails);
+  RUN_TEST(test_commit_list_write_fails_rolls_back_password);
+  RUN_TEST(test_check_save_writes_nothing);
+  RUN_TEST(test_check_save_validation_results);
+  RUN_TEST(test_check_save_full_list);
+  RUN_TEST(test_add_goes_to_bottom_update_keeps_place);
+  RUN_TEST(test_visitor_commit_is_last);
+  RUN_TEST(test_add_full_list_writes_nothing);
+  RUN_TEST(test_add_invalid_input);
+  RUN_TEST(test_add_store_failure_changes_nothing);
+  RUN_TEST(test_forget_needs_index_and_ssid);
+  RUN_TEST(test_move_needs_index_and_ssid);
+  RUN_TEST(test_move_up_and_down);
+  RUN_TEST(test_move_at_edges);
+  RUN_TEST(test_forget_and_move_store_failure);
+  RUN_TEST(test_forget_all);
+  RUN_TEST(test_set_portal_password_stored_mode);
+  RUN_TEST(test_set_portal_password_not_nul_terminated);
+  RUN_TEST(test_set_portal_password_store_failure);
+  RUN_TEST(test_clear_portal_password_stored_mode);
+  RUN_TEST(test_clear_portal_password_when_unavailable_is_refused);
+  RUN_TEST(test_wipe);
+  RUN_TEST(test_wipe_recovers_from_refuse);
+  RUN_TEST(test_wipe_failure_fails_closed);
+  RUN_TEST(test_wipe_set_migrated_failure_fails_closed);
+  RUN_TEST(test_migrate_imports_once);
+  RUN_TEST(test_migrate_open_network);
+  RUN_TEST(test_migrate_nothing_to_import);
+  RUN_TEST(test_migrate_invalid_not_imported);
+  RUN_TEST(test_migrate_full_list_not_imported);
+  RUN_TEST(test_migrate_list_save_fails);
+  RUN_TEST(test_migrate_flag_fails_then_retry_is_exactly_once);
+  RUN_TEST(test_migrate_unavailable_store);
+  RUN_TEST(test_describe_every_result);
+  return UNITY_END();
+}

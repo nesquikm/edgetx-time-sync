@@ -1,0 +1,305 @@
+#include "network_manager.h"
+
+#include <string.h>
+
+namespace tsync {
+
+const char* describe(NetResult r) {
+  switch (r) {
+    case NetResult::Ok:
+      return "Done.";
+    case NetResult::Added:
+      return "Network added at the bottom of the list.";
+    case NetResult::Updated:
+      return "Password of a saved network changed; its place is kept.";
+    case NetResult::ListFull:
+      return "The list is full (5 networks): forget one first.";
+    case NetResult::InvalidSsid:
+      return "The network name (SSID) must be 1-31 bytes.";
+    case NetResult::InvalidPassword:
+      return "The network password must be empty (open network), 8-63 characters, or 64 hex digits.";
+    case NetResult::NoSuchNetwork:
+      return "That network is not in the list (any more). Reload the page.";
+    case NetResult::AtEdge:
+      return "It can't move further.";
+    case NetResult::PortalPwMissing:
+      return "First setup: choose a password for this setup access point (twice).";
+    case NetResult::PortalPwLength:
+      return "The setup password must be 8-63 characters.";
+    case NetResult::PortalPwChars:
+      return "The setup password may only use printable ASCII characters (no accents, no emoji).";
+    case NetResult::PortalPwMismatch:
+      return "The two setup passwords differ.";
+    case NetResult::PortalPwFixed:
+      return "The setup password is compiled into this firmware.";
+    case NetResult::StoreFailed:
+      return "Could not write to flash: nothing changed.";
+    case NetResult::Unavailable:
+      return "The settings in flash could not be read: nothing can be changed.";
+  }
+  return "?";
+}
+
+static_assert(TSYNC_PORTAL_MAX_NETWORKS == 5, "update the ListFull text in describe()");
+
+namespace {
+
+bool printableAscii(const char* s, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x20 || c > 0x7E) return false;
+  }
+  return true;
+}
+
+bool validPortalPassword(const char* s, size_t len) {
+  return s != nullptr && len >= kPortalPwMin && len <= kPortalPwMax && printableAscii(s, len);
+}
+
+}  // namespace
+
+NetResult checkPortalPassword(const char* a, size_t alen, const char* b, size_t blen) {
+  if (a == nullptr) alen = 0;
+  if (b == nullptr) blen = 0;
+  if (alen == 0 && blen == 0) return NetResult::PortalPwMissing;
+  if (alen != blen || (alen > 0 && memcmp(a, b, alen) != 0)) return NetResult::PortalPwMismatch;
+  if (alen < kPortalPwMin || alen > kPortalPwMax) return NetResult::PortalPwLength;
+  if (!printableAscii(a, alen)) return NetResult::PortalPwChars;
+  return NetResult::Ok;
+}
+
+NetworkManager::NetworkManager(NetStore& store, const char* compiledPortalPw)
+    : store_(store), compiled_(compiledPortalPw), pw_(Pw::Absent), unavailable_(false) {
+  stored_[0] = 0;
+}
+
+NetBlobStatus NetworkManager::load(bool* unavailable) {
+  unavailable_ = false;
+  list_.clear();
+  NetBlobStatus st = NetBlobStatus::Ok;
+  uint8_t buf[kNetBlobMax];
+  size_t len = 0;
+  switch (store_.loadList(buf, sizeof buf, &len)) {
+    case NetStore::Read::Absent:
+      break;
+    case NetStore::Read::Ok:
+      st = len <= sizeof buf ? deserializeNetworks(buf, len, list_) : NetBlobStatus::Corrupt;
+      break;
+    case NetStore::Read::Error:
+      unavailable_ = true;
+      break;
+  }
+  stored_[0] = 0;
+  switch (store_.loadPortalPassword(stored_, sizeof stored_)) {
+    case NetStore::Read::Absent:
+      pw_ = Pw::Absent;
+      break;
+    case NetStore::Read::Ok:
+      stored_[sizeof stored_ - 1] = 0;
+      pw_ = validPortalPassword(stored_, strlen(stored_)) ? Pw::Valid : Pw::Invalid;
+      break;
+    case NetStore::Read::Error:
+      pw_ = Pw::Unreadable;
+      unavailable_ = true;
+      break;
+  }
+  if (pw_ != Pw::Valid) memset(stored_, 0, sizeof stored_);
+  if (unavailable != nullptr) *unavailable = unavailable_;
+  return st;
+}
+
+PortalAuth NetworkManager::portalAuth() const {
+  if (compiled_ != nullptr) return PortalAuth::Compiled;
+  switch (pw_) {
+    case Pw::Valid:
+      return PortalAuth::Stored;
+    case Pw::Absent:
+      return PortalAuth::OpenFirstSetup;
+    case Pw::Invalid:
+    case Pw::Unreadable:
+      break;
+  }
+  return PortalAuth::Refuse;
+}
+
+const char* NetworkManager::apPassword() const {
+  switch (portalAuth()) {
+    case PortalAuth::Compiled:
+      return compiled_;
+    case PortalAuth::Stored:
+      return stored_;
+    case PortalAuth::OpenFirstSetup:
+    case PortalAuth::Refuse:
+      break;
+  }
+  return nullptr;
+}
+
+NetResult NetworkManager::storeList(const NetworkList& next) {
+  uint8_t buf[kNetBlobMax];
+  const size_t n = serializeNetworks(next, buf, sizeof buf);
+  if (n == 0 || !store_.saveList(buf, n)) return NetResult::StoreFailed;
+  list_ = next;
+  return NetResult::Ok;
+}
+
+NetResult NetworkManager::checkSave(const char* ssid, size_t ssidLen, const char* pass, size_t passLen,
+                                    const char* portalPw1, size_t pw1Len, const char* portalPw2,
+                                    size_t pw2Len) const {
+  if (unavailable_) return NetResult::Unavailable;
+  if (!validSsid(ssid, ssidLen)) return NetResult::InvalidSsid;
+  if (!validNetworkPassword(pass, passLen)) return NetResult::InvalidPassword;
+  if (list_.full() && list_.find(ssid) < 0) return NetResult::ListFull;
+  if (portalAuth() == PortalAuth::OpenFirstSetup) {
+    const NetResult r = checkPortalPassword(portalPw1, pw1Len, portalPw2, pw2Len);
+    if (r != NetResult::Ok) return r;
+  }
+  return NetResult::Ok;
+}
+
+NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const char* newPortalPw) {
+  if (pass == nullptr) pass = "";
+  const bool firstSetup = portalAuth() == PortalAuth::OpenFirstSetup;
+  const char* pw = firstSetup ? newPortalPw : nullptr;
+  const size_t pwLen = pw != nullptr ? strlen(pw) : 0;
+  const NetResult ok =
+      checkSave(ssid, ssid != nullptr ? strlen(ssid) : 0, pass, strlen(pass), pw, pwLen, pw, pwLen);
+  if (ok != NetResult::Ok) return ok;
+  NetworkList next = list_;
+  const NetworkList::SaveResult s = next.save(ssid, pass);
+  if (s != NetworkList::SaveResult::Added && s != NetworkList::SaveResult::Updated) return NetResult::InvalidSsid;
+  // The password first: a network saved without it would leave the access
+  // point open next time.
+  if (firstSetup && !store_.savePortalPassword(pw)) return NetResult::StoreFailed;
+  if (storeList(next) != NetResult::Ok) {
+    // Back to "nothing changed". If even that fails, the password IS in
+    // flash: use it from now on rather than believe the AP is still open.
+    if (firstSetup && !store_.clearPortalPassword()) {
+      memcpy(stored_, pw, pwLen + 1);
+      pw_ = Pw::Valid;
+    }
+    return NetResult::StoreFailed;
+  }
+  if (firstSetup) {
+    memcpy(stored_, pw, pwLen + 1);
+    pw_ = Pw::Valid;
+  }
+  return s == NetworkList::SaveResult::Added ? NetResult::Added : NetResult::Updated;
+}
+
+NetResult NetworkManager::addOrUpdate(const char* ssid, const char* pass) {
+  if (unavailable_) return NetResult::Unavailable;
+  NetworkList next = list_;
+  switch (next.save(ssid, pass)) {
+    case NetworkList::SaveResult::Invalid:
+      return validSsid(ssid) ? NetResult::InvalidPassword : NetResult::InvalidSsid;
+    case NetworkList::SaveResult::Full:
+      return NetResult::ListFull;
+    case NetworkList::SaveResult::Added:
+      return storeList(next) == NetResult::Ok ? NetResult::Added : NetResult::StoreFailed;
+    case NetworkList::SaveResult::Updated:
+      return storeList(next) == NetResult::Ok ? NetResult::Updated : NetResult::StoreFailed;
+  }
+  return NetResult::StoreFailed;
+}
+
+NetResult NetworkManager::checkIndex(size_t index, const char* ssid) const {
+  if (unavailable_) return NetResult::Unavailable;
+  if (ssid == nullptr || index >= list_.size() || strcmp(list_.at(index).ssid, ssid) != 0) {
+    return NetResult::NoSuchNetwork;
+  }
+  return NetResult::Ok;
+}
+
+NetResult NetworkManager::forget(size_t index, const char* ssid) {
+  const NetResult c = checkIndex(index, ssid);
+  if (c != NetResult::Ok) return c;
+  NetworkList next = list_;
+  next.forget(index);
+  return storeList(next);
+}
+
+NetResult NetworkManager::forgetAll() {
+  if (unavailable_) return NetResult::Unavailable;
+  return storeList(NetworkList());
+}
+
+NetResult NetworkManager::moveUp(size_t index, const char* ssid) {
+  const NetResult c = checkIndex(index, ssid);
+  if (c != NetResult::Ok) return c;
+  NetworkList next = list_;
+  if (!next.moveUp(index)) return NetResult::AtEdge;
+  return storeList(next);
+}
+
+NetResult NetworkManager::moveDown(size_t index, const char* ssid) {
+  const NetResult c = checkIndex(index, ssid);
+  if (c != NetResult::Ok) return c;
+  NetworkList next = list_;
+  if (!next.moveDown(index)) return NetResult::AtEdge;
+  return storeList(next);
+}
+
+NetResult NetworkManager::setPortalPassword(const char* a, size_t alen, const char* b, size_t blen) {
+  if (compiled_ != nullptr) return NetResult::PortalPwFixed;
+  if (unavailable_) return NetResult::Unavailable;
+  const NetResult r = checkPortalPassword(a, alen, b, blen);
+  if (r != NetResult::Ok) return r;
+  char pw[kPortalPwMax + 1];
+  memcpy(pw, a, alen);
+  pw[alen] = 0;
+  if (!store_.savePortalPassword(pw)) return NetResult::StoreFailed;
+  memcpy(stored_, pw, alen + 1);
+  pw_ = Pw::Valid;
+  return NetResult::Ok;
+}
+
+NetResult NetworkManager::clearPortalPassword() {
+  if (compiled_ != nullptr) return NetResult::PortalPwFixed;
+  if (unavailable_) return NetResult::Unavailable;  // fail closed: only wipe() reopens
+  if (!store_.clearPortalPassword()) return NetResult::StoreFailed;
+  memset(stored_, 0, sizeof stored_);
+  pw_ = Pw::Absent;
+  return NetResult::Ok;
+}
+
+NetResult NetworkManager::wipe() {
+  // Marked first: if the wipe then fails half-way, the old driver network
+  // still can't come back.
+  const bool marked = store_.setMigrated();
+  const bool wiped = store_.wipe();
+  list_.clear();
+  memset(stored_, 0, sizeof stored_);
+  pw_ = Pw::Absent;
+  unavailable_ = false;
+  if (!marked || !wiped) {
+    // Unknown state in flash: fail closed until a wipe succeeds.
+    pw_ = Pw::Unreadable;
+    unavailable_ = true;
+    return NetResult::StoreFailed;
+  }
+  return NetResult::Ok;
+}
+
+Migration NetworkManager::migrateLegacy(const char* ssid, const char* pass) {
+  if (unavailable_) return Migration::StoreFailed;
+  if (store_.migrated()) return Migration::AlreadyDone;
+  Migration m = Migration::NothingToImport;
+  if (ssid != nullptr && ssid[0] != 0) {
+    NetworkList next = list_;
+    const NetworkList::SaveResult s = next.save(ssid, pass);
+    // Updated: an earlier boot imported it but couldn't set the flag.
+    if (s == NetworkList::SaveResult::Added || s == NetworkList::SaveResult::Updated) {
+      if (storeList(next) != NetResult::Ok) return Migration::StoreFailed;
+      m = Migration::Imported;
+    } else {
+      m = Migration::NotImported;
+    }
+  }
+  // Without the flag the driver's copy must stay: the next boot repeats this
+  // (harmlessly, see Updated above).
+  if (!store_.setMigrated()) return Migration::StoreFailed;
+  return m;
+}
+
+}  // namespace tsync
