@@ -84,10 +84,44 @@
 #ifndef TSYNC_LINK_BAUD
 #define TSYNC_LINK_BAUD 115200
 #endif
-// Reported over the Lua link (HELLO). Bump on a release.
+// ------------------------------------------------- version and the image ----
+// Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
+// descriptor (docs/lua-link.md §7.1). Bump on a release.
 #ifndef TSYNC_FW_VERSION
-#define TSYNC_FW_VERSION "1.0.0"
+#define TSYNC_FW_VERSION "1.1.0"
 #endif
+// The full version: plus "+<commit>" when the build defines TSYNC_FW_REV (7
+// lowercase hex digits, set by tools/fw_version.py from git; a build without
+// git just has the semver).
+#ifdef TSYNC_FW_REV
+#define TSYNC_FW_VERSION_FULL TSYNC_FW_VERSION "+" TSYNC_FW_REV
+#else
+#define TSYNC_FW_VERSION_FULL TSYNC_FW_VERSION
+#endif
+// The board and build variant the image is for: a firmware update over the
+// link only installs an image whose descriptor says the same.
+#if defined(TSYNC_BOARD_XIAO_ESP32C3)
+#define TSYNC_BOARD_WORD "XIAO"
+#elif defined(TSYNC_BOARD_SUPERMINI_ESP32C3)
+#define TSYNC_BOARD_WORD "SUPERMINI"
+#else
+#define TSYNC_BOARD_WORD "OTHER"
+#endif
+#if defined(TSYNC_MODE_CRSF)
+#define TSYNC_VARIANT_WORD "CRSF"
+#else
+#define TSYNC_VARIANT_WORD "NMEA"
+#endif
+// A firmware installed over the link boots on trial: it confirms itself with
+// the first link request it answers (proof that the link works), and rolls
+// back to the previous firmware if none comes within this many seconds
+// (docs/lua-link.md §7.4). Long enough for the radio's tool to reconnect
+// after the restart, short enough that a firmware with a dead link doesn't
+// run for long. 60..3600.
+#ifndef TSYNC_UPDATE_TRIAL_S
+#define TSYNC_UPDATE_TRIAL_S 300
+#endif
+static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC_UPDATE_TRIAL_S: 60..3600");
 
 // ----------------------------------------------------------- NMEA output ----
 // EdgeTX starts its GPS port at 9600 baud and auto-detects from there.

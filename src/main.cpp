@@ -26,6 +26,7 @@
 #include "config.h"
 #include "crsf.h"
 #include "civil_time.h"
+#include "image_check.h"
 #include "join_watch.h"
 #include "link_handler.h"
 #include "network_manager.h"
@@ -45,7 +46,9 @@
 
 #if TSYNC_LUA_LINK
 #include <driver/gpio.h>
+#include <esp_err.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <esp_rom_sys.h>
 #endif
 
@@ -61,6 +64,23 @@ using tsync::SyncState;
 using tsync::UtcTime;
 
 #define LOG(...) Serial.printf(__VA_ARGS__)
+
+// ---------------------------------------------------- the image descriptor --
+// "TSYNC-IMAGE 1 <board> <variant> <version>", NUL-padded to 64 bytes, right
+// after the IDF's esp_app_desc_t in the app image (offset 288: the linker
+// script puts .rodata_custom_desc second in the first flash data segment). A
+// firmware update over the link checks an image's copy against this one's
+// board and variant before it writes anything (docs/lua-link.md §7.1);
+// tools/merge_bin.sh checks it in every image it publishes. setup() parses it
+// (which also keeps it from --gc-sections): HELLO and UINFO report what it
+// says, so there is one source for the version, board and variant.
+#define TSYNC_IMAGE_DESC_TEXT \
+  "TSYNC-IMAGE 1 " TSYNC_BOARD_WORD " " TSYNC_VARIANT_WORD " " TSYNC_FW_VERSION_FULL
+static_assert(sizeof(TSYNC_FW_VERSION_FULL) - 1 >= 1 && sizeof(TSYNC_FW_VERSION_FULL) - 1 <= tsync::image::kMaxVersion,
+              "TSYNC_FW_VERSION (with TSYNC_FW_REV): 1..32 characters");
+static_assert(sizeof(TSYNC_IMAGE_DESC_TEXT) <= tsync::image::kDescLen, "the image descriptor must fit 64 bytes");
+extern "C" __attribute__((section(".rodata_custom_desc"), used)) const char tsync_image_desc[tsync::image::kDescLen] =
+    TSYNC_IMAGE_DESC_TEXT;
 
 namespace {
 
@@ -80,6 +100,10 @@ volatile int32_t g_lastSyncUnix = 0;   // when SNTP last set the clock
 volatile uint8_t g_ntpServer = 0;      // 1..3: the server that answered last; 0 = none
 volatile uint32_t g_nmeaPairs = 0;     // sentence pairs queued so far (NMEA task)
 volatile bool g_linkScanning = false;  // Wi-Fi on for a Lua-link scan
+
+// This firmware's own descriptor (tsync_image_desc), parsed in setup().
+tsync::image::Desc g_desc;
+bool g_descOk = false;
 
 // ------------------------------------------------------- saved networks --
 // The portal's list and password live in NVS namespace "tsync_net" (list
@@ -706,14 +730,190 @@ static_assert(TSYNC_LINK_PIN_OK(TSYNC_LINK_TX_PIN) && TSYNC_LINK_PIN_OK(TSYNC_LI
 bool portalGuardHolds();  // the setup portal (below)
 
 HardwareSerial& LinkSerial = Serial0;  // UART0, routed through the GPIO matrix
+tsync::link::Handler* g_link = nullptr;  // set up in setup(), once g_builtInUsable is known
 
-#if defined(TSYNC_BOARD_XIAO_ESP32C3)
-const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "XIAO"};
-#elif defined(TSYNC_BOARD_SUPERMINI_ESP32C3)
-const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "SUPERMINI"};
-#else
-const tsync::link::LinkInfo kLinkInfo = {TSYNC_FW_VERSION, "OTHER"};
-#endif
+// A flash write stops every task that runs from flash, the NMEA task too,
+// but the UART keeps sending what is in its FIFO. Starting right after the
+// NMEA task has queued a pair (~82 ms on the wire) keeps the line busy for
+// that long into the write (docs/lua-link.md §5). Waits at most one NMEA
+// period (plus a margin).
+void waitForNmeaPair() {
+  const uint32_t seen = g_nmeaPairs;
+  const uint32_t t0 = millis();
+  while (g_nmeaPairs == seen && millis() - t0 < TSYNC_NMEA_PERIOD_MS + 20) delay(1);
+}
+
+// ------------------------------------------------- firmware update (§7) --
+// The inactive OTA slot for tsync::update::Session, which decides everything
+// (order, the head check, the hash, when to activate); this only drives
+// esp_ota_*. Each esp_err_t is logged. Nothing here can make a slot bootable
+// unless esp_ota_end() passed for the image written since the last begin().
+class EspOtaFlash : public tsync::update::Flash {
+ public:
+  uint32_t capacity() override {
+    const esp_partition_t* p = esp_ota_get_next_update_partition(nullptr);
+    return p != nullptr ? p->size : 0;
+  }
+
+  bool begin(uint32_t size) override {
+    abort();  // a handle still open from an earlier session goes first
+    const esp_partition_t* p = esp_ota_get_next_update_partition(nullptr);
+    if (p == nullptr) {
+      LOG("[ota] no inactive OTA slot\n");
+      return false;
+    }
+    // Sequential: erases nothing now; esp_ota_write() erases each sector as
+    // it gets there. Refused (ESP_ERR_OTA_ROLLBACK_INVALID_STATE) while this
+    // firmware is itself still on trial.
+    const esp_err_t e = esp_ota_begin(p, OTA_WITH_SEQUENTIAL_WRITES, &handle_);
+    if (e != ESP_OK) {
+      LOG("[ota] could not open slot %s: %s\n", p->label, esp_err_to_name(e));
+      return false;
+    }
+    part_ = p;
+    open_ = true;
+    written_ = 0;
+    LOG("[ota] receiving %lu bytes into slot %s (Wi-Fi stays off until the update ends)\n",
+        static_cast<unsigned long>(size), p->label);
+    return true;
+  }
+
+  bool write(const uint8_t* data, size_t n) override {
+    if (!open_) return false;
+    const uint32_t w0 = millis();
+    waitForNmeaPair();
+    const uint32_t t0 = millis();
+    const esp_err_t e = esp_ota_write(handle_, data, n);
+    const uint32_t ms = millis() - t0;
+    if (e != ESP_OK) {
+      LOG("[ota] flash write at %lu failed after %lu ms: %s\n", static_cast<unsigned long>(written_),
+          static_cast<unsigned long>(ms), esp_err_to_name(e));
+      return false;  // the session ends and calls abort()
+    }
+    written_ += n;
+    LOG("[link] flash write: %lu ms (update, %lu bytes in, %lu ms waiting for NMEA)\n", static_cast<unsigned long>(ms),
+        static_cast<unsigned long>(written_), static_cast<unsigned long>(t0 - w0));
+    return true;
+  }
+
+  bool finish() override {
+    if (!open_) return false;
+    open_ = false;  // esp_ota_end() releases the handle whatever it returns
+    // Reads the whole slot back: segments, and the appended SHA-256.
+    const uint32_t t0 = millis();
+    const esp_err_t e = esp_ota_end(handle_);
+    if (e != ESP_OK) {
+      LOG("[ota] the image in slot %s failed the IDF check: %s\n", part_ != nullptr ? part_->label : "?",
+          esp_err_to_name(e));
+      part_ = nullptr;
+      return false;
+    }
+    verified_ = true;
+    LOG("[ota] image verified (%lu bytes, %lu ms): waiting for UAPPLY\n", static_cast<unsigned long>(written_),
+        static_cast<unsigned long>(millis() - t0));
+    return true;
+  }
+
+  bool activate() override {
+    if (!verified_ || part_ == nullptr) {
+      LOG("[ota] nothing verified to activate\n");  // Session never asks for it then: a bug
+      return false;
+    }
+    verified_ = false;
+    // Checks the image once more, then writes otadata (a flash write).
+    waitForNmeaPair();
+    const uint32_t t0 = millis();
+    const esp_err_t e = esp_ota_set_boot_partition(part_);
+    LOG("[link] flash write: %lu ms (boot slot)\n", static_cast<unsigned long>(millis() - t0));
+    if (e != ESP_OK) {
+      LOG("[ota] could not make slot %s the boot slot: %s; the old firmware stays\n", part_->label,
+          esp_err_to_name(e));
+      part_ = nullptr;
+      return false;
+    }
+    LOG("[ota] slot %s is the boot slot: restarting into it once the reply is out\n", part_->label);
+    return true;
+  }
+
+  void abort() override {
+    if (open_) {
+      open_ = false;
+      const esp_err_t e = esp_ota_abort(handle_);
+      if (e != ESP_OK) LOG("[ota] esp_ota_abort: %s\n", esp_err_to_name(e));
+      LOG("[ota] update discarded (%lu bytes were in): the running firmware stays\n",
+          static_cast<unsigned long>(written_));
+    }
+    verified_ = false;
+    part_ = nullptr;
+  }
+
+ private:
+  const esp_partition_t* part_ = nullptr;
+  esp_ota_handle_t handle_ = 0;
+  bool open_ = false;      // handle_ is open (esp_ota_begin .. esp_ota_end/abort)
+  bool verified_ = false;  // esp_ota_end() passed for part_, not yet activated or dropped
+  uint32_t written_ = 0;
+};
+
+EspOtaFlash g_otaFlash;
+
+// Trial boot (docs/lua-link.md §7.4). The bootloader boots a freshly
+// activated slot as "pending verify"; verifyRollbackLater() (below) stops the
+// Arduino core from confirming it at once, so this firmware does: on the
+// first link request past the portal check (requestSeen), or, if none comes
+// within TSYNC_UPDATE_TRIAL_S, it rolls back.
+bool g_trial = false;             // running a pending-verify image
+bool g_trialOver = false;         // the deadline passed and the rollback didn't happen: don't retry it
+uint32_t g_trialStartMs = 0;
+bool g_bootConfirmed = false;     // this boot confirmed a freshly installed image (UINFO boot NEW)
+bool g_bootRolledBack = false;    // an earlier update was rolled back (UINFO boot RB)
+volatile bool g_restartAfterReply = false;  // UAPPLY succeeded: restart once the OK is out
+
+// Marks the running image valid (an otadata write). False: it stays on trial.
+bool confirmImage() {
+  waitForNmeaPair();
+  const esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+  if (e != ESP_OK) {
+    LOG("[ota] could not confirm this firmware: %s\n", esp_err_to_name(e));
+    return false;
+  }
+  g_trial = false;
+  return true;
+}
+
+void trialBegin() {
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  esp_ota_img_states_t st;
+  if (running != nullptr && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+    g_trial = true;
+    g_trialStartMs = millis();
+    LOG("[ota] new firmware on trial: the first link request confirms it, else it rolls back in %u s\n",
+        static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S));
+  }
+  g_bootRolledBack = esp_ota_get_last_invalid_partition() != nullptr;
+  if (g_bootRolledBack) LOG("[ota] an earlier update was rolled back (its slot is marked invalid)\n");
+}
+
+// From loop(): the trial's deadline.
+void trialPoll() {
+  if (!g_trial || g_trialOver || millis() - g_trialStartMs < TSYNC_UPDATE_TRIAL_S * 1000UL) return;
+  g_trialOver = true;
+  LOG("[ota] no link request within %u s of the update\n", static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S));
+  if (esp_ota_check_rollback_is_possible()) {
+    LOG("[ota] rolling back to the previous firmware\n");
+    delay(100);  // let the log line out
+    // Marks this slot invalid and restarts; returns only if that failed.
+    const esp_err_t e = esp_ota_mark_app_invalid_rollback_and_reboot();
+    LOG("[ota] rollback failed (%s): the previous firmware comes back at the next reset; a link request "
+        "before that still confirms this one\n",
+        esp_err_to_name(e));
+    return;
+  }
+  // Nothing valid to go back to: rolling back (or leaving it pending for the
+  // bootloader) could leave no firmware to boot. Keep this one.
+  LOG("[ota] no previous firmware to roll back to: keeping this one\n");
+  if (confirmImage()) LOG("[ota] this firmware is confirmed\n");
+}
 
 // Applies a changed portal list to the priority list, once no attempt (and
 // no link scan) runs; until then STATUS says "pend". The schedule follows:
@@ -900,20 +1100,31 @@ class EspLinkHost : public tsync::link::LinkHost {
     applyNetworks();
   }
 
-  // A flash write stops every task that runs from flash, the NMEA task too,
-  // but the UART keeps sending what is in its FIFO. Starting right after the
-  // NMEA task has queued a pair (~82 ms on the wire) keeps the line busy for
-  // that long into the write (docs/lua-link.md §5).
-  void beforeFlashWrite() override {
-    const uint32_t seen = g_nmeaPairs;
-    const uint32_t t0 = millis();
-    while (g_nmeaPairs == seen && millis() - t0 < TSYNC_NMEA_PERIOD_MS + 20) delay(1);
+  void beforeFlashWrite() override { waitForNmeaPair(); }
+  // An update's sector writes are logged by EspOtaFlash, without the wait
+  // for the NMEA pair that the handler's measure includes.
+  void flashWriteTook(uint32_t ms) override {
+    if (g_link != nullptr && g_link->updating()) return;
+    LOG("[link] flash write: %lu ms\n", static_cast<unsigned long>(ms));
   }
-  void flashWriteTook(uint32_t ms) override { LOG("[link] flash write: %lu ms\n", static_cast<unsigned long>(ms)); }
+
+  bool wifiInUse() override { return g_linkScanning || g_sync.windowOpen(); }
+  // The link works: a firmware on trial confirms itself. A failed confirm
+  // is tried again at the next request.
+  void requestSeen() override {
+    if (!g_trial) return;
+    if (!confirmImage()) {
+      LOG("[ota] trying again at the next request\n");
+      return;
+    }
+    g_bootConfirmed = true;
+    LOG("[ota] the link works: new firmware %s confirmed\n", g_descOk ? g_desc.version : TSYNC_FW_VERSION_FULL);
+  }
+  const char* bootState() override { return g_bootConfirmed ? "NEW" : (g_bootRolledBack ? "RB" : "-"); }
+  void restartAfterReply() override { g_restartAfterReply = true; }
 };
 
 EspLinkHost g_linkHost;
-tsync::link::Handler* g_link = nullptr;  // set up in setup(), once g_builtInUsable is known
 
 // UART0's TX now leads to the radio: keep the IDF console off it. ESP_LOGx
 // (the Wi-Fi driver too) and esp_rom_printf would otherwise come out there.
@@ -927,7 +1138,8 @@ void linkBegin() {
   esp_log_level_set("*", ESP_LOG_NONE);
   esp_log_set_vprintf(quietVprintf);
   esp_rom_install_channel_putc(1, nullptr);
-  LinkSerial.setRxBufferSize(512);
+  // A firmware update keeps several 234-byte UDATA lines in flight.
+  LinkSerial.setRxBufferSize(2048);
   LinkSerial.begin(TSYNC_LINK_BAUD, SERIAL_8N1, TSYNC_LINK_RX_PIN, TSYNC_LINK_TX_PIN);
   // Nothing wired: RX idles high instead of floating (the pad's pull-up
   // from reset, made explicit).
@@ -937,12 +1149,15 @@ void linkBegin() {
 // Reads what has arrived and answers complete requests (bounded per call).
 void linkPoll() {
   if (g_link == nullptr) return;
-  for (int budget = 512; budget > 0 && LinkSerial.available() > 0; --budget) {
+  // After UAPPLY's OK nothing more is read: loop() restarts next.
+  for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
     if (n > 0) LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
   }
   g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
 }
+
+bool updating() { return g_link != nullptr && g_link->updating(); }
 #endif
 
 // ------------------------------------------------------------ setup portal --
@@ -1495,13 +1710,26 @@ void runPortal() {
 // one-off retry (WiFiGeneric.cpp "first_connect") call WiFi.begin(), which
 // switches the station back on: switch it off again.
 void radioGuard() {
-  if (g_sync.radioActive() || g_linkScanning || g_portalRunning) return;
+#if TSYNC_LUA_LINK
+  const bool update = updating();  // Wi-Fi stays off for a whole update session
+#else
+  const bool update = false;
+#endif
+  if (!update && (g_sync.radioActive() || g_linkScanning || g_portalRunning)) return;
   if (WiFi.getMode() == WIFI_OFF) return;
   LOG("[wifi] radio on outside an attempt: off\n");
   wifiOff();
 }
 
 }  // namespace
+
+#if TSYNC_LUA_LINK
+// The Arduino core confirms a pending-verify image at boot unless this says
+// otherwise; here the link confirms it (trialBegin, requestSeen). Link builds
+// only: the CRSF build can't be updated over the link, and an image of it
+// must never roll back by itself.
+extern "C" bool verifyRollbackLater() { return true; }
+#endif
 
 void setup() {
   Serial.begin(115200);
@@ -1562,8 +1790,16 @@ void setup() {
       g_builtInUsable[g_builtInUsableCount++] = kBuiltIn[i];
     }
   }
+  g_descOk = tsync::image::parseDesc(reinterpret_cast<const uint8_t*>(tsync_image_desc), sizeof tsync_image_desc,
+                                     g_desc);
 #if TSYNC_LUA_LINK
-  static tsync::link::Handler link(g_linkHost, g_nets, g_builtInUsable, g_builtInUsableCount, kLinkInfo);
+  trialBegin();
+  // HELLO/UINFO say what the descriptor says. Unparsable (a build bug): the
+  // compiled-in words, and no updates.
+  static tsync::link::LinkInfo info = {TSYNC_FW_VERSION_FULL, TSYNC_BOARD_WORD, TSYNC_VARIANT_WORD};
+  if (g_descOk) info = {g_desc.version, g_desc.board, g_desc.variant};
+  static tsync::link::Handler link(g_linkHost, g_nets, g_builtInUsable, g_builtInUsableCount, info,
+                                   g_descOk ? &g_otaFlash : nullptr);
   g_link = &link;
 #endif
 
@@ -1581,6 +1817,11 @@ void setup() {
       "NMEA",
 #endif
       TSYNC_TX_PIN);
+  if (g_descOk) {
+    LOG("[tsync] firmware %s, board %s, variant %s\n", g_desc.version, g_desc.board, g_desc.variant);
+  } else {
+    LOG("[tsync] the image descriptor is unreadable (a build bug): no updates over the link\n");
+  }
 #if TSYNC_HAVE_SECRETS || defined(TSYNC_PORTAL_PASSWORD)
   LOG("[tsync] %s\n", kPrivateBuildMarker);
 #endif
@@ -1599,6 +1840,14 @@ void setup() {
 void loop() {
 #if TSYNC_LUA_LINK
   linkPoll();
+  if (g_restartAfterReply) {
+    LinkSerial.flush();  // UAPPLY's OK first
+    LOG("[ota] restarting into the new firmware\n");
+    wifiOff();   // off already (an update session keeps it off); belt and braces
+    delay(100);  // let the log line out
+    esp_restart();
+  }
+  trialPoll();
   if (g_linkPortal) {
     LinkSerial.flush();  // the OK first
     LOG("[link] setup portal (radio's request)\n");
@@ -1610,11 +1859,16 @@ void loop() {
   pollLinkScan();
   applyNetworks();
   // While the link's scan has Wi-Fi, the schedule waits (a scan is only
-  // started while no window is open, so this only delays a periodic re-sync).
-  if (!g_linkScanning) g_sync.step();
+  // started while no window is open, so this only delays a periodic re-sync),
+  // and so it does during a firmware update (UBEGIN needs Wi-Fi off; no
+  // window opens until the session ends).
+  if (!g_linkScanning && !updating()) g_sync.step();
+  radioGuard();
+  // An update streams ~40 lines a second: answer them quickly.
+  delay(updating() ? 2 : 20);
 #else
   g_sync.step();
-#endif
   radioGuard();
   delay(20);
+#endif
 }
