@@ -424,13 +424,15 @@ class ImageCheck(unittest.TestCase):
         self.assertEqual(self.reason(self.patched(32, le(0xABCD5433))), "APPDESC")
 
     def test_descriptor_grammar(self):
-        ok = [b"TSYNC-IMAGE 1 SUPERMINI CRSF 1", b"TSYNC-IMAGE 1 OTHER NMEA " + b"v" * 32,
+        ok = [b"TSYNC-IMAGE 1 SUPERMINI CRSF 1", b"TSYNC-IMAGE 1 XIAO NOLINK 1.1.0",
+              b"TSYNC-IMAGE 1 OTHER NMEA " + b"v" * 32,
               b"TSYNC-IMAGE 1 XIAO NMEA !~"]
         for d in ok:
             ll.check_image(make_image(desc=d))
         bad = [b"", b"TSYNC-IMAGE 1 XIAO NMEA", b"TSYNC-IMAGE 1 XIAO NMEA ", b"TSYNC-IMAGE 1 XIAO  NMEA 1.0",
                b"TSYNC-IMAGE 2 XIAO NMEA 1.0", b"TSYNC-IMAGES 1 XIAO NMEA 1.0", b"TSYNC-IMAGE 1 PICO NMEA 1.0",
-               b"TSYNC-IMAGE 1 XIAO SERIAL 1.0", b"TSYNC-IMAGE 1 XIAO NMEA " + b"v" * 33,
+               b"TSYNC-IMAGE 1 XIAO SERIAL 1.0", b"TSYNC-IMAGE 1 XIAO NOLINKS 1.0",
+               b"TSYNC-IMAGE 1 XIAO nolink 1.0", b"TSYNC-IMAGE 1 XIAO NMEA " + b"v" * 33,
                b"TSYNC-IMAGE 1 XIAO NMEA 1*0", b"TSYNC-IMAGE 1 XIAO NMEA 1.0 x", b" TSYNC-IMAGE 1 XIAO NMEA 1.0",
                b"TSYNC-IMAGE 1 XIAO NMEA 1.\x7f", b"TSYNC-IMAGE 1 XIAO NMEA 1.\x01",
                b"TSYNC-IMAGE 1 XIAO NMEA 1.\xff", b"TSYNC-IMAGE\xa01 XIAO NMEA 1", b"tsync-image 1 XIAO NMEA 1"]
@@ -655,20 +657,36 @@ class Update(unittest.TestCase):
         self.assertEqual(r.rc, 0, r.out)
         self.assertEqual(esp.cmds.count("UEND"), 1)
 
-    def test_reply_past_the_end(self):
-        esp = UpdateESP()
+    def test_reply_past_the_next_unsent_chunk_is_ignored(self):
+        # When chunk 3's reply is read, chunks up to 6 are out (the next unsent is 7): OK/GAP with
+        # n > 7 can't be a reply to them. Taken at its word it would skip chunks; ignored, the line
+        # times out and is sent again.
         count = ll.chunk_count(20000)
-        orig = esp.c_UDATA
-        esp.c_UDATA = lambda seq, b64: ["OK", str(count + 1)] if seq == "3" else orig(seq, b64)
-        r = Run(self, make_image(), "--yes", esp=esp)
-        self.assertEqual(r.rc, 1)
-        self.assertIn("wants chunk %d of %d" % (count + 1, count), r.out)
-        esp = UpdateESP()
-        orig2 = esp.c_UDATA
-        esp.c_UDATA = lambda seq, b64: ["ER", "GAP", str(count + 1)] if seq == "3" else orig2(seq, b64)
-        r = Run(self, make_image(), "--yes", esp=esp)
-        self.assertEqual(r.rc, 1)
-        self.assertIn("wants chunk", r.out)
+        for bogus in (["OK", "8"], ["OK", str(count)], ["OK", str(count + 1)], ["ER", "GAP", "8"],
+                      ["ER", "GAP", str(count + 1)]):
+            img = make_image()
+            esp = UpdateESP()
+            orig = esp.c_UDATA
+            first = []
+
+            def udata(seq, b64, _o=orig, _b=bogus, _f=first):
+                if seq == "3" and not _f:
+                    _f.append(1)
+                    return _b
+                return _o(seq, b64)
+            esp.c_UDATA = udata
+            r = Run(self, img, "--yes", esp=esp)
+            self.assertEqual(r.rc, 0, (bogus, r.out))
+            self.assertEqual(bytes(esp.flash[:len(img)]), img, bogus)
+            self.assertEqual(sum(1 for w in r.port.written if b" UDATA 3 " in w), 2, bogus)
+            self.assertEqual(esp.violations, [])
+            # ... and for ever: no progress, give up
+            esp = UpdateESP()
+            orig2 = esp.c_UDATA
+            esp.c_UDATA = lambda seq, b64, _o=orig2, _b=bogus: _b if seq == "3" else _o(seq, b64)
+            r = Run(self, img, "--yes", esp=esp)
+            self.assertEqual(r.rc, 1, bogus)
+            self.assertIn("no progress at chunk 3", r.out)
 
     def test_timeout_counts_from_the_oldest_line(self):
         # chunk 0's reply comes 0.5 s late, so chunk 4 goes out then; the replies to 1-4 are lost.
@@ -774,6 +792,7 @@ class Update(unittest.TestCase):
         cases = [
             (make_image(board="SUPERMINI"), "for SUPERMINI, the ESP32 is a XIAO", True),
             (make_image(variant="CRSF"), "the CRSF variant, the ESP32 runs NMEA", True),
+            (make_image(variant="NOLINK"), "built without the Lua link: the radio would lose its link", True),
             (merged, "merged-*.bin", False),
             (good[:-1] + b"\0", "damaged", False),
             (good[:300], "too small", False),
@@ -951,6 +970,24 @@ class Update(unittest.TestCase):
         sent = sum(1 for w in r.port.written if b" HELLO*" in w)
         self.assertTrue(11 <= sent <= 15, sent)
 
+    def test_rb_needs_the_old_version(self):
+        # boot RB but a firmware that is neither: not "rolled back to" anything we know
+        esp = UpdateESP()
+        esp.rollback = True
+        esp.restart = lambda: (setattr(esp, "sess", None), setattr(esp, "boot", "RB"),
+                               setattr(esp, "fw", "0.9.0"))
+        r = Run(self, make_image(), "--yes", esp=esp)
+        self.assertEqual(r.rc, 1)
+        self.assertNotIn("rolled back", r.out)
+        self.assertIn("still runs 0.9.0: the update didn't take (boot RB", r.out)
+        # the new version with boot RB (an earlier update rolled back, then this one ...): not a success
+        esp = UpdateESP()
+        esp.restart = lambda: (setattr(esp, "sess", None), setattr(esp, "boot", "RB"),
+                               setattr(esp, "fw", "1.2.0"))
+        r = Run(self, make_image(), "--yes", esp=esp)
+        self.assertEqual(r.rc, 1)
+        self.assertIn("still runs 1.2.0: the update didn't take (boot RB", r.out)
+
     def test_rolled_back(self):
         esp = UpdateESP()
         esp.rollback = True
@@ -975,7 +1012,7 @@ class Update(unittest.TestCase):
         esp.restart = lambda: setattr(esp, "sess", None)    # UAPPLY OK, but nothing changes
         r = Run(self, make_image(), "--yes", esp=esp)
         self.assertEqual(r.rc, 1)
-        self.assertIn("the update didn't take: the ESP32 runs 1.0.0 (boot -, session IDLE)", r.out)
+        self.assertIn("still runs 1.0.0: the update didn't take (boot -, session IDLE)", r.out)
 
     def test_success_needs_the_new_version_and_boot_new(self):
         # the running firmware was itself freshly installed (boot NEW), and UAPPLY changes nothing
@@ -984,13 +1021,13 @@ class Update(unittest.TestCase):
         esp.restart = lambda: setattr(esp, "sess", None)
         r = Run(self, make_image(), "--yes", esp=esp)
         self.assertEqual(r.rc, 1)
-        self.assertIn("didn't take: the ESP32 runs 1.0.0 (boot NEW", r.out)
+        self.assertIn("still runs 1.0.0: the update didn't take (boot NEW", r.out)
         # a reinstall of the same version that didn't restart into the new slot
         esp = UpdateESP(fw="1.2.0")
         esp.restart = lambda: setattr(esp, "sess", None)
         r = Run(self, make_image(), "--yes", esp=esp)
         self.assertEqual(r.rc, 1)
-        self.assertIn("didn't take: the ESP32 runs 1.2.0 (boot -", r.out)
+        self.assertIn("still runs 1.2.0: the update didn't take (boot -", r.out)
 
     def test_reinstall_same_version(self):
         esp = UpdateESP(fw="1.2.0")

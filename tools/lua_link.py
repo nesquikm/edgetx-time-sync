@@ -439,7 +439,7 @@ APP_DESC_MAGIC = 0xABCD5432
 CHIP_ESP32C3 = 0x0005
 MERGED_APP_OFFSET = 0x10000   # where merged-*.bin carries the app (after the bootloader)
 BOARDS = ("XIAO", "SUPERMINI", "OTHER")
-VARIANTS = ("NMEA", "CRSF")
+VARIANTS = ("NMEA", "CRSF", "NOLINK")   # NOLINK: built without the Lua link
 
 IMAGE_TEXT = {
     "SMALL": "too small for a firmware image (%d bytes at least)" % MIN_IMAGE,
@@ -986,8 +986,8 @@ def send_chunks(link, image, count, progress=None):
                     n = int(_uint(n))
                 except (ProtocolError, TypeError):
                     raise LinkError("malformed reply to UDATA: %s" % " ".join(tokens))
-                if n > count:
-                    raise LinkError("the ESP32 wants chunk %d of %d" % (n, count))
+                if n > nxt:
+                    continue            # acks a chunk not sent yet: not a reply to us, ignore it
                 done = max(done, n)
                 sent = [s for s in sent if s[1] >= done]
                 restart = d["ok"] == "0"
@@ -1039,7 +1039,11 @@ def _ubegin(link, size, sha, out):
 
 
 def _after_restart(link, old, new):
-    """Section 7.3 rule 5: HELLO every second until the ESP32 answers, then UINFO. -> exit code."""
+    """Section 7.3 rule 5: HELLO every second until the ESP32 answers, then UINFO. -> (message, exit code).
+
+    Updated: the new version and boot NEW. Rolled back: the old version and boot RB. Anything else
+    (also the old firmware answering just before its restart) is polled again until 30 s, then
+    reported as "still runs <fw>: the update didn't take"."""
     end = link.clock() + REBOOT_WAIT_S
     last = None
     link.sleep(1.0)               # let the old firmware restart first
@@ -1052,7 +1056,7 @@ def _after_restart(link, old, new):
         if last is not None:
             if last["boot"] == "NEW" and last["fw"] == new:
                 return "updated: %s -> %s" % (old, new), 0
-            if last["boot"] == "RB":
+            if last["boot"] == "RB" and last["fw"] == old:
                 return ("rolled back to %s: the new firmware didn't start (the ESP32 marked it invalid)"
                         % last["fw"]), 1
         if link.clock() >= end:
@@ -1061,7 +1065,7 @@ def _after_restart(link, old, new):
     if last is None:
         return ("no answer after the restart (%d s): if the new firmware's link doesn't work, the ESP32 "
                 "rolls back by itself within 5 minutes or at its next power cycle" % REBOOT_WAIT_S), 1
-    return ("the update didn't take: the ESP32 runs %s (boot %s, session %s)"
+    return ("still runs %s: the update didn't take (boot %s, session %s)"
             % (last["fw"], last["boot"], last["sess"])), 1
 
 
@@ -1085,6 +1089,9 @@ def cmd_update(link, a, out):
     old, new = info["fw"], img["version"]
     if img["board"] != info["board"]:
         raise UpdateFailed("the image is for %s, the ESP32 is a %s: nothing sent" % (img["board"], info["board"]))
+    if img["variant"] == "NOLINK":
+        raise UpdateFailed("the image was built without the Lua link: the radio would lose its link to the "
+                           "ESP32 (and the update could never be confirmed); nothing sent")
     if img["variant"] != info["variant"]:
         raise UpdateFailed("the image is the %s variant, the ESP32 runs %s: nothing sent"
                            % (img["variant"], info["variant"]))
