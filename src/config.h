@@ -64,15 +64,17 @@
 #error "TSYNC_LUA_LINK needs the NMEA build: the CRSF bay route has no AUX2 (docs/lua-link.md)"
 #endif
 // UART0 through the GPIO matrix (docs/electrical.md §3): GND, TX -> 1 kOhm ->
-// AUX2 RX, AUX2 TX -> 1 kOhm -> small-signal Schottky (cathode to the radio)
-// -> RX; never AUX2's 5V or CS. GPIO20 (XIAO D7) is UART0's own RX pin, with a
+// AUX2 RX, AUX2 TX -> 1 kOhm -> small-signal Schottky (cathode to the radio) ->
+// RX; never AUX2's 5V or CS. GPIO20 (XIAO D7) is UART0's own RX pin, with a
 // pull-up from reset: the diode lets the radio only pull it low, so its
 // idle-high TX can't back-power the ESP32 while AUX1 power is off (the 1 kOhm
-// limits the current should the diode ever be bridged or reversed). GPIO6 (XIAO D4, MTCK) is the
-// only free pin on both boards with a weak pull-up from reset release, so the
-// radio's RX sees an idle-high line through boot; not a strapping pin, no
-// boot-time glitch beyond ~5 ns, and the built-in USB-JTAG (default eFuses)
+// limits the current should the diode ever be bridged or reversed). GPIO6 (XIAO
+// D4, MTCK) is the only free pin on both boards with a weak pull-up from reset
+// release, so the radio's RX sees an idle-high line through boot; not a
+// strapping pin, no boot-time glitch beyond ~5 ns, and the built-in USB-JTAG
 // never drives it.
+// (The pull-up holds while EFUSE_DIS_PAD_JTAG is 0, the default; burnt to 1,
+// GPIO6 floats until the firmware takes it.)
 #ifndef TSYNC_LINK_RX_PIN
 #define TSYNC_LINK_RX_PIN 20
 #endif
@@ -172,9 +174,9 @@
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
 // (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
 // doing. With the defaults the ESP32 is radio-silent no later than ~3
-// minutes after it powers up (3 s + 150 s, plus up to ~5 s if a blocking
-// scan is still running at the deadline). The setup portal, which only opens
-// on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
+// minutes after it powers up (3 s + 150 s, plus up to ~4 s if a blocking
+// scan is still running at the deadline: 13 channels x 300 ms). The setup
+// portal, which only opens on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
 #define TSYNC_WIFI_WINDOW_S 150
 #endif

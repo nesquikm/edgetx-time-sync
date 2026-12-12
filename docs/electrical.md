@@ -23,7 +23,7 @@ and 49); the values cited here are identical in both. Table 7 (pin definitions) 
 | Fact | Status | Source |
 |---|---|---|
 | AUX1 is `UART5`: TX = PB6, RX = PB5. Its power switch is GPIO PB7, driven by the port's *Port power* setting (that it switches the header's 5V pin: 🟡 measure) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
-| AUX2 is `USART3`: TX = PB10, RX = PB11. Its power switch is GPIO PC13 (that it switches the header's 5V pin: 🟡 measure). It exists because `BLUETOOTH` is off by default | ✅ source, 🟡 that release binaries use the defaults | same file, `AUX2_SERIAL_*`; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) |
+| AUX2 is `USART3`: TX = PB10, RX = PB11. Its power switch is GPIO PC13 (that it switches the header's 5V pin: 🟡 measure). It exists because `BLUETOOTH` is off by default, and the release builds keep the default: they pass only `-DPCB=TX16SMK3` | ✅ | same file, `AUX2_SERIAL_*`; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt); [`tools/build-common.sh`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/tools/build-common.sh) lines 143–144, [`build_fw.yml`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/.github/workflows/build_fw.yml) lines 106 and 139 (tag builds, no extra options) |
 | Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer (a member of the EdgeTX GitHub organisation) says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
 | JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered | JST GH series |
 | Mainboard `TX16S-MK3_V1.4.4`: 4-pin header silkscreened `UART5` with **GND, 5V, RX, TX** | 🟡 silkscreen reported on V1.4.4 boards; other revisions may differ | — |
@@ -106,7 +106,7 @@ The firmware keeps the power demand low on purpose:
   only runs a UART. The chip draws 23–28 mA at 160 MHz with Wi-Fi clock-gated (✅ ESP32-C3 datasheet v2.5, Table 5-8, modem-sleep);
   it can be higher during flash access (footnote 3 of the same table quotes 10 mA for SPI 2-line flash); allow
   about 25–45 mA for the whole board (🟡).
-- If the first attempt fails (no join within 25 s, or no NTP answer within 30 s), it makes a second attempt 30 s
+- If the first attempt fails (no join within 30 s, or no NTP answer within 30 s), it makes a second attempt 30 s
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
   power-up, so with the defaults **all Wi-Fi activity ends within about 3 minutes of the ESP32 powering up**
@@ -234,7 +234,8 @@ has **three wires: GND and the two signals. Never the AUX2 header's 5V**: the ES
 |---|---|---|
 | AUX2 = USART3, TX **PB10**, RX **PB11**, power switch PC13; compiled into the MK3 release build (Bluetooth off) | ✅ | `targets/tx16smk3/hal.h`, `targets/tx16smk3/CMakeLists.txt`, `boards/generic_stm32/aux_ports.cpp` |
 | AUX2 may be set to **LUA** while AUX1 is GPS; only one port can be in LUA mode | ✅ | `gui/gui_common.cpp` `isSerialModeAvailable`, `serial.cpp` |
-| LUA mode runs at **115200 8N1**; the AUX2 receive buffer is a 512-byte ring that fills whether or not a script runs | ✅ | `serial.cpp`, `aux_ports.cpp` |
+| LUA mode starts at **115200 8N1** by default (`LUA_DEFAULT_BAUDRATE`); a script could change it with `setSerialBaudrate()`, and the TimeSync tool never does | ✅ | `serial.cpp` `serialSetupPort()`, `boards/rm-h750/board.h` (the MK3 sets `BOARD rm-h750`), `lua/api_general.cpp` |
+| The AUX2 receive buffer is a **512-byte ring** filled by circular DMA, whether or not a script reads it. Nothing detects an overrun: the DMA write position simply laps the read position, so more than 512 unread bytes are lost | ✅ | [`aux_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/aux_ports.cpp) lines 32–36 (512 with `SDRAM`, which the MK3 sets: `targets/tx16smk3/CMakeLists.txt`); `stm32_usart_driver.cpp` line 347 (`LL_DMA_MODE_CIRCULAR`); `stm32_serial_driver.cpp` `stm32_serial_get_byte()`, lines 421–451 (write index = length − DMA count) |
 | In UART mode both pins are alternate-function pins with the MCU's pull-up/pull-down **off**, so the radio's TX is push-pull and **idles high (~3.3 V)** and its RX floats | ✅ | `serial.cpp` (`ETX_Dir_TX_RX`), `stm32_gpio.cpp` `gpio_init_af()` |
 | The radio's TX idles high **whatever AUX2's *Port power* says** (that switch only drives the header's 5V pin), i.e. also while AUX1's power, and so the ESP32, is off | 🟡 follows from the rows above | — |
 | PB10/PB11 are **FT_f** pins; positive injection is "not possible" on them (no clamp to VDD) | ✅ | DS12556 Rev 8 Table 7, Table 10 note 3 |
@@ -250,7 +251,7 @@ has **three wires: GND and the two signals. Never the AUX2 header's 5V**: the ES
 | Broken out on both boards | XIAO **D7**, SuperMini **20** (often "RX") | XIAO **D4**, SuperMini **6** | ✅ board pinouts |
 | Not a strapping pin (2, 8, 9) | ✅ | ✅ | ESP32-C3 datasheet v2.5 Table 3-1 |
 | Not GPIO21 (the NMEA line), not the LED (8), BOOT (9), flash (11–17) or USB (18, 19) | ✅ | ✅ | `static_assert`s in `src/main.cpp` |
-| State from reset release until the firmware starts | input **with weak pull-up** ("IE, WPU") | input with weak pull-up while the JTAG pad function is on (default eFuses): the radio's RX sees idle-high through the boot | ✅ datasheet Table 2-1 and note 6 |
+| State from reset release until the firmware starts | input **with weak pull-up** ("IE, WPU") | input with weak pull-up while the JTAG pad function is on, i.e. while the eFuse `EFUSE_DIS_PAD_JTAG` is 0 (the default; burnt to 1, the pin floats instead): the radio's RX sees idle-high through the boot | ✅ datasheet Table 2-1 and note 6 |
 | Power-up glitch | ~5 ns low (irrelevant through the diode, below) | ~5 ns low: shorter than 1/1000 of a bit at 115200 | ✅ datasheet Table 2-2 |
 | ROM boot log | the ROM prints only on GPIO21 and USB, never on GPIO6 | | ✅ datasheet §3.2; esptool boot-mode docs |
 

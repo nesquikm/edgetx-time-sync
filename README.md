@@ -417,7 +417,7 @@ python3 tools/lua_link.py --self-test                                         # 
 over ~250 ms would make the radio's GPS port re-lock).
 
 **(d) The radio tool without a radio: EdgeTX Companion's simulator.** Companion's **TX16S MK3** simulator (800×480)
-runs Lua tools with real serial ports: its window menu **Serial Ports** maps the simulated AUX1/AUX2 to host serial
+runs Lua tools with real serial ports: its **Tools → Serial Ports** menu maps the simulated AUX1/AUX2 to host serial
 devices (✅ EdgeTX source: `companion/src/simulation/hostserialconnector.cpp`, `simulatormainwindow.ui`;
 `targets/simu/opentxsimulator.cpp` installs the host driver on both AUX ports). The standalone SDL simulator has
 only a null serial driver: use Companion's. Copy `radio/SCRIPTS/` into the simulator's SD folder (profile *SD
