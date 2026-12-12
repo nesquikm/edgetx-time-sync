@@ -17,6 +17,8 @@ secrets.h.bak
 *.swp
 *~
 compile_commands.json
+# tools/package_release.sh output (release files)
+dist/
 __pycache__/
 *.pyc
 
