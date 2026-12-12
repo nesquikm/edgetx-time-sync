@@ -32,6 +32,13 @@ struct NetAction {
 // Anything else: Invalid. The SSID check is NetworkManager's.
 NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen);
 
+// True if a request's Host header names the portal itself: exactly the
+// access point's IP (apIp, dotted), or that IP with ":" and the server's
+// port (decimal, no leading zero). A page from any other origin (a DNS
+// rebinding name, another site in the phone's browser) sends its own name,
+// so its POSTs are refused. Empty or null: false.
+bool portalHostAllowed(const char* host, size_t hostLen, const char* apIp, uint16_t port);
+
 // The body of the network page. builtIn: the usable secrets.h networks in
 // file order. editable = false (open first-setup access point): no buttons,
 // and no network names at all, only counts. listLocked: the stored list has

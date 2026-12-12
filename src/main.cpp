@@ -1111,6 +1111,27 @@ void sendPage(WiFiManager& wm, int code, const char* title, const std::string& b
   wm.server->send(code, FPSTR(HTTP_HEAD_CT), page);
 }
 
+// WiFiManager's web server port (its default; never changed here).
+constexpr uint16_t kPortalHttpPort = 80;
+
+// A POST that changes something must name the portal itself in its Host
+// header (the access point's IP, as WiFiManager's captive-portal redirect
+// sends the phone to): a page from another origin, e.g. a name that a
+// rebinding DNS points at this address, can't submit forms here. (The
+// WebServer keeps the last Host it saw when a request has none; a browser
+// always sends one, and a hand-made request from someone on the access point
+// gains nothing by leaving it out.)
+bool portalHostOk(WiFiManager& wm, const char* what) {
+  const String host = wm.server->hostHeader();
+  const String ip = WiFi.softAPIP().toString();
+  if (tsync::portalHostAllowed(host.c_str(), host.length(), ip.c_str(), kPortalHttpPort)) return true;
+  LOG("[portal] %s refused: Host is not the portal's address\n", what);
+  const std::string msg =
+      "Refused: open this page from the portal's own address, http://" + std::string(ip.c_str()) + "/";
+  sendPage(wm, 403, "Refused", tsync::renderResultBody(msg.c_str()));
+  return false;
+}
+
 const char kMenuNetworks[] = "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
 
 // POST /wifisave, in place of WiFiManager's: checks everything (SSID,
@@ -1123,6 +1144,7 @@ void handleSave(WiFiManager& wm) {
     sendPage(wm, 405, "Not saved", tsync::renderResultBody("Use the Configure WiFi page to save a network."));
     return;
   }
+  if (!portalHostOk(wm, "save")) return;
   if (g_pending.pending) {
     sendPage(wm, 409, "Busy", tsync::renderResultBody("A network is being tried already."));
     return;
@@ -1167,6 +1189,7 @@ void handleNetworks(WiFiManager& wm) {
     sendPage(wm, 405, "Saved networks", tsync::renderResultBody("Not allowed."));
     return;
   }
+  if (!portalHostOk(wm, "network change")) return;
   if (!editable) {
     sendPage(wm, 403, "Saved networks", tsync::renderResultBody("Set a setup password first (save a network)."));
     return;

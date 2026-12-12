@@ -41,6 +41,44 @@ static NetAction act(const char* a, const char* i) {
 
 static bool invalid(const NetAction& n) { return n.kind == NetAction::Kind::Invalid; }
 
+// --- the Host check ---
+
+static bool hostOk(const char* h, const char* ip = "192.168.4.1", uint16_t port = 80) {
+  return portalHostAllowed(h, h ? strlen(h) : 0, ip, port);
+}
+
+static void test_host_check_accepts_the_portal() {
+  TEST_ASSERT_TRUE(hostOk("192.168.4.1"));
+  TEST_ASSERT_TRUE(hostOk("192.168.4.1:80"));
+  TEST_ASSERT_TRUE(hostOk("10.0.0.1:8080", "10.0.0.1", 8080));
+  TEST_ASSERT_TRUE(hostOk("10.0.0.1:65535", "10.0.0.1", 65535));
+}
+
+static void test_host_check_refuses_others() {
+  TEST_ASSERT_FALSE(hostOk(nullptr));
+  TEST_ASSERT_FALSE(hostOk(""));
+  TEST_ASSERT_FALSE(hostOk("evil.example"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1.evil.example"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.10"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4."));
+  TEST_ASSERT_FALSE(hostOk("x192.168.4.1"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:81"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:080"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:8"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:800"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:8a"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:80 "));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1;80"));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:65616", "192.168.4.1", 80));  // 80 + 65536
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1:100000", "192.168.4.1", 34464));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1", "", 80));
+  TEST_ASSERT_FALSE(hostOk("192.168.4.1", nullptr, 80));
+  // The length given is what counts: a NUL inside never matches.
+  TEST_ASSERT_FALSE(portalHostAllowed("192.168.4.1\0x", 13, "192.168.4.1", 80));
+  TEST_ASSERT_FALSE(portalHostAllowed("192.168.4.1", 10, "192.168.4.1", 80));
+}
+
 // --- result texts ---
 
 static void test_networks_page_locked_list() {
@@ -347,6 +385,8 @@ static void test_index_with_colon_is_invalid() {
 
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_host_check_accepts_the_portal);
+  RUN_TEST(test_host_check_refuses_others);
   RUN_TEST(test_result_text_locked_list);
   RUN_TEST(test_networks_page_locked_list);
   RUN_TEST(test_networks_page_full_first_setup);

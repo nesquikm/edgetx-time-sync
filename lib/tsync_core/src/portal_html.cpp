@@ -100,6 +100,22 @@ NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen)
   return r;
 }
 
+bool portalHostAllowed(const char* host, size_t hostLen, const char* apIp, uint16_t port) {
+  if (host == nullptr || apIp == nullptr) return false;
+  const size_t ipLen = strlen(apIp);
+  if (ipLen == 0 || hostLen < ipLen || memcmp(host, apIp, ipLen) != 0) return false;
+  if (hostLen == ipLen) return true;
+  const char* p = host + ipLen;
+  const size_t plen = hostLen - ipLen - 1;
+  if (*p != ':' || plen < 1 || plen > 5 || p[1] == '0') return false;
+  uint32_t v = 0;
+  for (size_t j = 1; j <= plen; ++j) {
+    if (p[j] < '0' || p[j] > '9') return false;
+    v = v * 10 + static_cast<uint32_t>(p[j] - '0');
+  }
+  return v == port;
+}
+
 std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtIn, size_t builtInCount,
                                bool editable, bool listLocked) {
   std::string p = kStyle;
