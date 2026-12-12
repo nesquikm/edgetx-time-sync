@@ -65,6 +65,13 @@ const char kLockedListText[] =
     "The saved list was written by a newer firmware: it is not used, and can't be changed here until it is "
     "cleared (Forget all saved networks, the radio's TimeSync tool, or the BOOT reset).";
 
+// A full list while the access point has no password: nothing can be added
+// (first setup only adds) or forgotten (nothing is listed) here.
+const char kFullFirstSetupText[] =
+    "The list is full (5 networks) and this access point has no setup password yet, so nothing can be saved "
+    "here. Set the setup password, or forget a network, with the radio's TimeSync tool (Lua link); or use the "
+    "BOOT reset, which also erases the saved networks.";
+
 }  // namespace
 
 NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen) {
@@ -102,6 +109,7 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
          " built in. They can be listed and changed once this access point has a password: save a network "
          "first (Configure WiFi).</p>";
     if (listLocked) p += std::string("<p>") + kLockedListText + "</p>";
+    if (list.full()) p += std::string("<p>") + kFullFirstSetupText + "</p>";
     return p;
   }
   p += "<h3>Built in</h3>";
@@ -139,8 +147,11 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
   return p;
 }
 
-const char* portalResultText(NetResult r, bool listLocked) {
+static_assert(TSYNC_PORTAL_MAX_NETWORKS == 5, "update kFullFirstSetupText");
+
+const char* portalResultText(NetResult r, bool listLocked, bool firstSetup) {
   if (r == NetResult::Unavailable && listLocked) return kLockedListText;
+  if (r == NetResult::ListFull && firstSetup) return kFullFirstSetupText;
   return describe(r);
 }
 

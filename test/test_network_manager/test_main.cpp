@@ -427,6 +427,56 @@ static void test_after_first_setup_portal_fields_ignored() {
   TEST_ASSERT_EQUAL_STRING("saveList", store->log[0].c_str());
 }
 
+// The list is kept, the password gone (e.g. cleared over the Lua link):
+// first setup again, on an open access point.
+void listWithoutPassword(size_t n) {
+  storedWith(n);
+  store->hasPw = false;
+  store->pw.clear();
+}
+
+// First setup only adds: a saved SSID is refused, but only at commit (after
+// the join), so checkSave answers the same for saved and unknown names.
+static void test_first_setup_never_overwrites_saved_network() {
+  listWithoutPassword(2);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net0", "evil-twin-pw", kPortalPw, kPortalPw) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "other", "evil-twin-pw", kPortalPw, kPortalPw) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net0", "evil-twin-pw", nullptr, nullptr) == NetResult::PortalPwMissing);
+  TEST_ASSERT_TRUE(checkSaveC(m, "other", "evil-twin-pw", nullptr, nullptr) == NetResult::PortalPwMissing);
+  TEST_ASSERT_TRUE(m.commitSave("net0", "evil-twin-pw", kPortalPw) == NetResult::Unchanged);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_EQUAL_STRING("password1", m.list().at(0).pass);
+  TEST_ASSERT_EQUAL_STRING("password1", storedList().at(0).pass);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_FALSE(store->hasPw);
+  // A new name is added, with the password.
+  TEST_ASSERT_TRUE(m.commitSave("other", "password2", kPortalPw) == NetResult::Added);
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_EQUAL_UINT(3, storedList().size());
+  // Once a password is set, updating in place works again.
+  TEST_ASSERT_TRUE(m.commitSave("net0", "password9", nullptr) == NetResult::Updated);
+  TEST_ASSERT_EQUAL_STRING("password9", storedList().at(0).pass);
+}
+
+// A full list during first setup refuses every name alike.
+static void test_first_setup_full_list_refuses_every_name() {
+  listWithoutPassword(kPortalMaxNetworks);
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::OpenFirstSetup);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net3", "password2", kPortalPw, kPortalPw) == NetResult::ListFull);
+  TEST_ASSERT_TRUE(checkSaveC(m, "visitor", "password2", kPortalPw, kPortalPw) == NetResult::ListFull);
+  TEST_ASSERT_TRUE(m.commitSave("net3", "password2", kPortalPw) == NetResult::ListFull);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  // The other channel: a password from the link, then the portal works.
+  TEST_ASSERT_TRUE(m.setPortalPassword(kPortalPw, strlen(kPortalPw), kPortalPw, strlen(kPortalPw)) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "net3", "password2", nullptr, nullptr) == NetResult::Ok);
+  TEST_ASSERT_TRUE(checkSaveC(m, "visitor", "password2", nullptr, nullptr) == NetResult::ListFull);
+}
+
 static void test_compiled_password_wins() {
   store->putPassword(kPortalPw);
   NetworkManager m(*store, kCompiledPw);
@@ -993,6 +1043,8 @@ int main() {
   RUN_TEST(test_first_setup_commit_stores_password_before_list);
   RUN_TEST(test_first_setup_persists_across_reboot);
   RUN_TEST(test_after_first_setup_portal_fields_ignored);
+  RUN_TEST(test_first_setup_never_overwrites_saved_network);
+  RUN_TEST(test_first_setup_full_list_refuses_every_name);
   RUN_TEST(test_compiled_password_wins);
   RUN_TEST(test_compiled_password_never_needs_portal_pw);
   RUN_TEST(test_compiled_ignores_invalid_stored_password);

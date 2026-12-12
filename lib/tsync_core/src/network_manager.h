@@ -9,6 +9,13 @@
 //   - else (first setup) the access point is open, and saving a network
 //     REQUIRES setting a portal password at the same time (checkSave). From
 //     then on the access point is never open again, until wipe().
+//     First setup only ADDS: an SSID that is already saved is refused (so a
+//     look-alike network can't take over its entry), but only after the
+//     test join (commitSave), so the open access point never tells which
+//     names are saved. For the same reason a full list refuses every save
+//     during first setup: the setup password must then come from another
+//     channel (the Lua link's PPWSET), or a network must be forgotten there
+//     first, or the BOOT reset clears everything.
 //   - a stored password that fails validation, or storage that can't be
 //     read: the portal refuses to open (fail closed); wipe() recovers.
 // A list stored by a newer firmware (an unknown format version) is not used
@@ -72,7 +79,8 @@ enum class NetResult : uint8_t {
   PortalPwFixed,    // compiled in: can't be set or cleared
   StoreFailed,      // nothing changed
   Unavailable,      // storage unreadable at load: no changes allowed
-  Unchanged,        // addOrUpdate: saved with this password already (nothing written)
+  Unchanged,        // nothing written: addOrUpdate, saved with this password already;
+                    // commitSave, first setup and the SSID is saved already
 };
 
 // A short English description, for pages and logs.
@@ -115,7 +123,8 @@ class NetworkManager {
                       size_t pw1Len, const char* portalPw2, size_t pw2Len) const;
   // After a successful join: re-checks, stores the portal password first if
   // this is first setup (newPortalPw, else ignored), then the network.
-  // Returns Added or Updated on success.
+  // Returns Added or Updated on success. First setup with an SSID that is
+  // already saved: Unchanged, nothing written.
   NetResult commitSave(const char* ssid, const char* pass, const char* newPortalPw);
   // Without the portal-password requirement (a channel that is already
   // trusted, e.g. a wired one): add at the bottom or update in place.

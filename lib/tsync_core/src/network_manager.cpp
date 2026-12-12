@@ -155,8 +155,11 @@ NetResult NetworkManager::checkSave(const char* ssid, size_t ssidLen, const char
   if (unavailable_ || locked_) return NetResult::Unavailable;
   if (!validSsid(ssid, ssidLen)) return NetResult::InvalidSsid;
   if (!validNetworkPassword(pass, passLen)) return NetResult::InvalidPassword;
-  if (list_.full() && list_.find(ssid) < 0) return NetResult::ListFull;
-  if (portalAuth() == PortalAuth::OpenFirstSetup) {
+  const bool firstSetup = portalAuth() == PortalAuth::OpenFirstSetup;
+  // First setup only adds (commitSave), and must not look at the name here:
+  // the answer would tell anyone on the open access point what is saved.
+  if (list_.full() && (firstSetup || list_.find(ssid) < 0)) return NetResult::ListFull;
+  if (firstSetup) {
     const NetResult r = checkPortalPassword(portalPw1, pw1Len, portalPw2, pw2Len);
     if (r != NetResult::Ok) return r;
   }
@@ -171,6 +174,9 @@ NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const c
   const NetResult ok =
       checkSave(ssid, ssid != nullptr ? strlen(ssid) : 0, pass, strlen(pass), pw, pwLen, pw, pwLen);
   if (ok != NetResult::Ok) return ok;
+  // First setup never replaces a saved network's password: whoever is on the
+  // open access point may be joining a look-alike of it.
+  if (firstSetup && list_.find(ssid) >= 0) return NetResult::Unchanged;
   NetworkList next = list_;
   const NetworkList::SaveResult s = next.save(ssid, pass);
   if (s != NetworkList::SaveResult::Added && s != NetworkList::SaveResult::Updated) return NetResult::InvalidSsid;

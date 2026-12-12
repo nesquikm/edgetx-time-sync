@@ -42,8 +42,9 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
 
 // The portal's text for a refused save or list change: describe(r), or a
 // more helpful one where the portal's situation calls for it (a list of an
-// unknown format: listLocked).
-const char* portalResultText(NetResult r, bool listLocked);
+// unknown format: listLocked; a full list on the open first-setup access
+// point: firstSetup, where nothing can be forgotten).
+const char* portalResultText(NetResult r, bool listLocked, bool firstSetup = false);
 
 // A message (escaped) and a link back to the network page.
 std::string renderResultBody(const char* message);

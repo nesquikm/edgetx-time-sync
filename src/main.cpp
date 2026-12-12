@@ -1123,7 +1123,8 @@ void handleSave(WiFiManager& wm) {
   const tsync::NetResult r = g_nets.checkSave(ssid.c_str(), ssid.length(), pass.c_str(), pass.length(), pw1.c_str(),
                                               pw1.length(), pw2.c_str(), pw2.length());
   if (r != tsync::NetResult::Ok) {
-    const char* why = tsync::portalResultText(r, g_nets.listLocked());
+    const char* why = tsync::portalResultText(r, g_nets.listLocked(),
+                                              g_nets.portalAuth() == tsync::PortalAuth::OpenFirstSetup);
     LOG("[portal] save refused: %s\n", why);
     sendPage(wm, 400, "Not saved", tsync::renderResultBody(why));
     return;
@@ -1250,7 +1251,12 @@ bool joinPending(uint32_t opened) {
     const bool firstSetup = g_nets.portalAuth() == tsync::PortalAuth::OpenFirstSetup;
     const tsync::NetResult r = g_nets.commitSave(g_pending.ssid, g_pending.pass, g_pending.portalPw);
     stored = r == tsync::NetResult::Added || r == tsync::NetResult::Updated;
-    LOG("[portal] joined %s: %s\n", g_pending.ssid, tsync::describe(r));
+    if (firstSetup && r == tsync::NetResult::Unchanged) {
+      LOG("[portal] joined %s, but it is saved already and first setup only adds networks: nothing changed\n",
+          g_pending.ssid);
+    } else {
+      LOG("[portal] joined %s: %s\n", g_pending.ssid, tsync::describe(r));
+    }
     if (stored && firstSetup) LOG("[portal] setup password set: the access point needs it from now on\n");
   } else {
     LOG("[portal] could not join %s: nothing saved\n", g_pending.ssid);

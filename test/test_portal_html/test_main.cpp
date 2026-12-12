@@ -59,10 +59,23 @@ static void test_networks_page_locked_list() {
   TEST_ASSERT_FALSE(has(renderNetworksBody(empty, nullptr, 0, false, false), "newer firmware"));
 }
 
+// First setup with a full list: the page says how to get out of it.
+static void test_networks_page_full_first_setup() {
+  NetworkList full;
+  for (size_t i = 0; i < kPortalMaxNetworks; ++i) full.save(("n" + std::to_string(i)).c_str(), "password1");
+  TEST_ASSERT_TRUE(has(renderNetworksBody(full, nullptr, 0, false), "TimeSync tool"));
+  TEST_ASSERT_FALSE(has(renderNetworksBody(full, nullptr, 0, true), "TimeSync tool"));
+  full.forget(0);
+  TEST_ASSERT_FALSE(has(renderNetworksBody(full, nullptr, 0, false), "TimeSync tool"));
+}
+
 static void test_result_text_locked_list() {
   TEST_ASSERT_TRUE(has(portalResultText(NetResult::Unavailable, true), "newer firmware"));
   TEST_ASSERT_EQUAL_STRING(describe(NetResult::Unavailable), portalResultText(NetResult::Unavailable, false));
   TEST_ASSERT_EQUAL_STRING(describe(NetResult::ListFull), portalResultText(NetResult::ListFull, true));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::ListFull), portalResultText(NetResult::ListFull, false, false));
+  TEST_ASSERT_TRUE(has(portalResultText(NetResult::ListFull, false, true), "TimeSync tool"));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::Unavailable), portalResultText(NetResult::Unavailable, false, true));
   TEST_ASSERT_EQUAL_STRING(describe(NetResult::Ok), portalResultText(NetResult::Ok, true));
 }
 
@@ -336,6 +349,7 @@ int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_result_text_locked_list);
   RUN_TEST(test_networks_page_locked_list);
+  RUN_TEST(test_networks_page_full_first_setup);
   RUN_TEST(test_escape_each_special);
   RUN_TEST(test_escape_xss_payloads);
   RUN_TEST(test_escape_double_escapes);
