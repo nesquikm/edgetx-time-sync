@@ -844,6 +844,49 @@ static void test_net_used_flags() {
   TEST_ASSERT_TRUE(replyIs(send(req(3, "NET 4")), 3, "OK 4 5 P 1 0 1 " + hex("home")));
 }
 
+// The entry right above is compared too: a portal entry identical to the
+// last secrets.h one is unused, with a password or open.
+static void test_net_used_flag_right_above() {
+  const struct {
+    NetworkRef builtIn;
+    const char* portalPass;
+    int open;
+  } kCases[] = {{{"Home", "password1"}, "password1", 0}, {{"Home", nullptr}, "", 1}};
+  for (const auto& c : kCases) {
+    MemStore s;
+    FakeHost host;
+    NetworkManager n(s, nullptr);
+    n.load();
+    TEST_ASSERT_TRUE(n.addOrUpdate("Home", c.portalPass) == NetResult::Added);
+    Handler h(host, n, &c.builtIn, 1, kInfo);
+    auto send = [&](const std::string& l) {
+      std::string out;
+      for (unsigned char ch : l) {
+        const size_t k = h.feed(ch);
+        if (k) out.assign(h.reply(), k);
+      }
+      return out;
+    };
+    const std::string flag = c.open ? "1" : "0";
+    TEST_ASSERT_TRUE(replyIs(send(req(1, "NET 0")), 1, "OK 0 2 S 0 " + flag + " 1 " + hex("Home")));
+    TEST_ASSERT_TRUE(replyIs(send(req(2, "NET 1")), 2, "OK 1 2 P 0 " + flag + " 0 " + hex("Home")));
+  }
+  // A different password right above: both used.
+  MemStore s;
+  FakeHost host;
+  NetworkManager n(s, nullptr);
+  n.load();
+  n.addOrUpdate("Home", "password2");
+  const NetworkRef b = {"Home", "password1"};
+  Handler h(host, n, &b, 1, kInfo);
+  std::string out;
+  for (unsigned char ch : req(1, "NET 1")) {
+    const size_t k = h.feed(ch);
+    if (k) out.assign(h.reply(), k);
+  }
+  TEST_ASSERT_TRUE(replyIs(out, 1, "OK 1 2 P 0 0 1 " + hex("Home")));
+}
+
 // Random bytes, and random mutations of valid requests: never a crash (ASan,
 // UBSan), never more than one reply per line, and every reply a valid frame
 // of at most 200 bytes.
@@ -1054,6 +1097,7 @@ int main(int, char**) {
   RUN_TEST(test_portal_open);
   RUN_TEST(test_net_lists_with_no_builtin);
   RUN_TEST(test_net_used_flags);
+  RUN_TEST(test_net_used_flag_right_above);
   RUN_TEST(test_fuzz);
   RUN_TEST(test_reply_builder_never_writes_a_bad_line);
   RUN_TEST(test_encode_text_caps);

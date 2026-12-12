@@ -122,6 +122,15 @@ class Handler {
   void flashBegin();
   void flashEnd();
   size_t entryCount() const;
+  // Entry k of the combined list (secrets.h first, then the portal list);
+  // k < entryCount(). pass is never nullptr: "" for an open network.
+  struct Entry {
+    bool fromPortal;
+    size_t slot;
+    const char* ssid;
+    const char* pass;
+  };
+  Entry entryAt(size_t k) const;
 
   LinkHost& host_;
   NetworkManager& nets_;

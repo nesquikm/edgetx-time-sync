@@ -75,10 +75,6 @@ bool plainHostName(const char* s) {
 
 const char* passOf(const char* p) { return p != nullptr ? p : ""; }
 
-bool sameNetwork(const char* s1, const char* p1, const char* s2, const char* p2) {
-  return strcmp(s1, s2) == 0 && strcmp(passOf(p1), passOf(p2)) == 0;
-}
-
 // Decoded text that must be a C string: no NUL inside. out has cap + 1 bytes.
 enum class Text : uint8_t { Ok, Malformed, Invalid };
 Text cText(const Frame& f, size_t i, char* out, size_t cap, size_t* len) {
@@ -328,33 +324,42 @@ size_t Handler::doStatus(const Frame& f) {
 
 size_t Handler::entryCount() const { return builtInCount_ + nets_.list().size(); }
 
+Handler::Entry Handler::entryAt(size_t k) const {
+  Entry e;
+  e.fromPortal = k >= builtInCount_;
+  e.slot = e.fromPortal ? k - builtInCount_ : k;
+  if (e.fromPortal) {
+    const SavedNetwork& n = nets_.list().at(e.slot);
+    e.ssid = n.ssid;
+    e.pass = passOf(n.pass);
+  } else {
+    e.ssid = builtIn_[e.slot].ssid;
+    e.pass = passOf(builtIn_[e.slot].pass);  // nullptr = open, the same as ""
+  }
+  return e;
+}
+
 size_t Handler::doNet(const Frame& f) {
   int32_t i = 0;
   if (f.fields != 1 || !decodeInt(f.field[0], f.fieldLen[0], 0, 0xFFFF, &i)) return error(f.id, "ARGS");
   const size_t n = entryCount();
   const size_t k = static_cast<size_t>(i);
   if (k >= n) return error(f.id, "RANGE");
-  const NetworkList& list = nets_.list();
-  const bool fromPortal = k >= builtInCount_;
-  const size_t slot = fromPortal ? k - builtInCount_ : k;
-  const char* ssid = fromPortal ? list.at(slot).ssid : builtIn_[slot].ssid;
-  const char* pass = fromPortal ? list.at(slot).pass : passOf(builtIn_[slot].pass);
+  const Entry e = entryAt(k);
   // Never tried if an identical entry is above it (network_priority.h).
   bool used = true;
   for (size_t j = 0; j < k && used; ++j) {
-    const bool p = j >= builtInCount_;
-    const size_t js = p ? j - builtInCount_ : j;
-    used = !sameNetwork(p ? list.at(js).ssid : builtIn_[js].ssid, p ? list.at(js).pass : builtIn_[js].pass, ssid,
-                        pass);
+    const Entry above = entryAt(j);
+    used = !(strcmp(above.ssid, e.ssid) == 0 && strcmp(above.pass, e.pass) == 0);
   }
   out_.begin(f.id, "OK");
   out_.integer(i);
   out_.integer(static_cast<int32_t>(n));
-  out_.field(fromPortal ? "P" : "S");
-  out_.integer(static_cast<int32_t>(slot));
-  out_.integer(pass[0] == 0 ? 1 : 0);
+  out_.field(e.fromPortal ? "P" : "S");
+  out_.integer(static_cast<int32_t>(e.slot));
+  out_.integer(e.pass[0] == 0 ? 1 : 0);
   out_.integer(used ? 1 : 0);
-  out_.text(ssid);
+  out_.text(e.ssid);
   return finish(f.id);
 }
 
