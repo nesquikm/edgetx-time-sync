@@ -42,7 +42,7 @@ TS1 <id> <word> [<field> ...]*<crc>\n
 | `TS1` | Magic `TS` and the protocol version, one digit (`1`). |
 | `<id>` | Request id: exactly **4 uppercase hex digits**. The radio picks it; the reply echoes it. |
 | `<word>` | Request: the command (`A`–`Z`, 1–8 letters). Reply: `OK` or `ER`. |
-| `<field>` | 1–128 bytes from `0x21`–`0x7E` except `*`. |
+| `<field>` | 1–128 bytes from `0x21`–`0x7E` except `*`. One exception: the data field of `UDATA` (§7), 1–208 bytes. |
 | separators | **Exactly one space** between parts; none before `*`, none at the end. |
 | `*<crc>` | `*`, then **CRC-16/CCITT-FALSE** (poly `0x1021`, init `0xFFFF`, not reflected, no final XOR) of every byte from the `T` up to, not including, the `*`, as **4 uppercase hex digits**. Check value: `123456789` → `29B1`. |
 | length | A request line is at most **240 bytes**, a reply line at most **200 bytes**, both counting the LF. At most 4 fields in a request, 12 in a reply. |
@@ -90,16 +90,22 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 5. Any other violation of §2 (CRC correct): `ER FORMAT`.
 6. **Rate limit:** at most 10 requests get past this step in any 1 s span (a sliding window); one more gets
    `ER RATE` (nothing done). Lines refused in steps 1-5 and requests answered `ER RATE` don't count, so line noise
-   can't lock the radio out, and a client that waits 1 s after an `ER RATE` gets through.
+   can't lock the radio out, and a client that waits 1 s after an `ER RATE` gets through. `UDATA` (§7) is exempt:
+   it neither counts nor gets `ER RATE` (a firmware update sends ~40 of them a second).
 7. **While the Wi-Fi setup portal runs:** every request gets `ER PORTAL` (nothing done). The ESP32 restarts when the
    portal closes.
+   Any request that gets past this step confirms a freshly updated firmware that is still on trial (§7.4).
 8. **Repeats:** a request that **changes** something (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`)
    with the same id and CRC as the previous executed one, within 5 s of it, is **not executed again**: the ESP32
    re-sends the reply it sent then. So a retry after a lost reply never moves a network twice. Every other command
    is naturally repeatable.
 9. **Flash pacing:** a changing request less than 500 ms after the previous one gets `ER WAIT` (nothing done; retry
    after 0.5 s). Writes to flash briefly stop every task on the single-core ESP32-C3; this keeps them apart.
-10. Otherwise the command runs (§4).
+10. **During a firmware update** (from `UBEGIN` until the session ends, §7): `ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`,
+    `PPWCLR`, `WIPE`, `SYNC`, `SCAN` and `PORTAL` get `ER BUSY` (nothing done). The update commands themselves are
+    not "changing" commands in the sense of steps 8 and 9: no replay cache, no flash pacing (§7 makes each of them
+    safe to repeat).
+11. Otherwise the command runs (§4, §7).
 
 `ER` replies: `TS1 <id> ER <CODE> [<detail>]*<crc>`.
 
@@ -125,6 +131,7 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 | `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`); also any list change while the stored list has an unknown (newer) format, until the portal's *Forget all* or `WIPE` | no |
 | `NOPORTAL` | The setup portal can't run (stored portal password unusable, or a firmware self-check failed) | no |
 | `INTERNAL` | A reply didn't fit (a bug) | no |
+| `NOOTA`, `SIZE`, `NOSESS`, `GAP`, `IMAGE`, `FLASH`, `HASH`, `VERIFY`, `STATE` | Firmware update errors (§7.3) | see there |
 
 ## 4. Commands
 
@@ -305,3 +312,136 @@ Hardware* first (only one port can be in LUA mode). Screens:
 The tool drains the AUX2 receive buffer when it starts (bytes that arrived while no script read them), polls
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
 simulator; the ESP32 is powered from AUX1 anyway).
+
+## 7. Firmware update over the link
+
+The radio can install a new ESP32 firmware from its SD card: physical access to the radio is the authority, as for
+the rest of the link. There is no Wi-Fi update of any kind (the portal's `/update` stays blocked). 🟡 Untested on
+hardware.
+
+### 7.1 The image
+
+The file is the **app image** `firmware-<env>.bin` that CI and `tools/merge_bin.sh` publish (not `merged-*.bin`,
+which starts with the bootloader). The ESP32 checks its first **352 bytes** before it writes anything to flash:
+
+| Offset | Bytes | Must be |
+|---|---|---|
+| 0 | 1 | `0xE9`, the ESP image magic |
+| 1 | 1 | segment count 1–16 |
+| 12 | 2 | chip id `0x0005` (ESP32-C3), little-endian |
+| 23 | 1 | `1`: a SHA-256 digest of the image is appended (its last 32 bytes) |
+| 24 | 8 | the first segment: load address `0x3C000000`–`0x3C7FFFFF` (flash data), length ≥ 320 |
+| 32 | 4 | `0xABCD5432` (the IDF's `esp_app_desc_t`), little-endian |
+| 288 | 64 | the **TimeSync descriptor**: `TSYNC-IMAGE 1 <board> <variant> <version>`, NUL-padded |
+
+The descriptor is a 64-byte string the firmware places right after the IDF's app descriptor (section
+`.rodata_custom_desc`); the running firmware reads its own copy for `HELLO`/`UINFO`. `<board>` is `XIAO`,
+`SUPERMINI` or `OTHER`, `<variant>` `NMEA` or `CRSF`, `<version>` 1–32 bytes of `0x21`–`0x7E` except `*` (e.g.
+`1.1.0+1a2b3c4`: the version in `config.h`, plus the git commit when the build had one). Single spaces, NUL after
+the version, NULs to the end. The board and variant must equal the running firmware's: a XIAO image never goes onto
+a SuperMini (their LED and flash settings differ), and a CRSF image would leave no Lua link to undo it.
+
+The **announced hash** is the image's own appended digest: SHA-256 of every byte but the last 32, which are that
+digest. The radio reads it from the end of the file (no hashing in Lua); `tools/lua_link.py` also recomputes it.
+
+### 7.2 The exchange
+
+```
+UINFO                         -> OK <fw> <board> <variant> <max> <boot> <sess>
+UBEGIN <size> <sha256>        -> OK <chunk> <count>
+UDATA <seq> <base64>   (xN)   -> OK <next>          or ER GAP <next>
+UEND                          -> OK                 (received, hashed, verified)
+UAPPLY                        -> OK, then the ESP32 restarts into the new firmware
+UABORT                        -> OK                 (discard, any time)
+```
+
+- **`UINFO`**: `fw`, `board` as in `HELLO`; `variant` `NMEA`; `max` the largest image the inactive slot holds, bytes
+  (`0`: no update possible); `boot` `NEW` (this boot confirmed a freshly installed firmware, §7.4), `RB` (an update
+  was rolled back: the slot it went to is marked invalid) or `-`; `sess` `IDLE`, `RECV` (receiving) or `READY`
+  (verified, waiting for `UAPPLY`).
+- **`UBEGIN <size> <sha256>`**: `size` in bytes (≥ 384, ≤ `max`), `sha256` the announced hash as a text field
+  (64 uppercase hex digits = 32 bytes). Starts a new session (an old one is discarded first). No flash write yet.
+  Reply: the chunk size, **156**, and the number of chunks, ⌈size / 156⌉. `ER BUSY` while Wi-Fi is in use (a sync
+  window is open or a scan runs: retry once `STATUS` shows `wifi` = `OFF` and `state` isn't `IDLE`/`CONNECT`/`NTP`),
+  `ER SIZE <max>`, `ER NOOTA` (no inactive OTA slot), `ER FLASH` (the slot couldn't be opened).
+- **`UDATA <seq> <base64>`**: chunk `seq` (decimal, 0 … count − 1): bytes `156·seq` up to 156 of them (the last
+  chunk is shorter), **base64** (RFC 4648 alphabet `A–Z a–z 0–9 + /`, `=` padding, no line breaks; unused bits zero)
+  — at most 208 characters, so the longest line is 234 bytes. Chunks must arrive in order:
+  - `seq` = `next`: taken; reply `OK <next>` with `next` one higher.
+  - `seq` < `next`: a repeat; nothing done; `OK <next>`.
+  - `seq` > `next`: a gap (a line was lost); nothing done; `ER GAP <next>`: send again from `next`.
+  - Once 352 bytes are in, the head is checked (§7.1): `ER IMAGE <why>` (`MAGIC`, `CHIP`, `NOHASH`, `SEGMENT`,
+    `APPDESC`, `DESC`, `BOARD`, `VARIANT`) ends the session before any flash write.
+  - The ESP32 collects a 4 KB flash sector in RAM and writes it when the chunk that fills it arrives (and the last
+    chunk): it erases the sector and programs it before it replies (`ER FLASH`: write failed, session ended).
+  - Wrong length after decoding, bad base64, `seq` ≥ count: `ER ARGS`. No session: `ER NOSESS`.
+- **`UEND`**: all chunks in (`ER GAP <next>` if not), the SHA-256 of the received bytes but the last 32 equals the
+  announced hash and the last 32 bytes are that hash (`ER HASH`), and the IDF's own check of the slot passes
+  (`esp_ota_end`: it reads the whole image back from flash and checks its segments and appended digest; `ER
+  VERIFY`). `OK`: the session is `READY`. Again in `READY`: `OK`. `ER HASH`/`VERIFY` end the session.
+- **`UAPPLY`**: in `READY` only (`ER STATE`; `ER NOSESS` without a session): marks the new slot as the boot slot
+  (`esp_ota_set_boot_partition`, which checks the image once more) and replies `OK`; the ESP32 then restarts once
+  the reply is out. `ER STORE`: the boot slot couldn't be set (session ended, old firmware stays).
+- **`UABORT`**: ends any session → `OK`. The partly written slot is never made bootable.
+- A session with no `UBEGIN`/`UDATA`/`UEND`/`UAPPLY` for **15 s** ends by itself (the same as `UABORT`).
+- The update commands are repeatable: a re-sent `UBEGIN` restarts at chunk 0, `UDATA` below `next` is ignored,
+  `UEND` in `READY` is `OK` again, and a re-sent `UAPPLY` reaches the restarted ESP32, which has no session: to a
+  **re-send** of `UAPPLY` (after a timeout, `ER CRC` or `ER FORMAT`), `ER NOSESS` means the first one worked.
+
+### 7.3 The sender's rules (radio tool and `tools/lua_link.py`)
+
+1. `HELLO`, then `UINFO` (`ER UNKNOWN`: the firmware predates updates over the link: flash it over USB once).
+   Read the file's head and check it as in §7.1 before anything is sent; show old → new version; the same version
+   asks "reinstall?".
+2. `UBEGIN`; then `UDATA` with **at most 4 unanswered**, and never anything after a **sector chunk** before its
+   reply. Chunk `k` is a sector chunk if it is the last one or if ⌊156(k+1)/4096⌋ > ⌊156k/4096⌋: the ESP32 writes
+   flash while handling it, and its receive FIFO (128 bytes) can't take a 234-byte line while flash is busy.
+3. On `OK <n>`: everything below `n` is done. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered
+   chunk: send again from the oldest not done (`n`), forgetting the others in flight (their late replies are
+   ignored). Five such restarts in a row without progress: give up (`UABORT`).
+4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO holds 512 bytes and drops what doesn't fit. The tool keeps
+   an estimate (bytes written minus 11.5 bytes/ms since) and writes a line only while it fits under 480 bytes: in
+   practice two `UDATA` lines per `run()` (~50 ms).
+5. `UEND`, `UAPPLY`; then `HELLO` every second (up to 30 s) until the ESP32 answers, and `UINFO`: the version and
+   `boot` = `NEW` say the update took; the old version with `boot` = `RB` means it was rolled back.
+6. Cancel = `UABORT`, at any point before `UAPPLY`.
+
+### 7.4 Trial boot and rollback
+
+The ESP32-C3's bootloader (arduino-esp32 2.0.17 ships it with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`) boots a newly
+activated slot in the state *pending verify*; if that boot ends (reset, crash, power loss) before the app confirms
+it, the next boot marks it aborted and starts the previous firmware again. This firmware confirms a new image only
+when the **Lua link proves to work**: the first request that gets past step 6 of §3 (the radio tool's `HELLO`
+after the restart). Not confirmed within **5 minutes** (`TSYNC_UPDATE_TRIAL_S`): the ESP32 rolls back itself. So:
+**keep the tool open after an update until it shows the new version**; switching the radio off before that brings
+back the old firmware (harmless: update again).
+
+A firmware flashed over USB is never on trial. While a new one is on trial it can't be updated again (the first
+request confirms it anyway).
+
+### 7.5 What can't go wrong, and what can
+
+- **Power loss or cancel during the transfer**: the running firmware never changes; the partly written inactive slot
+  is never made bootable.
+- **Power loss during `UAPPLY`**: the boot slot record (`otadata`) has two copies with a CRC each; the bootloader
+  takes the newest valid one, so the result is the old or the new firmware, both complete and checked.
+- **A damaged file**: `ER HASH` at `UEND`. **The wrong board or variant**: `ER IMAGE BOARD`/`VARIANT` after the
+  first three chunks.
+- **A new firmware that boots but whose link doesn't work** (e.g. a build with different link pins): it is never
+  confirmed and rolls back after 5 minutes, or at the next power cycle.
+- **A new firmware whose link works but that is broken otherwise**: confirmed, so it stays. Recovery: flash over USB
+  (the radio open, as for the first install).
+- **NMEA during the update**: the NMEA task keeps sending. Each 4 KB sector write (~229 for a 900 KB image) starts
+  right after a sentence pair is queued (as in §5): a typical erase (~45 ms) and program (~10 ms) fit in the gap; a
+  rare slow erase (datasheets allow a few hundred ms) can make EdgeTX re-lock its GPS port (~10 s), with no wrong
+  time. Wi-Fi stays off for the whole session (`UBEGIN` needs it off; no sync or scan can start).
+- **Time**: two 156-byte chunks per ~50 ms `run()` ≈ 6 KB/s, plus ~0.15 s per sector write: **~3 minutes** for a
+  ~935 KB image (🟡 modelled, not measured; slower if the radio's GUI loop runs slower).
+
+### 7.6 Why not faster
+
+The bottleneck is the radio, not the baud rate: EdgeTX's AUX2 transmit FIFO holds 512 bytes and a tool runs about
+every 50 ms, so a script can hand over at most ~10 KB/s whatever the baud rate; at 115200 baud the UART already
+drains 576 bytes per 50 ms. A higher baud rate (`setSerialBaudrate()` plus a matching switch on the ESP32) would win
+~30 % at most, and would need a fallback for a lost switch; not worth it. Binary frames would win ~35 % more but
+give up the line framing's resynchronisation and CRC; base64 inside the usual lines keeps every rule of §2–3.
