@@ -3,7 +3,7 @@
 -- like the fixture of test/vectors/lua_link.txt. Run via test/lua/run.sh.
 
 local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
-local MAIN = C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/main.lua"
+local MAIN = C.main_path
 local LINK = C.link_path
 local main_src = C.read_file(MAIN)
 local link_src = C.read_file(LINK)

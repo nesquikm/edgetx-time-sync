@@ -147,6 +147,15 @@ function C.load_link()
   return C.loadfile_in(C.link_path, env)()
 end
 
+-- TSYNC_UPDATE / TSYNC_MAIN override update.lua's / main.lua's path (mutation testing a copy).
+C.update_path = os.getenv("TSYNC_UPDATE") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/update.lua")
+C.main_path = os.getenv("TSYNC_MAIN") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/main.lua")
+
+function C.load_update()
+  local env = C.sandbox()
+  return C.loadfile_in(C.update_path, env)()
+end
+
 -- EdgeTX has no string metatable (LUA_ENABLE_STRLIB_MT is never defined): s:sub() must fail.
 -- Called by each test file after it has read its input files.
 function C.drop_string_metatable()
