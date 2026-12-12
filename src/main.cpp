@@ -19,6 +19,7 @@
 #include <initializer_list>
 #include <lwip/tcpip.h>
 #include <sys/time.h>
+#include <type_traits>
 
 #include "config.h"
 #include "crsf.h"
@@ -279,7 +280,7 @@ void addNetwork(const char* ssid, const char* pass, const char* from) {
     ++g_networkCount;
     LOG("[wifi] network from %s: %s\n", from, ssid);
   } else {
-    LOG("[wifi] network from %s skipped (SSID longer than 31 chars?): %s\n", from, ssid);
+    LOG("[wifi] network from %s skipped (SSID over 31 or password over 64 chars?): %s\n", from, ssid);
   }
 }
 
@@ -374,10 +375,12 @@ void EspSyncHal::onEvent(SyncEvent e) {
 // ------------------------------------------------------------ setup portal --
 // The reset-reason mapping lives in lib/tsync_core (tested); make sure its
 // mirror of the IDF values is right.
-static_assert(ESP_RST_POWERON == tsync::esp_reason::kPowerOn && ESP_RST_SW == tsync::esp_reason::kSoftware &&
+static_assert(ESP_RST_UNKNOWN == tsync::esp_reason::kUnknown && ESP_RST_POWERON == tsync::esp_reason::kPowerOn &&
+                  ESP_RST_EXT == tsync::esp_reason::kExternal && ESP_RST_SW == tsync::esp_reason::kSoftware &&
                   ESP_RST_PANIC == tsync::esp_reason::kPanic && ESP_RST_INT_WDT == tsync::esp_reason::kIntWdt &&
                   ESP_RST_TASK_WDT == tsync::esp_reason::kTaskWdt && ESP_RST_WDT == tsync::esp_reason::kWdt &&
-                  ESP_RST_BROWNOUT == tsync::esp_reason::kBrownout,
+                  ESP_RST_DEEPSLEEP == tsync::esp_reason::kDeepSleep &&
+                  ESP_RST_BROWNOUT == tsync::esp_reason::kBrownout && ESP_RST_SDIO == tsync::esp_reason::kSdio,
               "esp_reset_reason_t values changed: update tsync::esp_reason");
 
 // The quick-boot counter in NVS.

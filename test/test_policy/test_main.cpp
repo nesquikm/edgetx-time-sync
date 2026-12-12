@@ -109,7 +109,8 @@ static void test_reset_kind_from_esp_reason() {
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kIntWdt) == ResetKind::Watchdog);
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kTaskWdt) == ResetKind::Watchdog);
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kWdt) == ResetKind::Watchdog);
-  // The pin reset (RESET button / EN) and deep-sleep wake-ups aren't power-ups.
+  // Deep-sleep wake-ups aren't power-ups. Neither is kExternal, which the C3
+  // never reports: its EN pin (the RESET button) gives a power-on reset.
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kExternal) == ResetKind::Other);
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kDeepSleep) == ResetKind::Other);
   TEST_ASSERT_TRUE(resetKindFromEspReason(esp_reason::kUnknown) == ResetKind::Other);
@@ -129,6 +130,21 @@ static void test_end_quick_window_spares_the_flash() {
   nvs.boots = 1;
   endQuickWindow(nvs);
   TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  TEST_ASSERT_EQUAL(2, nvs.writes);
+}
+
+static void test_begin_boot_writes_only_changes() {
+  const PowerCycleTrigger trig(3);
+  FakeNvs nvs;
+  beginBoot(nvs, trig, ResetKind::Software);  // 0 stays 0
+  TEST_ASSERT_EQUAL(0, nvs.writes);
+  beginBoot(nvs, trig, ResetKind::PowerOn);  // 0 -> 1
+  TEST_ASSERT_EQUAL_UINT8(1, nvs.boots);
+  TEST_ASSERT_EQUAL(1, nvs.writes);
+  beginBoot(nvs, trig, ResetKind::Panic);  // 1 -> 0
+  TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
+  TEST_ASSERT_EQUAL(2, nvs.writes);
+  beginBoot(nvs, trig, ResetKind::Watchdog);  // 0 stays 0
   TEST_ASSERT_EQUAL(2, nvs.writes);
 }
 
@@ -264,6 +280,7 @@ int main(int, char**) {
   RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
   RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
   RUN_TEST(test_the_reboot_after_the_portal_syncs_normally);
+  RUN_TEST(test_begin_boot_writes_only_changes);
   RUN_TEST(test_portal_blocks_upload_erase_restart_info);
   RUN_TEST(test_portal_keeps_the_pages_it_needs);
   return UNITY_END();

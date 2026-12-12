@@ -92,10 +92,12 @@ class BootStore {
   virtual void saveCount(uint8_t n) = 0;
 };
 
-// At reset: plan this boot and store its count at once.
+// At reset: plan this boot and store its count at once (only if it changed,
+// to spare the flash: e.g. a stored 0 stays 0 across software resets).
 inline BootPlan beginBoot(BootStore& store, const PowerCycleTrigger& trig, ResetKind why) {
-  const BootPlan p = trig.planBoot(why, store.loadCount());
-  store.saveCount(p.countToStore);
+  const uint8_t stored = store.loadCount();
+  const BootPlan p = trig.planBoot(why, stored);
+  if (p.countToStore != stored) store.saveCount(p.countToStore);
   return p;
 }
 
