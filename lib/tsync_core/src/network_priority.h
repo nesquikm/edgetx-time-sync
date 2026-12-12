@@ -1,11 +1,15 @@
 // Which networks to try, and in which order.
 //
-// 1. The priority list (buildPriorityList): the portal's networks in their
-//    portal order (index 0 first), then the built-in secrets.h networks in
-//    file order. An SSID that appears twice keeps only its first (higher)
-//    place; when one of the two is a portal entry, that is the one kept, so
-//    its password wins. Built-in entries with an invalid SSID or password are
-//    dropped (the caller logs them: invalidBuiltIn()).
+// 1. The priority list (buildPriorityList): the built-in secrets.h networks
+//    in file order, then the portal's networks in their portal order (index
+//    0 first). So yours always come first: a network a visitor saves on the
+//    portal is only tried when none of the secrets.h ones can be joined. An
+//    entry identical to one above it (same SSID, same password) is dropped;
+//    the same SSID with a DIFFERENT password stays, at its own lower place, as
+//    a fallback (e.g. secrets.h has an old password, the portal or the Lua
+//    link the new one: the old one fails, the new one is tried next).
+//    Built-in entries with an invalid SSID or password are dropped (the caller
+//    logs them: invalidBuiltIn()).
 // 2. The candidates (selectCandidates): the priority list filtered to the
 //    SSIDs one scan saw at or above a minimum RSSI, in PRIORITY order, never
 //    signal order. If one SSID shows on several access points, the candidate

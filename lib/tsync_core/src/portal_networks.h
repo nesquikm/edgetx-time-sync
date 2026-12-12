@@ -4,7 +4,8 @@
 //
 // Priority: index 0 is tried first. A newly saved network goes to the BOTTOM,
 // so a network someone else saves on your portal is only tried after all of
-// yours (portal ones; see network_priority.h for the built-in ones). Saving a
+// yours (the built-in secrets.h ones come before the whole portal list:
+// network_priority.h). Saving a
 // known SSID again changes its password and keeps its place. A full list
 // refuses new networks (no eviction: nobody can push yours out); forget one
 // first. The order is changed only with moveUp()/moveDown().

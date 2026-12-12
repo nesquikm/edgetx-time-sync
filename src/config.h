@@ -94,8 +94,8 @@
 #ifndef TSYNC_WIFI_TX_POWER
 #define TSYNC_WIFI_TX_POWER WIFI_POWER_8_5dBm
 #endif
-// Networks are tried in priority order (README): the portal's, in their
-// portal order, then those from secrets.h, in file order. One scan per
+// Networks are tried in priority order (README): those from secrets.h, in
+// file order, then the portal's, in their portal order. One scan per
 // attempt; each known network it saw gets up to TSYNC_WIFI_JOIN_TIMEOUT_S
 // (less if it fails for sure, e.g. a wrong password), all of them together
 // up to TSYNC_WIFI_CONNECT_TIMEOUT_S after the scan. 10 s per network: a WPA2
@@ -180,9 +180,10 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 // (lib/DNSServer); WiFiManager's own save is replaced by ours, which never
 // applies the static IP/DNS fields; the ESP32 restarts after the portal.
 // Still possible for such a visitor: adding a network (it goes to the bottom
-// of the portal list and is tried after yours, but before the secrets.h
-// ones), reordering or forgetting the portal networks, and seeing their
-// SSIDs (never the passwords). Keep portal sessions short.
+// of the portal list, and the whole portal list is tried after the secrets.h
+// networks, so it is used only when none of those is in range or joinable),
+// reordering or forgetting the portal networks, and seeing their SSIDs (never
+// the passwords). Keep portal sessions short.
 // #define TSYNC_PORTAL_PASSWORD "..."
 // The portal closes this long after the last page load, and at the latest
 // twice this long after it opened (a client that keeps loading pages can't

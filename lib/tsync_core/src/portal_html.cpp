@@ -99,8 +99,17 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
          "first (Configure WiFi).</p>";
     return p;
   }
-  p += "<p>Tried top to bottom: the first one in range that works is used. A new network goes to the "
-       "bottom.</p>";
+  p += "<h3>Built in</h3>";
+  if (builtInCount == 0) {
+    p += "<p>(none)</p>";
+  } else {
+    p += "<p>From secrets.h, tried FIRST, in this order; they can't be changed here:</p><ol>";
+    for (size_t i = 0; i < builtInCount; ++i) p += "<li>" + htmlEscape(builtIn[i].ssid) + "</li>";
+    p += "</ol>";
+  }
+  p += "<h3>Saved in the portal</h3>";
+  p += "<p>Tried top to bottom, after the built-in ones: the first one in range that works is used. A new "
+       "network goes to the bottom.</p>";
   if (list.size() == 0) p += "<p>(none saved in the portal)</p>";
   for (size_t i = 0; i < list.size(); ++i) {
     const std::string name = htmlEscape(list.at(i).ssid);
@@ -117,14 +126,6 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
     p += "<form method='POST' action='";
     p += kRouteNetworks;
     p += "'><button name='a' value='forgetall' class='D'>Forget all saved networks</button></form>";
-  }
-  p += "<h3>Built in</h3>";
-  if (builtInCount == 0) {
-    p += "<p>(none)</p>";
-  } else {
-    p += "<p>From secrets.h, tried after the networks above, in this order; they can't be changed here:</p><ol>";
-    for (size_t i = 0; i < builtInCount; ++i) p += "<li>" + htmlEscape(builtIn[i].ssid) + "</li>";
-    p += "</ol>";
   }
   return p;
 }

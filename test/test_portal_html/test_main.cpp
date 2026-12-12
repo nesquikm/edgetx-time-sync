@@ -271,6 +271,17 @@ static void test_networks_body_builtin_order() {
   TEST_ASSERT_TRUE(p.find("<li>zeta</li>") < p.find("<li>alpha</li>"));
 }
 
+// secrets.h networks are tried first, so they are listed first.
+static void test_networks_body_builtin_listed_first() {
+  NetworkList l;
+  l.save("portal-net", "");
+  const NetworkRef b[] = {{"builtin-net", nullptr}};
+  const std::string p = renderNetworksBody(l, b, 1, true);
+  TEST_ASSERT_TRUE(p.find("builtin-net") < p.find("portal-net"));
+  TEST_ASSERT_TRUE(has(p, "tried FIRST"));
+  TEST_ASSERT_TRUE(has(p, "after the built-in ones"));
+}
+
 // --- result and joining pages ---
 
 static void test_result_body_escapes() {
@@ -318,6 +329,7 @@ int main(int, char**) {
   RUN_TEST(test_networks_body_forgetall_only_when_nonempty);
   RUN_TEST(test_networks_body_posts_to_our_route);
   RUN_TEST(test_networks_body_builtin_order);
+  RUN_TEST(test_networks_body_builtin_listed_first);
   RUN_TEST(test_result_body_escapes);
   RUN_TEST(test_joining_body_escapes);
   RUN_TEST(test_index_with_colon_is_invalid);

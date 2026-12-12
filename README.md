@@ -178,19 +178,22 @@ portal keeps running: try again. Saving a network that is already in the list ch
 place. A **new network goes to the bottom** of the list. When the list is full (5), a new one is **refused**: forget
 one first. Nothing is ever pushed out to make room.
 
-**Saved networks page** (menu button *Saved networks*): the portal's networks in priority order, each with **Up**,
-**Down** and **Forget**, plus *Forget all*; below them, read-only, the networks built in from `secrets.h`. It shows
+**Saved networks page** (menu button *Saved networks*): first, read-only, the networks built in from `secrets.h`
+(tried first); below them the portal's networks in priority order, each with **Up**, **Down** and **Forget**, plus
+*Forget all*. It shows
 names (SSIDs) only, never passwords. On an open first-setup access point it shows only how many there are, and
 changes nothing.
 
-**Which network is used.** All known networks form one priority list: the portal's networks in their portal order,
-then the `secrets.h` networks in file order. At each sync the ESP32 scans once and tries, **top to bottom**, every
-known network the scan saw (signal strength doesn't change the order; networks weaker than −85 dBm,
-`TSYNC_WIFI_MIN_RSSI`, are skipped). Each gets up to 10 s (less if it fails for sure, e.g. a wrong password), all of
-them together up to 30 s; the first one that connects is used. If the same name is in both lists, it is tried once,
-at the higher place, with the portal's password. If several access points share a name, the strongest is joined.
-Example: home first, phone hotspot second. At home the ESP32 joins home, even when the hotspot is stronger; away
-from home it falls through to the hotspot.
+**Which network is used.** All known networks form one priority list: **the `secrets.h` networks first**, in file
+order, **then the portal's networks** in their portal order. So a network that someone else saved on your portal is only used when none of yours
+from `secrets.h` is in range. At each sync the ESP32 scans once and tries, **top to bottom**, every known network the
+scan saw (signal strength doesn't change the order; networks weaker than −85 dBm, `TSYNC_WIFI_MIN_RSSI`, are
+skipped). Each gets up to 10 s (less if it fails for sure, e.g. a wrong password), all of them together up to 30 s;
+the first one that connects is used. A name that is in both lists with the **same** password is tried once, at its
+`secrets.h` place; with a **different** password it is tried at both places, the `secrets.h` password first (so a
+password you changed in the portal still works when `secrets.h` has the old one). If several access points share a
+name, the strongest is joined. Example: home first, phone hotspot second. At home the ESP32 joins home, even when
+the hotspot is stronger; away from home it falls through to the hotspot.
 
 > **Who can change the networks, and what remains.** While the portal runs, anyone in Wi-Fi range who knows the
 > portal password (anyone at all, during an open first setup) can reach WiFiManager's web pages and its DNS server.
@@ -204,8 +207,8 @@ from home it falls through to the hotspot.
 > - the ESP32 restarts after the portal, so nothing a visitor typed stays active.
 >
 > What remains: **a visitor who knows the portal password can add a network**. It lands at the bottom of the
-> portal's list, so it is only tried when none of the portal networks above it can be joined; but note that it
-> ranks **above** the built-in `secrets.h` networks. If the ESP32 joins it, it takes its time from it, so a fake NTP
+> portal's list, and the whole portal list comes after the built-in `secrets.h` networks, so it is only tried when
+> none of the networks above it (yours in `secrets.h`, then the portal's) can be joined. If the ESP32 joins it, it takes its time from it, so a fake NTP
 > answer there would set a **wrong radio clock** (at the radio's next once-a-minute check, if it is more than 20 s
 > off). The same visitor can also reorder or forget the portal's networks, and see their names (never their
 > passwords). During an **open first setup** the first person to save a network also chooses the portal password,
@@ -386,7 +389,7 @@ python3 tools/check_nmea.py /dev/ttyUSB0      # Linux; on macOS e.g. /dev/cu.usb
 | Clock off by whole hours | The radio's **Time zone** setting |
 | ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 22–47 µF electrolytic capacitor, check the regulator (XC6206 clones) |
 | Never connects | The SSID/password; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. The USB log shows the scan (`known in range`) and each network tried in order. `none of the known networks in range`: too weak (below `TSYNC_WIFI_MIN_RSSI`) or not there. Antenna inside the shell: try the XIAO's external antenna |
-| Joins the "wrong" network | Networks are tried in priority order, not by signal: the portal's (order on *Saved networks*, Up/Down), then `secrets.h` in file order |
+| Joins the "wrong" network | Networks are tried in priority order, not by signal: `secrets.h` in file order, then the portal's (order on *Saved networks*, Up/Down) |
 | Portal says "The list is full" | Five networks saved: forget one on *Saved networks* first |
 | Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](#forgot-the-portal-password)); erases the portal's networks too |
 | `[portal] the stored setup password is unreadable or invalid: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |

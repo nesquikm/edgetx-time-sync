@@ -1,7 +1,7 @@
 // Copy this file to include/secrets.h (git-ignored) and fill it in.
 // It is OPTIONAL: without it, use the Wi-Fi setup portal instead (README).
 //
-// Networks are tried in THIS order (top first), after any saved through the
+// Networks are tried in THIS order (top first), before any saved through the
 // setup portal; signal strength doesn't matter. Tip: add your phone's
 // hotspot last, then "hotspot on + radio on" syncs the clock anywhere.
 #pragma once

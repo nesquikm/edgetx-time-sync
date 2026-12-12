@@ -6,9 +6,15 @@ namespace tsync {
 
 namespace {
 
-bool listed(const PriorityNetwork* out, size_t n, const char* ssid) {
+// Same SSID and same password (nullptr = open) as an entry already listed.
+bool listed(const PriorityNetwork* out, size_t n, const char* ssid, const char* pass) {
   for (size_t i = 0; i < n; ++i) {
-    if (strcmp(out[i].ssid, ssid) == 0) return true;
+    if (strcmp(out[i].ssid, ssid) != 0) continue;
+    if (out[i].pass == nullptr || pass == nullptr) {
+      if (out[i].pass == pass) return true;
+    } else if (strcmp(out[i].pass, pass) == 0) {
+      return true;
+    }
   }
   return false;
 }
@@ -23,20 +29,23 @@ bool invalidBuiltIn(const NetworkRef& n) {
 size_t buildPriorityList(const NetworkList& portal, const NetworkRef* builtIn, size_t builtInCount,
                          PriorityNetwork* out, size_t cap) {
   size_t n = 0;
-  for (size_t i = 0; i < portal.size() && n < cap; ++i) {
-    const SavedNetwork& s = portal.at(i);
-    if (listed(out, n, s.ssid)) continue;  // can't happen in a valid list
-    out[n].ssid = s.ssid;
-    out[n].pass = s.pass[0] ? s.pass : nullptr;
-    out[n].fromPortal = true;
-    ++n;
-  }
   for (size_t i = 0; builtIn != nullptr && i < builtInCount && n < cap; ++i) {
     const NetworkRef& b = builtIn[i];
-    if (b.ssid == nullptr || b.ssid[0] == 0 || invalidBuiltIn(b) || listed(out, n, b.ssid)) continue;
+    if (b.ssid == nullptr || b.ssid[0] == 0 || invalidBuiltIn(b)) continue;
+    const char* pass = (b.pass != nullptr && b.pass[0] != 0) ? b.pass : nullptr;
+    if (listed(out, n, b.ssid, pass)) continue;
     out[n].ssid = b.ssid;
-    out[n].pass = (b.pass != nullptr && b.pass[0] != 0) ? b.pass : nullptr;
+    out[n].pass = pass;
     out[n].fromPortal = false;
+    ++n;
+  }
+  for (size_t i = 0; i < portal.size() && n < cap; ++i) {
+    const SavedNetwork& s = portal.at(i);
+    const char* pass = s.pass[0] ? s.pass : nullptr;
+    if (listed(out, n, s.ssid, pass)) continue;
+    out[n].ssid = s.ssid;
+    out[n].pass = pass;
+    out[n].fromPortal = true;
     ++n;
   }
   return n;

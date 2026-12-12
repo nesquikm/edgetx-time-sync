@@ -117,7 +117,7 @@ tsync::NetworkManager g_nets(g_netStore, TSYNC_PORTAL_PASSWORD);
 tsync::NetworkManager g_nets(g_netStore, nullptr);
 #endif
 
-// The secrets.h networks, in file order (their priority, after the portal's).
+// The secrets.h networks, in file order (their priority: before the portal's).
 #if TSYNC_HAVE_SECRETS && defined(TSYNC_WIFI_NETWORKS)
 const tsync::NetworkRef kBuiltIn[] = TSYNC_WIFI_NETWORKS;
 constexpr size_t kBuiltInCount = sizeof kBuiltIn / sizeof kBuiltIn[0];
@@ -470,7 +470,7 @@ void adoptDriverNetwork() {
   if (ssid[0] != 0) clearDriverNetwork();
 }
 
-// Builds the priority list: the portal's networks, then secrets.h's. Leaves
+// Builds the priority list: secrets.h's networks, then the portal's. Leaves
 // the radio in station mode (not transmitting) if there is one.
 void loadNetworks() {
   g_prioCount = 0;

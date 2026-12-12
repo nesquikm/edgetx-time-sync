@@ -1,6 +1,7 @@
 // Which networks to try and in which order (network_priority.h): the priority
-// list (portal networks first, then built-in ones, deduplicated, invalid
-// built-ins dropped) and the scan candidates (priority order kept regardless
+// list (built-in secrets.h networks first, then the portal's, exact
+// duplicates dropped, the same SSID with another password kept as a later
+// fallback, invalid built-ins dropped) and the scan candidates (priority order kept regardless
 // of signal, the strongest access point per SSID, hidden networks ignored).
 #include <unity.h>
 
@@ -22,23 +23,35 @@ static size_t build(const NetworkList& portal, const NetworkRef* b, size_t bn, P
 
 // --- buildPriorityList ---
 
-static void test_portal_then_builtin_order() {
+static void test_builtin_then_portal_order() {
   NetworkList portal;
   portal.save("p1", "portalpass1");
   portal.save("p2", "");
   const NetworkRef b[] = {{"b1", "builtinpass1"}, {"b2", "builtinpass2"}};
   PriorityNetwork out[kCap];
   TEST_ASSERT_EQUAL_UINT32(4, build(portal, b, 2, out));
-  TEST_ASSERT_EQUAL_STRING("p1", out[0].ssid);
-  TEST_ASSERT_EQUAL_STRING("p2", out[1].ssid);
-  TEST_ASSERT_EQUAL_STRING("b1", out[2].ssid);
-  TEST_ASSERT_EQUAL_STRING("b2", out[3].ssid);
-  TEST_ASSERT_TRUE(out[0].fromPortal);
-  TEST_ASSERT_TRUE(out[1].fromPortal);
-  TEST_ASSERT_FALSE(out[2].fromPortal);
-  TEST_ASSERT_FALSE(out[3].fromPortal);
-  TEST_ASSERT_EQUAL_STRING("portalpass1", out[0].pass);
-  TEST_ASSERT_EQUAL_STRING("builtinpass2", out[3].pass);
+  TEST_ASSERT_EQUAL_STRING("b1", out[0].ssid);
+  TEST_ASSERT_EQUAL_STRING("b2", out[1].ssid);
+  TEST_ASSERT_EQUAL_STRING("p1", out[2].ssid);
+  TEST_ASSERT_EQUAL_STRING("p2", out[3].ssid);
+  TEST_ASSERT_FALSE(out[0].fromPortal);
+  TEST_ASSERT_FALSE(out[1].fromPortal);
+  TEST_ASSERT_TRUE(out[2].fromPortal);
+  TEST_ASSERT_TRUE(out[3].fromPortal);
+  TEST_ASSERT_EQUAL_STRING("builtinpass1", out[0].pass);
+  TEST_ASSERT_EQUAL_STRING("portalpass1", out[2].pass);
+  TEST_ASSERT_NULL(out[3].pass);
+}
+
+// A visitor's portal network never gets ahead of a secrets.h one.
+static void test_visitor_after_every_builtin() {
+  NetworkList portal;
+  portal.save("visitor", "visitorpass");
+  const NetworkRef b[] = {{"home", "homepassword"}, {"hotspot", "hotspotpass"}};
+  PriorityNetwork out[kCap];
+  TEST_ASSERT_EQUAL_UINT32(3, build(portal, b, 2, out));
+  TEST_ASSERT_EQUAL_STRING("visitor", out[2].ssid);
+  TEST_ASSERT_TRUE(out[2].fromPortal);
 }
 
 static void test_portal_order_follows_moves() {
@@ -54,46 +67,79 @@ static void test_portal_order_follows_moves() {
   TEST_ASSERT_EQUAL_STRING("b", out[2].ssid);
 }
 
-static void test_same_ssid_in_portal_and_builtin() {
+// The same SSID with another password: the secrets.h one first, the portal's
+// kept as a fallback at its own (lower) place.
+static void test_same_ssid_other_password_kept_as_fallback() {
   NetworkList portal;
   portal.save("visitor", "visitorpass");
   portal.save("home", "portal-home-pass");
   const NetworkRef b[] = {{"home", "builtin-home-pass"}, {"work", "workpassword"}};
   PriorityNetwork out[kCap];
-  TEST_ASSERT_EQUAL_UINT32(3, build(portal, b, 2, out));
-  TEST_ASSERT_EQUAL_STRING("visitor", out[0].ssid);
-  TEST_ASSERT_EQUAL_STRING("home", out[1].ssid);
-  TEST_ASSERT_EQUAL_STRING("portal-home-pass", out[1].pass);
-  TEST_ASSERT_TRUE(out[1].fromPortal);
-  TEST_ASSERT_EQUAL_STRING("work", out[2].ssid);
+  TEST_ASSERT_EQUAL_UINT32(4, build(portal, b, 2, out));
+  TEST_ASSERT_EQUAL_STRING("home", out[0].ssid);
+  TEST_ASSERT_EQUAL_STRING("builtin-home-pass", out[0].pass);
+  TEST_ASSERT_FALSE(out[0].fromPortal);
+  TEST_ASSERT_EQUAL_STRING("work", out[1].ssid);
+  TEST_ASSERT_EQUAL_STRING("visitor", out[2].ssid);
+  TEST_ASSERT_EQUAL_STRING("home", out[3].ssid);
+  TEST_ASSERT_EQUAL_STRING("portal-home-pass", out[3].pass);
+  TEST_ASSERT_TRUE(out[3].fromPortal);
 }
 
-static void test_portal_open_overrides_builtin_password() {
+// The same SSID and the same password: listed once, at the secrets.h place.
+static void test_identical_portal_entry_dropped() {
+  NetworkList portal;
+  portal.save("home", "same-password");
+  portal.save("open", "");
+  const NetworkRef b[] = {{"home", "same-password"}, {"open", nullptr}};
+  PriorityNetwork out[kCap];
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal, b, 2, out));
+  TEST_ASSERT_FALSE(out[0].fromPortal);
+  TEST_ASSERT_FALSE(out[1].fromPortal);
+  TEST_ASSERT_NULL(out[1].pass);
+}
+
+// Open in one list, with a password in the other: two different entries.
+static void test_open_vs_password_not_identical() {
   NetworkList portal;
   portal.save("home", "");
   const NetworkRef b[] = {{"home", "builtin-home-pass"}};
   PriorityNetwork out[kCap];
-  TEST_ASSERT_EQUAL_UINT32(1, build(portal, b, 1, out));
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal, b, 1, out));
+  TEST_ASSERT_EQUAL_STRING("builtin-home-pass", out[0].pass);
+  TEST_ASSERT_NULL(out[1].pass);
+  TEST_ASSERT_TRUE(out[1].fromPortal);
+  NetworkList portal2;
+  portal2.save("home", "portal-home-pass");
+  const NetworkRef b2[] = {{"home", ""}};
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal2, b2, 1, out));
   TEST_ASSERT_NULL(out[0].pass);
-  TEST_ASSERT_TRUE(out[0].fromPortal);
+  TEST_ASSERT_EQUAL_STRING("portal-home-pass", out[1].pass);
 }
 
-static void test_builtin_duplicate_dropped() {
+static void test_builtin_duplicates() {
   NetworkList portal;
-  const NetworkRef b[] = {{"home", "firstpassword"}, {"work", "workpassword"}, {"home", "secondpassword"}};
+  const NetworkRef b[] = {{"home", "firstpassword"},
+                          {"work", "workpassword"},
+                          {"home", "firstpassword"},
+                          {"home", "secondpassword"}};
   PriorityNetwork out[kCap];
-  TEST_ASSERT_EQUAL_UINT32(2, build(portal, b, 3, out));
+  TEST_ASSERT_EQUAL_UINT32(3, build(portal, b, 4, out));
   TEST_ASSERT_EQUAL_STRING("home", out[0].ssid);
   TEST_ASSERT_EQUAL_STRING("firstpassword", out[0].pass);
   TEST_ASSERT_EQUAL_STRING("work", out[1].ssid);
+  TEST_ASSERT_EQUAL_STRING("home", out[2].ssid);
+  TEST_ASSERT_EQUAL_STRING("secondpassword", out[2].pass);
 }
 
 static void test_ssid_match_is_bytewise() {
   NetworkList portal;
-  portal.save("Home", "portalpassword");
-  const NetworkRef b[] = {{"home", "builtinpassword"}, {"Home ", "builtinpassword"}};
+  portal.save("Home", "samepassword");
+  const NetworkRef b[] = {{"home", "samepassword"}, {"Home ", "samepassword"}};
   PriorityNetwork out[kCap];
   TEST_ASSERT_EQUAL_UINT32(3, build(portal, b, 2, out));
+  const NetworkRef b2[] = {{"Home", "samepasswordX"}};
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal, b2, 1, out));  // passwords compared bytewise too
 }
 
 static void test_empty_and_null_builtins_skipped() {
@@ -127,10 +173,12 @@ static void test_invalid_builtins_dropped_and_flagged() {
 static void test_invalid_builtin_does_not_block_later_duplicate() {
   // A dropped entry must not take the SSID's place.
   NetworkList portal;
+  portal.save("home", "portalpassword");
   const NetworkRef b[] = {{"home", "short"}, {"home", "goodpassword"}};
   PriorityNetwork out[kCap];
-  TEST_ASSERT_EQUAL_UINT32(1, build(portal, b, 2, out));
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal, b, 2, out));
   TEST_ASSERT_EQUAL_STRING("goodpassword", out[0].pass);
+  TEST_ASSERT_EQUAL_STRING("portalpassword", out[1].pass);
 }
 
 static void test_open_builtins_pass_nullptr() {
@@ -154,12 +202,14 @@ static void test_build_cap_honoured() {
   out[1].ssid = "canary";
   out[3].ssid = "canary";
   TEST_ASSERT_EQUAL_UINT32(1, build(portal, b, 2, out, 1));
-  TEST_ASSERT_EQUAL_STRING("p1", out[0].ssid);
+  TEST_ASSERT_EQUAL_STRING("b1", out[0].ssid);
   TEST_ASSERT_EQUAL_STRING("canary", out[1].ssid);
   TEST_ASSERT_EQUAL_UINT32(3, build(portal, b, 2, out, 3));
-  TEST_ASSERT_EQUAL_STRING("b1", out[2].ssid);
+  TEST_ASSERT_EQUAL_STRING("p1", out[2].ssid);
   TEST_ASSERT_EQUAL_STRING("canary", out[3].ssid);
   TEST_ASSERT_EQUAL_UINT32(0, build(portal, b, 2, out, 0));
+  TEST_ASSERT_EQUAL_UINT32(2, build(portal, nullptr, 0, out, 2));
+  TEST_ASSERT_EQUAL_STRING("p2", out[1].ssid);
 }
 
 static void test_build_empty_inputs() {
@@ -273,23 +323,27 @@ static void test_end_to_end() {
   const NetworkRef b[] = {{"hotspot", "hotspotpass"}, {"home", "old-home-pass"}};
   PriorityNetwork prio[kCap];
   const size_t n = build(portal, b, 2, prio);
-  TEST_ASSERT_EQUAL_UINT32(3, n);
+  TEST_ASSERT_EQUAL_UINT32(4, n);  // hotspot, home (old), home (portal), visitor
   const ScanEntry scan[] = {{"hotspot", -25}, {"visitor", -85}, {"home", -70}, {"home", -65}};
   Candidate c[kCap];
-  TEST_ASSERT_EQUAL_UINT32(2, selectCandidates(prio, n, scan, 4, -80, c, kCap));
-  TEST_ASSERT_EQUAL_STRING("home", prio[c[0].network].ssid);
-  TEST_ASSERT_EQUAL_STRING("portal-home-pass", prio[c[0].network].pass);
-  TEST_ASSERT_EQUAL_UINT8(3, c[0].scan);
-  TEST_ASSERT_EQUAL_STRING("hotspot", prio[c[1].network].ssid);
+  TEST_ASSERT_EQUAL_UINT32(3, selectCandidates(prio, n, scan, 4, -80, c, kCap));
+  TEST_ASSERT_EQUAL_STRING("hotspot", prio[c[0].network].ssid);
+  TEST_ASSERT_EQUAL_STRING("home", prio[c[1].network].ssid);
+  TEST_ASSERT_EQUAL_STRING("old-home-pass", prio[c[1].network].pass);
+  TEST_ASSERT_EQUAL_UINT8(3, c[1].scan);
+  TEST_ASSERT_EQUAL_STRING("portal-home-pass", prio[c[2].network].pass);
+  TEST_ASSERT_EQUAL_UINT8(3, c[2].scan);
 }
 
 int main(int, char**) {
   UNITY_BEGIN();
-  RUN_TEST(test_portal_then_builtin_order);
+  RUN_TEST(test_builtin_then_portal_order);
+  RUN_TEST(test_visitor_after_every_builtin);
   RUN_TEST(test_portal_order_follows_moves);
-  RUN_TEST(test_same_ssid_in_portal_and_builtin);
-  RUN_TEST(test_portal_open_overrides_builtin_password);
-  RUN_TEST(test_builtin_duplicate_dropped);
+  RUN_TEST(test_same_ssid_other_password_kept_as_fallback);
+  RUN_TEST(test_identical_portal_entry_dropped);
+  RUN_TEST(test_open_vs_password_not_identical);
+  RUN_TEST(test_builtin_duplicates);
   RUN_TEST(test_ssid_match_is_bytewise);
   RUN_TEST(test_empty_and_null_builtins_skipped);
   RUN_TEST(test_invalid_builtins_dropped_and_flagged);
