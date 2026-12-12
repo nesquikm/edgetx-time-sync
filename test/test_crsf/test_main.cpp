@@ -305,6 +305,21 @@ static void test_baud_hunter_needs_good_frames_in_a_row() {
   TEST_ASSERT_TRUE(h.poll(2090));
 }
 
+// The good-frame count saturates: a long run of good frames (hours of them
+// in flight) keeps confirming; a uint8_t counter that wrapped would drop the
+// lock for two frames every 256.
+static void test_baud_hunter_count_saturates() {
+  CrsfBaudHunter h(400000, 115200, 1000);
+  h.start(0);
+  TEST_ASSERT_FALSE(h.onFrame(true, 4));
+  TEST_ASSERT_TRUE(h.onFrame(true, 8));
+  for (uint32_t i = 0; i < 600; ++i) {
+    TEST_ASSERT_FALSE(h.onFrame(true, 12 + 4 * i));
+    TEST_ASSERT_TRUE(h.confirmed());
+  }
+  TEST_ASSERT_TRUE(h.locked());
+}
+
 // The echo timeout scales with the baud: 13 bytes + 3 at 10 bits, + 300 us.
 static void test_echo_wait_follows_the_baud() {
   TEST_ASSERT_EQUAL_UINT32(700, crsfEchoWaitUs(kCrsfGpsTimeFrameLen, 400000));
@@ -429,6 +444,24 @@ static void test_responder_hunts_and_reports_lock() {
   TEST_ASSERT_FALSE(lockReported);
 }
 
+// onSent() restarts the scanner: a frame cut off before our reply (its
+// rest dropped with our echo) must not swallow the radio's next frames.
+static void test_responder_send_restarts_the_scanner() {
+  CrsfResponder r(400000, 115200, 1000, 250);
+  r.start(0);
+  uint8_t ping[8], ch[32];
+  const size_t n = makePingFrame(ping);
+  makeChannelsFrame(ch);
+  prime(r, 2);
+  feedFrame(r, ping, n, 4);
+  TEST_ASSERT_TRUE(r.poll(4, true, true) == CrsfResponder::Action::Send);
+  feedFrame(r, ch, 5, 4);  // half a 25-byte frame: a stale scanner wants 22 more
+  r.onSent(4);
+  feedFrame(r, ping, n, 300);
+  feedFrame(r, ping, n, 304);
+  TEST_ASSERT_TRUE(r.poll(304, true, true) == CrsfResponder::Action::Send);
+}
+
 // The period is wrap-safe and inclusive: exactly periodMs after the last send
 // is allowed, also across the millis() overflow (every ~49.7 days).
 static void test_responder_period_is_exact_and_wrap_safe() {
@@ -466,6 +499,7 @@ int main(int, char**) {
   RUN_TEST(test_scanner_sees_the_ping_frame);
   RUN_TEST(test_baud_hunter);
   RUN_TEST(test_baud_hunter_needs_good_frames_in_a_row);
+  RUN_TEST(test_baud_hunter_count_saturates);
   RUN_TEST(test_echo_wait_follows_the_baud);
   RUN_TEST(test_responder_needs_two_good_frames);
   RUN_TEST(test_scanner_length_limits);
@@ -473,5 +507,6 @@ int main(int, char**) {
   RUN_TEST(test_responder_holds_back);
   RUN_TEST(test_responder_hunts_and_reports_lock);
   RUN_TEST(test_responder_period_is_exact_and_wrap_safe);
+  RUN_TEST(test_responder_send_restarts_the_scanner);
   return UNITY_END();
 }

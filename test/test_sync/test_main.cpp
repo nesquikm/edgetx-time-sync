@@ -197,6 +197,22 @@ static void test_ntp_timeout_then_retry_succeeds() {
   TEST_ASSERT_EQUAL(2, h.joins);
 }
 
+// A sync clears the attempt count: a re-sync window starts again from 1.
+static void test_sync_clears_the_attempt_count() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  h.connectAfterMs = 1000;
+  SyncMachine m(h, kDefaults);
+  m.begin(true);
+  run(m, h, 32000);  // attempt 1 times out waiting for NTP
+  TEST_ASSERT_EQUAL(1, m.attempts());
+  h.ntpAfterMs = 1500;
+  run(m, h, 40000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NtpSynced));
+  TEST_ASSERT_EQUAL(0, m.attempts());
+}
+
 static void test_millis_wrap() {
   // Same as the no-network case, but millis() overflows in the middle.
   FakeHal h;
@@ -426,6 +442,7 @@ int main(int, char**) {
   RUN_TEST(test_window_is_a_hard_limit);
   RUN_TEST(test_window_ends_while_waiting_for_ntp);
   RUN_TEST(test_ntp_timeout_then_retry_succeeds);
+  RUN_TEST(test_sync_clears_the_attempt_count);
   RUN_TEST(test_millis_wrap);
   RUN_TEST(test_resync_success_and_failure);
   RUN_TEST(test_resync_waits_for_a_fresh_ntp_answer);

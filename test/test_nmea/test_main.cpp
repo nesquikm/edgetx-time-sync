@@ -170,6 +170,16 @@ static void test_builders_reject_bad_input_kill_list() {
   TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 1, 32, 1, 0, 0), FixStatus::Active));
 }
 
+// Zero month or day (a zeroed UtcTime): no date like ",000026," goes out.
+static void test_rmc_rejects_zero_month_and_day() {
+  char buf[kNmeaMaxSentence];
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 0, 1, 1, 0, 0), FixStatus::Active));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 0, 1, 1, 0, 0), FixStatus::Void));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 1, 0, 1, 0, 0), FixStatus::Void));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 0, 0, 1, 0, 0), FixStatus::Active));
+  TEST_ASSERT_TRUE(buildRmc(buf, sizeof buf, T(2026, 1, 1, 1, 0, 0), FixStatus::Active) > 0);
+}
+
 static void test_builders_reject_bad_input() {
   char buf[kNmeaMaxSentence];
   TEST_ASSERT_EQUAL(0, buildGga(buf, 20, T(2026, 1, 1, 1, 1, 1)));  // too small
@@ -308,6 +318,7 @@ int main(int, char**) {
   RUN_TEST(test_every_sentence_fits_nmea_limit_and_edgetx_buffers);
   RUN_TEST(test_builders_reject_bad_input);
   RUN_TEST(test_builders_reject_bad_input_kill_list);
+  RUN_TEST(test_rmc_rejects_zero_month_and_day);
   RUN_TEST(test_nmea_pair_is_gga_then_rmc);
   RUN_TEST(test_builders_reject_each_time_field);
   RUN_TEST(test_centiseconds_truncate);
