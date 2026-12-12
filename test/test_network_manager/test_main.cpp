@@ -215,6 +215,78 @@ static void test_load_unknown_version() {
   TEST_ASSERT_EQUAL_UINT(0, m.list().size());
 }
 
+// A list stored by a newer firmware: not used, and not overwritten by any
+// change but Forget all / wipe (a downgrade must not destroy it).
+void storeNewerVersionList() {
+  storedWith(2);
+  std::vector<uint8_t>& b = store->listBlob;
+  b[2] = kNetBlobVersion + 1;
+  const uint32_t crc = crc32(b.data(), b.size() - 4);
+  for (int i = 0; i < 4; ++i) b[b.size() - 4 + i] = static_cast<uint8_t>(crc >> (8 * i));
+}
+
+static void test_unknown_version_blocks_list_changes() {
+  storeNewerVersionList();
+  const std::vector<uint8_t> blob = store->listBlob;
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(m.load() == NetBlobStatus::UnknownVersion);
+  TEST_ASSERT_TRUE(m.listLocked());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_TRUE(checkSaveC(m, "x", "password1", nullptr, nullptr) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.commitSave("x", "password1", nullptr) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.forget(0, "net0") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.moveUp(1, "net1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.moveDown(0, "net0") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.migrateLegacy("old", "password1") == Migration::StoreFailed);
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  TEST_ASSERT_TRUE(blob == store->listBlob);
+  // Nothing to import: the flag is set, the list untouched.
+  TEST_ASSERT_TRUE(m.migrateLegacy("", nullptr) == Migration::NothingToImport);
+  TEST_ASSERT_TRUE(blob == store->listBlob);
+  // The portal password is not part of the list: it can still change.
+  TEST_ASSERT_TRUE(m.setPortalPassword("abcdefgh", 8, "abcdefgh", 8) == NetResult::Ok);
+  TEST_ASSERT_TRUE(blob == store->listBlob);
+  TEST_ASSERT_TRUE(m.listLocked());
+}
+
+static void test_unknown_version_forget_all_unlocks() {
+  storeNewerVersionList();
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->saveListFail.failOn = 1;
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(m.listLocked());
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::Ok);
+  TEST_ASSERT_FALSE(m.listLocked());
+  TEST_ASSERT_EQUAL_UINT(0, storedList().size());
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Added);
+  NetworkManager m2(*store, nullptr);
+  TEST_ASSERT_TRUE(m2.load() == NetBlobStatus::Ok);
+  TEST_ASSERT_FALSE(m2.listLocked());
+  TEST_ASSERT_EQUAL_UINT(1, m2.list().size());
+}
+
+static void test_unknown_version_wipe_unlocks() {
+  storeNewerVersionList();
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_FALSE(m.listLocked());
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Added);
+}
+
+// A corrupt list is not locked: there is nothing left to protect.
+static void test_corrupt_list_is_not_locked() {
+  storedWith(2);
+  store->listBlob[5] ^= 0x01;
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(m.load() == NetBlobStatus::Corrupt);
+  TEST_ASSERT_FALSE(m.listLocked());
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Added);
+}
+
 static void test_load_valid_list_and_password() {
   NetworkList l;
   storedWith(3, &l);
@@ -906,6 +978,10 @@ int main() {
   RUN_TEST(test_load_absent_is_empty_first_setup);
   RUN_TEST(test_load_corrupt_blob_is_empty);
   RUN_TEST(test_load_garbage_bytes_is_corrupt);
+  RUN_TEST(test_unknown_version_blocks_list_changes);
+  RUN_TEST(test_unknown_version_forget_all_unlocks);
+  RUN_TEST(test_unknown_version_wipe_unlocks);
+  RUN_TEST(test_corrupt_list_is_not_locked);
   RUN_TEST(test_load_unknown_version);
   RUN_TEST(test_load_valid_list_and_password);
   RUN_TEST(test_load_list_error_makes_everything_unavailable);

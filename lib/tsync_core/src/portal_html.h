@@ -34,9 +34,16 @@ NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen)
 
 // The body of the network page. builtIn: the usable secrets.h networks in
 // file order. editable = false (open first-setup access point): no buttons,
-// and no network names at all, only counts.
+// and no network names at all, only counts. listLocked: the stored list has
+// an unknown format (NetworkManager::listLocked): said so, with the Forget
+// all button that clears it.
 std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtIn, size_t builtInCount,
-                               bool editable);
+                               bool editable, bool listLocked = false);
+
+// The portal's text for a refused save or list change: describe(r), or a
+// more helpful one where the portal's situation calls for it (a list of an
+// unknown format: listLocked).
+const char* portalResultText(NetResult r, bool listLocked);
 
 // A message (escaped) and a link back to the network page.
 std::string renderResultBody(const char* message);

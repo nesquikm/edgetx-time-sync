@@ -71,12 +71,13 @@ NetResult checkPortalPassword(const char* a, size_t alen, const char* b, size_t 
 }
 
 NetworkManager::NetworkManager(NetStore& store, const char* compiledPortalPw)
-    : store_(store), compiled_(compiledPortalPw), pw_(Pw::Absent), unavailable_(false) {
+    : store_(store), compiled_(compiledPortalPw), pw_(Pw::Absent), unavailable_(false), locked_(false) {
   stored_[0] = 0;
 }
 
 NetBlobStatus NetworkManager::load(bool* unavailable) {
   unavailable_ = false;
+  locked_ = false;
   list_.clear();
   NetBlobStatus st = NetBlobStatus::Ok;
   uint8_t buf[kNetBlobMax];
@@ -86,6 +87,7 @@ NetBlobStatus NetworkManager::load(bool* unavailable) {
       break;
     case NetStore::Read::Ok:
       st = len <= sizeof buf ? deserializeNetworks(buf, len, list_) : NetBlobStatus::Corrupt;
+      locked_ = st == NetBlobStatus::UnknownVersion;
       break;
     case NetStore::Read::Error:
       unavailable_ = true;
@@ -137,18 +139,20 @@ const char* NetworkManager::apPassword() const {
   return nullptr;
 }
 
-NetResult NetworkManager::storeList(const NetworkList& next) {
+NetResult NetworkManager::storeList(const NetworkList& next, bool replaceLocked) {
+  if (locked_ && !replaceLocked) return NetResult::Unavailable;
   uint8_t buf[kNetBlobMax];
   const size_t n = serializeNetworks(next, buf, sizeof buf);
   if (n == 0 || !store_.saveList(buf, n)) return NetResult::StoreFailed;
   list_ = next;
+  locked_ = false;
   return NetResult::Ok;
 }
 
 NetResult NetworkManager::checkSave(const char* ssid, size_t ssidLen, const char* pass, size_t passLen,
                                     const char* portalPw1, size_t pw1Len, const char* portalPw2,
                                     size_t pw2Len) const {
-  if (unavailable_) return NetResult::Unavailable;
+  if (unavailable_ || locked_) return NetResult::Unavailable;
   if (!validSsid(ssid, ssidLen)) return NetResult::InvalidSsid;
   if (!validNetworkPassword(pass, passLen)) return NetResult::InvalidPassword;
   if (list_.full() && list_.find(ssid) < 0) return NetResult::ListFull;
@@ -190,7 +194,7 @@ NetResult NetworkManager::commitSave(const char* ssid, const char* pass, const c
 }
 
 NetResult NetworkManager::addOrUpdate(const char* ssid, const char* pass) {
-  if (unavailable_) return NetResult::Unavailable;
+  if (unavailable_ || locked_) return NetResult::Unavailable;
   const int at = list_.find(ssid);
   if (at >= 0 && validNetworkPassword(pass) && strcmp(list_.at(static_cast<size_t>(at)).pass, pass ? pass : "") == 0) {
     return NetResult::Unchanged;
@@ -210,7 +214,7 @@ NetResult NetworkManager::addOrUpdate(const char* ssid, const char* pass) {
 }
 
 NetResult NetworkManager::checkIndex(size_t index, const char* ssid) const {
-  if (unavailable_) return NetResult::Unavailable;
+  if (unavailable_ || locked_) return NetResult::Unavailable;
   if (ssid == nullptr || index >= list_.size() || strcmp(list_.at(index).ssid, ssid) != 0) {
     return NetResult::NoSuchNetwork;
   }
@@ -227,7 +231,7 @@ NetResult NetworkManager::forget(size_t index, const char* ssid) {
 
 NetResult NetworkManager::forgetAll() {
   if (unavailable_) return NetResult::Unavailable;
-  return storeList(NetworkList());
+  return storeList(NetworkList(), true);  // also replaces a list of an unknown format
 }
 
 NetResult NetworkManager::moveUp(size_t index, const char* ssid) {
@@ -278,6 +282,7 @@ NetResult NetworkManager::wipe() {
   memset(stored_, 0, sizeof stored_);
   pw_ = Pw::Absent;
   unavailable_ = false;
+  locked_ = false;
   if (!marked || !wiped) {
     // Unknown state in flash: fail closed until a wipe succeeds.
     pw_ = Pw::Unreadable;
@@ -294,7 +299,9 @@ Migration NetworkManager::migrateLegacy(const char* ssid, const char* pass) {
   if (ssid != nullptr && ssid[0] != 0) {
     NetworkList next = list_;
     const NetworkList::SaveResult s = next.save(ssid, pass);
-    // Updated: an earlier boot imported it but couldn't set the flag.
+    // Updated: an earlier boot imported it but couldn't set the flag. A
+    // locked list refuses the write (StoreFailed): the driver's copy stays
+    // until the list is replaced.
     if (s == NetworkList::SaveResult::Added || s == NetworkList::SaveResult::Updated) {
       if (storeList(next) != NetResult::Ok) return Migration::StoreFailed;
       m = Migration::Imported;

@@ -61,6 +61,10 @@ const char kStyle[] =
     "<style>.n{border:1px solid #ccc;border-radius:.3rem;padding:.5rem;margin:.5rem 0}"
     ".n form{display:flex;gap:.3rem}.n button{flex:1;width:auto}</style>";
 
+const char kLockedListText[] =
+    "The saved list was written by a newer firmware: it is not used, and can't be changed here until it is "
+    "cleared (Forget all saved networks, the radio's TimeSync tool, or the BOOT reset).";
+
 }  // namespace
 
 NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen) {
@@ -90,13 +94,14 @@ NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen)
 }
 
 std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtIn, size_t builtInCount,
-                               bool editable) {
+                               bool editable, bool listLocked) {
   std::string p = kStyle;
   p += "<h3>Saved networks</h3>";
   if (!editable) {
     p += "<p>" + number(list.size()) + " saved in the portal, " + number(builtInCount) +
          " built in. They can be listed and changed once this access point has a password: save a network "
          "first (Configure WiFi).</p>";
+    if (listLocked) p += std::string("<p>") + kLockedListText + "</p>";
     return p;
   }
   p += "<h3>Built in</h3>";
@@ -110,7 +115,11 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
   p += "<h3>Saved in the portal</h3>";
   p += "<p>Tried top to bottom, after the built-in ones: the first one in range that works is used. A new "
        "network goes to the bottom.</p>";
-  if (list.size() == 0) p += "<p>(none saved in the portal)</p>";
+  if (listLocked) {
+    p += std::string("<p>") + kLockedListText + "</p>";
+  } else if (list.size() == 0) {
+    p += "<p>(none saved in the portal)</p>";
+  }
   for (size_t i = 0; i < list.size(); ++i) {
     const std::string name = htmlEscape(list.at(i).ssid);
     p += "<div class='n'>" + number(i + 1) + ". " + name;
@@ -122,12 +131,17 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
     if (i + 1 < list.size()) p += "<button name='a' value='down'>Down</button>";
     p += "<button name='a' value='forget' class='D'>Forget</button></form></div>";
   }
-  if (list.size() > 0) {
+  if (list.size() > 0 || listLocked) {
     p += "<form method='POST' action='";
     p += kRouteNetworks;
     p += "'><button name='a' value='forgetall' class='D'>Forget all saved networks</button></form>";
   }
   return p;
+}
+
+const char* portalResultText(NetResult r, bool listLocked) {
+  if (r == NetResult::Unavailable && listLocked) return kLockedListText;
+  return describe(r);
 }
 
 std::string renderResultBody(const char* message) {

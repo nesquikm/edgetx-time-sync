@@ -1123,8 +1123,9 @@ void handleSave(WiFiManager& wm) {
   const tsync::NetResult r = g_nets.checkSave(ssid.c_str(), ssid.length(), pass.c_str(), pass.length(), pw1.c_str(),
                                               pw1.length(), pw2.c_str(), pw2.length());
   if (r != tsync::NetResult::Ok) {
-    LOG("[portal] save refused: %s\n", tsync::describe(r));
-    sendPage(wm, 400, "Not saved", tsync::renderResultBody(tsync::describe(r)));
+    const char* why = tsync::portalResultText(r, g_nets.listLocked());
+    LOG("[portal] save refused: %s\n", why);
+    sendPage(wm, 400, "Not saved", tsync::renderResultBody(why));
     return;
   }
   forgetPending();
@@ -1146,7 +1147,8 @@ void handleNetworks(WiFiManager& wm) {
   const bool editable = g_nets.portalAuth() != tsync::PortalAuth::OpenFirstSetup;
   if (s.method() == HTTP_GET) {
     sendPage(wm, 200, "Saved networks",
-             tsync::renderNetworksBody(g_nets.list(), g_builtInUsable, g_builtInUsableCount, editable));
+             tsync::renderNetworksBody(g_nets.list(), g_builtInUsable, g_builtInUsableCount, editable,
+                                       g_nets.listLocked()));
     return;
   }
   if (s.method() != HTTP_POST) {
@@ -1180,9 +1182,9 @@ void handleNetworks(WiFiManager& wm) {
     case tsync::NetAction::Kind::Invalid:
       break;
   }
-  LOG("[portal] %s %s: %s\n", a.c_str(), act.kind == tsync::NetAction::Kind::ForgetAll ? "" : ssid.c_str(),
-      tsync::describe(r));
-  sendPage(wm, r == tsync::NetResult::Ok ? 200 : 400, "Saved networks", tsync::renderResultBody(tsync::describe(r)));
+  const char* text = tsync::portalResultText(r, g_nets.listLocked());
+  LOG("[portal] %s %s: %s\n", a.c_str(), act.kind == tsync::NetAction::Kind::ForgetAll ? "" : ssid.c_str(), text);
+  sendPage(wm, r == tsync::NetResult::Ok ? 200 : 400, "Saved networks", tsync::renderResultBody(text));
 }
 
 // Runs inside WiFiManager::setupHTTPServer, after it creates the web server
@@ -1423,7 +1425,8 @@ void setup() {
     case tsync::NetBlobStatus::Ok:
       break;
     case tsync::NetBlobStatus::UnknownVersion:
-      LOG("[wifi] saved network list has an unknown format: ignored\n");
+      LOG("[wifi] saved network list has an unknown (newer) format: not used, and kept until Forget all or a "
+          "wipe\n");
       break;
     case tsync::NetBlobStatus::Corrupt:
       LOG("[wifi] saved network list is corrupt: ignored\n");

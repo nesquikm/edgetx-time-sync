@@ -11,6 +11,10 @@
 //     then on the access point is never open again, until wipe().
 //   - a stored password that fails validation, or storage that can't be
 //     read: the portal refuses to open (fail closed); wipe() recovers.
+// A list stored by a newer firmware (an unknown format version) is not used
+// and not overwritten: every list change is refused (Unavailable) except
+// forgetAll() and wipe(), so going back to an older firmware and forward
+// again loses nothing by accident.
 // Every change is made on a copy, stored, and only then made current: if the
 // storage write fails, nothing changes (StoreFailed).
 #pragma once
@@ -95,6 +99,9 @@ class NetworkManager {
   NetBlobStatus load(bool* unavailable = nullptr);
 
   const NetworkList& list() const { return list_; }
+  // The stored list has a format this firmware doesn't know (a newer one):
+  // the list is empty here and only forgetAll() / wipe() may replace it.
+  bool listLocked() const { return locked_; }
   PortalAuth portalAuth() const;
   // The password the access point must use, or nullptr for an open one.
   // Only meaningful when portalAuth() is not Refuse.
@@ -134,7 +141,8 @@ class NetworkManager {
 
  private:
   enum class Pw : uint8_t { Absent, Valid, Invalid, Unreadable };
-  NetResult storeList(const NetworkList& next);
+  // Refused (Unavailable) while the list is locked, unless `replaceLocked`.
+  NetResult storeList(const NetworkList& next, bool replaceLocked = false);
   NetResult checkIndex(size_t index, const char* ssid) const;
 
   NetStore& store_;
@@ -142,6 +150,7 @@ class NetworkManager {
   NetworkList list_;
   Pw pw_;
   bool unavailable_;
+  bool locked_;
   char stored_[kPortalPwMax + 1];
 };
 

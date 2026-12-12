@@ -41,6 +41,31 @@ static NetAction act(const char* a, const char* i) {
 
 static bool invalid(const NetAction& n) { return n.kind == NetAction::Kind::Invalid; }
 
+// --- result texts ---
+
+static void test_networks_page_locked_list() {
+  NetworkList empty;
+  const std::string p = renderNetworksBody(empty, nullptr, 0, true, true);
+  TEST_ASSERT_TRUE(has(p, "newer firmware"));
+  TEST_ASSERT_TRUE(has(p, "value='forgetall'"));
+  TEST_ASSERT_FALSE(has(p, "(none saved in the portal)"));
+  const std::string q = renderNetworksBody(empty, nullptr, 0, true, false);
+  TEST_ASSERT_FALSE(has(q, "newer firmware"));
+  TEST_ASSERT_FALSE(has(q, "value='forgetall'"));
+  // Open first-setup access point: said, but no button.
+  const std::string r = renderNetworksBody(empty, nullptr, 0, false, true);
+  TEST_ASSERT_TRUE(has(r, "newer firmware"));
+  TEST_ASSERT_FALSE(has(r, "<button"));
+  TEST_ASSERT_FALSE(has(renderNetworksBody(empty, nullptr, 0, false, false), "newer firmware"));
+}
+
+static void test_result_text_locked_list() {
+  TEST_ASSERT_TRUE(has(portalResultText(NetResult::Unavailable, true), "newer firmware"));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::Unavailable), portalResultText(NetResult::Unavailable, false));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::ListFull), portalResultText(NetResult::ListFull, true));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::Ok), portalResultText(NetResult::Ok, true));
+}
+
 // --- htmlEscape ---
 
 static void test_escape_each_special() {
@@ -309,6 +334,8 @@ static void test_index_with_colon_is_invalid() {
 
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_result_text_locked_list);
+  RUN_TEST(test_networks_page_locked_list);
   RUN_TEST(test_escape_each_special);
   RUN_TEST(test_escape_xss_payloads);
   RUN_TEST(test_escape_double_escapes);
