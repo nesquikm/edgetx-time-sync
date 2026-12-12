@@ -87,6 +87,9 @@ static void test_magic_and_length() {
   TEST_ASSERT_TRUE(check(h) == Check::Magic);
   TEST_ASSERT_TRUE(check(Bytes()) == Check::Magic);
   TEST_ASSERT_TRUE(checkHead(nullptr, 400, "XIAO", "NMEA", nullptr) == Check::Magic);
+  // Zero bytes of a valid head: nothing read, Magic.
+  const Bytes v = realHead();
+  TEST_ASSERT_TRUE(checkHead(v.data(), 0, "XIAO", "NMEA", nullptr) == Check::Magic);
   // Short: Magic if even byte 0 is wrong, else Desc.
   Bytes s = realHead();
   s.resize(kHeadLen - 1);

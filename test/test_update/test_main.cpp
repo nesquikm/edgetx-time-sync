@@ -172,6 +172,8 @@ static void test_repeats_and_gaps() {
   TEST_ASSERT_TRUE(send(r.s, img, 1) == Result::Gap);
   TEST_ASSERT_EQUAL_UINT32(0, r.s.next());
   TEST_ASSERT_TRUE(send(r.s, img, 0) == Result::Ok);
+  TEST_ASSERT_TRUE(send(r.s, img, 0) == Result::Ok);  // the first repeat possible
+  TEST_ASSERT_EQUAL_UINT32(1, r.s.next());
   TEST_ASSERT_TRUE(send(r.s, img, 2) == Result::Gap);
   TEST_ASSERT_TRUE(send(r.s, img, 1) == Result::Ok);
   for (uint32_t k = 2; k < r.s.chunks(); ++k) {

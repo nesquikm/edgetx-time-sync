@@ -1477,10 +1477,15 @@ static void test_base64() {
                               "=Zm9",     "Zm=v",     "Zg==Zg==", "Zm8=Zm9v", "Zm9-",      "Zm9_",     "Zm9 ",
                               "Zm9.",     "Zh==",     "Zm9=",     "Zm-=",     "Zg=a",      "AB=\x00", "Zm9vYh=="};
   for (const char* b : kBad) {
+    // An exact-size heap copy: a read past its end is caught (ASan).
+    const size_t n = strlen(b);
+    char* p = static_cast<char*>(malloc(n ? n : 1));
+    memcpy(p, b, n);
     uint8_t out[16];
     size_t len = 99;
-    TEST_ASSERT_FALSE_MESSAGE(decodeBase64(b, strlen(b), out, sizeof out, &len), b);
+    TEST_ASSERT_FALSE_MESSAGE(decodeBase64(p, n, out, sizeof out, &len), b);
     TEST_ASSERT_EQUAL_UINT32(0, len);
+    free(p);
   }
   // A NUL inside the field is not a digit.
   uint8_t out[160];
@@ -1695,7 +1700,10 @@ static void test_udata_errors() {
   Rig rig;
   const auto img = appImage(1000);
   TEST_ASSERT_TRUE(replyIs(rig.send(req(1, udata(img, 0))), 1, "ER NOSESS"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UDATA 0 A")), 1, "ER NOSESS"));  // no session comes first
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UDATA 01 AAAA")), 1, "ER ARGS"));
   TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "UBEGIN 1000 " + shaHex(img))), 2, "OK 156 7"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, udata(img, 0) + " X")), 2, "ER ARGS"));
   const char* bad[] = {"UDATA", "UDATA 0", "UDATA -1 AAAA", "UDATA 01 AAAA", "UDATA X AAAA", "UDATA 0 AAA",
                        "UDATA 0 AA=A", "UDATA 0 AB==", "UDATA 0 AAAA AAAA", "UDATA 7 AAAA", "UDATA 0 AAAA",
                        "UDATA 2147483648 AAAA"};

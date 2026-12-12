@@ -248,7 +248,7 @@ size_t Handler::handleLine(const char* line, size_t len) {
     return cacheLen_;
   }
   if (wrote_ && now - lastWriteMs_ < kWritePacingMs) return error(f.id, "WAIT");
-  if (update_.active()) return error(f.id, "BUSY");  // every changing command is blocked
+  if (blockedByUpdate(c) && update_.active()) return error(f.id, "BUSY");
   const size_t n = run(c, f);
   wrote_ = true;
   lastWriteMs_ = host_.nowMs();
