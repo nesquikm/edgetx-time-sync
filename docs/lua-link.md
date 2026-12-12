@@ -270,7 +270,12 @@ Hardware* first (only one port can be in LUA mode). Screens:
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).
 - **Password entry** uses `lvgl.textEdit`, which **shows what you type** (EdgeTX has no password field): the screen
-  says so. Close the keyboard with its ✓ key (in 2.12 the Enter key does nothing).
+  says so. Close the keyboard with its ✓ key (in 2.12 the Enter key does nothing). Two limits of EdgeTX's text
+  field: it **drops trailing spaces** (`libui/textedit.cpp`, `trim()`), and its on-screen keyboard (LVGL 8.3's
+  default maps) has **no `^`, `` ` ``, `|` or `~` keys**. A password that ends in a space or uses one of those
+  characters can't be typed on the radio: set it in the Wi-Fi setup portal (or with `tools/lua_link.py` from a
+  computer). While a save is in flight the fields and *Save* are inactive: the keyboard is not modal, and the reply
+  rebuilds the page.
 - **Portal password**: set (typed twice) or clear (with a warning: the next portal is open first setup).
 - **Wipe**: with a confirmation.
 

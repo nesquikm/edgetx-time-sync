@@ -169,11 +169,28 @@ local INT_KEYS = { x = true, y = true, w = true, h = true, length = true, flexPa
 local FULL = { box = true, page = true } -- full metatable: child constructors available
 local MODAL = { confirm = true, menu = true, message = true }
 
+-- The AUX2 receive buffer: a 512-byte circular DMA ring without overflow detection
+-- (boards/generic_stm32/aux_ports.cpp:32-37, stm32_serial_driver.cpp stm32_serial_get_byte). When
+-- more than 512 bytes are unread, the writer laps the reader: the reader then sees only the
+-- newest (unread % 512) bytes.
+local RING = 512
+local function ring(rx)
+  if #rx <= RING then return rx end
+  local keep = #rx % RING
+  return keep == 0 and "" or string.sub(rx, -keep)
+end
+
 local function new_world(opts)
   opts = opts or {}
   local W = {
-    now = opts.t0 or 5000, rx = opts.stale or "", tx = {}, reads = 0, roots = {}, all = {},
+    now = opts.t0 or 5000, rx = ring(opts.stale or ""), tx = {}, reads = 0, roots = {}, all = {},
     modals = {}, texts = {}, runs = {}, mode = "chunk", esp = fake_esp32(), errors = {},
+    clears = 0, kb = nil,
+    -- trickle = n: replies arrive n bytes per serialRead call (partial lines), not at once
+    trickle = opts.trickle, wire = "",
+    -- delay = true: a reply becomes readable only at the next tick (as on the radio), not
+    -- within the poll() that sent the request
+    delay = false, later = "",
   }
   local function fail(msg) error("mock EdgeTX: " .. msg, 3) end
 
@@ -181,6 +198,10 @@ local function new_world(opts)
   local function serialRead(n)
     W.reads = W.reads + 1
     if n ~= nil and (math.type(n) ~= "integer" or n < 0) then fail("serialRead(n): bad n") end
+    if W.trickle and W.wire ~= "" then
+      W.rx = ring(W.rx .. string.sub(W.wire, 1, W.trickle))
+      W.wire = string.sub(W.wire, W.trickle + 1)
+    end
     if W.rx == "" then return "" end
     local take
     if n and n > 0 then
@@ -199,7 +220,12 @@ local function new_world(opts)
     if W.esp.online then
       local toks = W.esp.answer(s)
       if toks and W.esp.drop > 0 then W.esp.drop = W.esp.drop - 1 toks = nil end -- reply lost
-      if toks then W.rx = W.rx .. L.encode_frame(L.parse(s, "request").id, toks) end
+      if toks then
+        local reply = L.encode_frame(L.parse(s, "request").id, toks)
+        if W.trickle then W.wire = W.wire .. reply
+        elseif W.delay then W.later = W.later .. reply
+        else W.rx = ring(W.rx .. reply) end
+      end
     end
   end
 
@@ -264,6 +290,10 @@ local function new_world(opts)
   lv.clear = function(o)
     if o ~= nil then fail("clear(obj) not used here") end
     if W.mode ~= "run" then fail("lvgl.clear() outside run() (mode " .. W.mode .. ")") end
+    -- the text keyboard is not modal: run() goes on while it is open, and deleting its field
+    -- leaves the keyboard pointing at a freed object (libui/keyboard_base.cpp)
+    if W.kb then fail("lvgl.clear() deletes the textEdit under the open keyboard") end
+    W.clears = W.clears + 1
     for _, x in ipairs(W.all) do if not MODAL[x.kind] then x.alive = false end end
     W.roots = {}
   end
@@ -338,6 +368,7 @@ local function new_world(opts)
   function W.tick(n)
     for _ = 1, n or 1 do
       W.now = W.now + 5
+      W.rx, W.later = ring(W.rx .. W.later), ""
       if #W.modals == 0 then -- an open modal pauses run()
         W.mode = "run"
         local r = W.tool.run(0)
@@ -383,20 +414,41 @@ local function new_world(opts)
     W.mode = "idle"
     return table.unpack(r, 1, r.n)
   end
+  -- the keyboard (open/close below) closes when another object gets the focus
   function W.press(text)
     local b = W.find("button", text)
     if not check(b ~= nil, "button '" .. text .. "' shown") then return end
     if b.cur.active == false then check(false, "button '" .. text .. "' is inactive") return end
+    if W.kb then W.close_keyboard() end
     return callback(b.p.press)
   end
   function W.back()
     local pg = W.roots[1]
     callback(pg.p.back)
   end
-  -- typing into a textEdit: EdgeTX calls set() only when editing ends with a changed text
+  -- The text keyboard: a tap on a shown, active textEdit opens it (an inactive one is disabled:
+  -- no click). It is not modal: run() keeps running meanwhile (W.tick).
+  function W.open_keyboard(te)
+    if not te.alive or te.cur.visible == false or te.cur.active == false then return false end
+    if W.kb then W.close_keyboard() end
+    W.kb = { te = te, text = te.cur.value or "" }
+    return true
+  end
+  -- Editing ends (check-mark key, or the focus moves): the textarea takes at most `length`
+  -- bytes (strncpy), EdgeTX trims trailing spaces, and set() runs only if the text changed
+  -- (libui/textedit.cpp:82-107; lua_lvgl_widget.cpp LvglWidgetTextEdit::build).
+  function W.close_keyboard(typed)
+    local kb = W.kb
+    W.kb = nil
+    local te = kb.te
+    local s = string.sub(typed or kb.text, 1, te.p.length or 32)
+    if s == (te.cur.value or "") then return end
+    s = string.gsub(s, " +$", "")
+    if te.alive then callback(te.p.set, s) end
+  end
   function W.type_into(te, s)
-    local shown_val = te.cur.value or ""
-    if s ~= shown_val then callback(te.p.set, s) end
+    if not check(W.open_keyboard(te), "textEdit can be edited") then return end
+    W.close_keyboard(s)
   end
   function W.modal() return W.modals[#W.modals] end
   function W.close_modal(how, arg)
@@ -509,12 +561,29 @@ count("ui: networks")
 W.esp.force.UP = { "WAIT" }
 local upbtns = {}
 for _, b in ipairs(W.shown("button")) do if W.text_of(b) == "Up" then upbtns[#upbtns + 1] = b end end
+local clears = W.clears
+W.delay = true
 W.mode = "callback" upbtns[3].p.press() W.mode = "idle"
 W.tick(30)
+W.delay = false
 eq(W.sent("^UP 2 776F726B$"), 2, "up: UP 2 work sent, and re-sent once after ER WAIT")
 eq(W.esp.portal[2].ssid, "work", "up: moved on the ESP32")
 s = W.screen_text()
 check(has(s, "Moved up") and has(s, "4. work"), "up: list re-read")
+eq(W.clears - clears, 1, "up: one rebuild (the new list replaces the old one when complete)")
+
+-- while the list is re-read, the old one stays shown with its buttons inactive
+W.esp.drop = 1 -- NET 0's reply lost: the read takes a second
+W.press("Reload")
+W.tick(2)
+s = W.screen_text()
+check(has(s, "Reading the list... (0 of 0)") and has(s, "4. work"), "reload: old list shown while reading")
+local upb = W.find("button", "Up")
+check(upb and upb.cur.active == false, "reload: Up inactive while reading")
+W.tick(30)
+check(not has(W.screen_text(), "Reading the list"), "reload: done")
+upb = W.find("button", "Up")
+check(upb and upb.cur.active == true, "reload: Up active again")
 
 -- Forget "cafe" (first P row): confirm first
 local fbtn = W.find("button", "Forget")
@@ -579,7 +648,62 @@ W.press("Save") W.tick(20)
 eq(W.sent("^ADD 6C616232 %-$"), 1, "add open: ADD lab2 - sent")
 count("ui: add by name")
 
--- 5. add from scan (list is full now: 5 portal entries; forget one via the ESP32 state directly)
+-- EdgeTX's TextEdit trims trailing spaces and caps at its length; the warning says so, and
+-- names the keys its keyboard lacks
+W.press("Add by name") W.tick(2)
+s = W.screen_text()
+check(has(s, "drops trailing spaces") and has(s, "no ^ ` | ~ keys") and has(s, "setup portal"),
+  "add: trailing-space / missing-keys warning")
+tes = W.shown("textEdit")
+W.type_into(tes[1], "lab3  ")
+W.type_into(tes[2], string.rep("p", 70))
+W.tick(2)
+check(has(W.screen_text(), "Password typed: 64 characters"), "add: capped at the field's length")
+W.type_into(tes[2], "password1   ")
+W.tick(2)
+check(has(W.screen_text(), "Password typed: 9 characters"), "add: trailing spaces trimmed")
+-- while ADD is in flight the fields and Save are inactive: the keyboard is not modal, and the
+-- reply rebuilds the page (a field open then would be deleted under the keyboard)
+W.esp.drop = 1 -- the first reply is lost: ADD stays in flight for a second
+W.press("Save")
+W.tick(1)
+check(tes[1].cur.active == false and tes[2].cur.active == false, "add in flight: fields inactive")
+check(W.find("button", "Save").cur.active == false, "add in flight: Save inactive")
+check(not W.open_keyboard(tes[2]), "add in flight: no keyboard opens")
+W.tick(30)
+eq(W.sent("^ADD 6C616233 " .. L.enc_text("password1") .. "$"), 2, "add in flight: re-sent once, trimmed")
+eq(W.roots[1].cur.subtitle, "Networks (tried top first)", "add in flight: list after the reply")
+-- the page was left (and entered again) before the reply: the reply doesn't navigate
+table.remove(W.esp.portal) -- room for one more
+W.press("Add by name") W.tick(2)
+tes = W.shown("textEdit")
+W.type_into(tes[1], "lab5") W.type_into(tes[2], "password5")
+W.esp.drop = 1
+W.press("Save") W.tick(1)
+W.press("Cancel") W.tick(1)
+W.press("Add by name") W.tick(30)
+eq(W.roots[1].cur.subtitle, "Add a network", "add left: the late reply doesn't navigate")
+-- (the mock ESP32 has no replay cache: the re-sent ADD finds it saved)
+check(has(W.screen_text(), "Already saved with this password"), "add left: the result is still shown")
+W.press("Cancel") W.tick(15)
+-- no reply at all: active again after the TIMEOUT
+W.press("Add by name") W.tick(2)
+tes = W.shown("textEdit")
+W.type_into(tes[1], "lab4") W.type_into(tes[2], "password4")
+W.esp.online = false
+W.press("Save")
+W.tick(1)
+check(tes[2].cur.active == false, "add timeout: inactive while waiting")
+W.tick(70)
+check(tes[2].cur.active == true and W.find("button", "Save").cur.active == true, "add timeout: active again")
+check(has(W.screen_text(), "No answer from the ESP32"), "add timeout: explained")
+check(W.open_keyboard(tes[2]), "add timeout: the keyboard opens again")
+W.close_keyboard("")
+W.esp.online = true
+W.press("Cancel") W.tick(15)
+count("ui: add by name")
+
+-- 5. add from scan (5 portal entries now: forget one via the ESP32 state directly)
 table.remove(W.esp.portal)
 W.press("Reload") W.tick(15)
 W.press("Add from scan")
@@ -749,6 +873,38 @@ Z.rx = "boot log garbage\n\0\255\19TS1\r\n" .. Z.rx
 Z.tick(45)
 check(has(Z.screen_text(), "Clock: synced"), "noise: status still read")
 count("ui: noise")
+
+-- 9b. replies that arrive in pieces (serialRead returns partial lines) work the same
+local T = new_world({ trickle = 7 })
+T.init()
+T.tick(60)
+check(has(T.screen_text(), "Clock: synced"), "trickle: status read from partial lines")
+T.press("Networks")
+T.tick(60)
+check(has(T.screen_text(), "5. work"), "trickle: list read from partial lines")
+-- entering the page again starts from an empty list, not the one read last time
+T.back() T.tick(2)
+T.esp.drop = 1
+T.press("Networks")
+T.tick(2)
+check(has(T.screen_text(), "Reading the list") and not has(T.screen_text(), "1. home"), "nets: no stale list on entry")
+T.tick(30)
+-- an empty list (NET 0 -> ER RANGE) is no error
+T.esp.secrets, T.esp.portal = {}, {}
+T.press("Reload")
+T.tick(10)
+s = T.screen_text()
+check(has(s, "No network saved.") and not has(s, "Past the end"), "nets: empty list, no error")
+count("ui: partial lines")
+
+-- 9c. more than 512 stale bytes: the ring laps, only the newest (unread % 512) bytes are left
+local junk = string.rep("y", 1000) .. "\nTS1 0001 OK 1 1.0.0 XIAO 5*E360\n"
+local R = new_world({ stale = junk })
+eq(R.rx, string.sub(junk, -(#junk % 512)), "ring: the mock keeps the newest unread % 512 bytes")
+R.init()
+R.tick(45)
+check(has(R.screen_text(), "Clock: synced"), "ring: the tool copes with a lapped ring")
+count("ui: ring")
 
 -- 10. link.lua missing: an error page, no crash
 local F = new_world({ no_link = true })

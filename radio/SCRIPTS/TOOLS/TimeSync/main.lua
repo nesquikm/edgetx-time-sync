@@ -10,8 +10,13 @@
 --    user leaves the Status page with RTN / the back button.
 --  * lvgl.clear()/build are never called from widget callbacks or param functions; callbacks set
 --    S.dirty / S.screen and run() rebuilds (lua_lvgl_widget.cpp:854-877).
---  * An open modal (lvgl.confirm/menu, the keyboard's dialog) pauses run(); the client only
+--  * An open modal (lvgl.confirm/menu: an OPAQUE layer, libui/dialog.cpp:50) pauses run(): only
+--    the topmost opaque layer gets checkEvents (libui/mainwindow.cpp:54-70). The client only
 --    measures time in poll(), so a reply that arrived meanwhile is read before any timeout.
+--  * The text keyboard is NOT modal (keyboard_base.cpp: no layer of its own): run() and the param
+--    functions go on while it is open, and a rebuild then would delete the textEdit under it.
+--    So the add page makes its fields inactive while ADD is in flight (its reply rebuilds), and
+--    the Networks page re-reads its list without rebuilding until the new list is complete.
 --  * serialRead() without argument returns up to and including the first '\n' or '\r', possibly a
 --    partial line, "" when nothing waits (lua/api_general.cpp:2429-2476); serialRead(n) returns up
 --    to n bytes. serialWrite(s) returns nothing (api_general.cpp:2411-2428).
@@ -19,7 +24,9 @@
 --    and the ESP32 is powered from AUX1 anyway.
 --  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
 --    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
---    editing ends with a changed text (libui/textedit.cpp:92-107). lvgl.set(te,{value=..}) does not
+--    editing ends with a changed text, and gets it with trailing spaces trimmed
+--    (libui/textedit.cpp:82-107). The LVGL 8.3 text keyboard has no ^ ` | ~ keys
+--    (lv_keyboard.c default maps). lvgl.set(te,{value=..}) does not
 --    refresh a textEdit (lua_lvgl_widget.h:811-833), so values are functions.
 --  * Lua 5.3 with LUA_32BITS: integer maths only ('//', '%'); no string metatable (string.sub(s),
 --    never s:sub()); no os/utf8/coroutine/debug.
@@ -44,8 +51,8 @@ local S = {
   screen = "status", shown = nil, dirty = true, quit = false,
   msg = "", hello = nil, status = nil, status_t = 0, noanswer = false, last_poll = nil,
   portal_open = false,
-  nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0,
-  scan = nil, add = nil, gen = 0,
+  nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0, loading = nil, loading_n = 0,
+  scan = nil, add = nil, gen = 0, saving = false,
 }
 -- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
 -- when the screen is left. Never shown in a label (only their length is).
@@ -311,27 +318,31 @@ end
 
 local load_nets
 
+-- The new list is read into S.loading while the page keeps showing S.nets (its buttons
+-- inactive); it replaces S.nets, with one rebuild, when complete or on an error.
+local function loaded()
+  S.nets, S.nets_n, S.nets_loading, S.dirty = S.loading, S.loading_n, false, true
+  S.loading = nil
+end
+
 local function net_entry(i, gen)
   send("NET", { tostring(i) }, function(res)
     if gen ~= S.gen then return end
     if res.ok ~= "1" then
-      S.nets_loading = false
-      S.dirty = true
-      if res.err == "RANGE" and i == 0 then S.nets_n = 0 return end -- empty list
-      S.msg = err_text(res)
+      if not (res.err == "RANGE" and i == 0) then S.msg = err_text(res) end -- RANGE at 0: empty
+      loaded()
       return
     end
     local n = int(res.n)
-    if i > 0 and n ~= S.nets_n then -- the list changed while being read: start again (bounded)
+    if i > 0 and n ~= S.loading_n then -- the list changed while being read: start again (bounded)
       if S.nets_restarts < 3 then S.nets_restarts = S.nets_restarts + 1 load_nets(true) return end
     end
-    S.nets_n = n
-    S.nets[i + 1] = res
+    S.loading_n = n
+    S.loading[i + 1] = res
     if i + 1 < n then
       net_entry(i + 1, gen)
     else
-      S.nets_loading = false
-      S.dirty = true
+      loaded()
     end
   end)
 end
@@ -339,9 +350,11 @@ end
 load_nets = function(restart)
   if not restart then S.nets_restarts = 0 end
   S.gen = S.gen + 1
-  S.nets, S.nets_n, S.nets_loading, S.dirty = {}, 0, true, true
+  S.loading, S.loading_n, S.nets_loading = {}, 0, true
   net_entry(0, S.gen)
 end
+
+local function idle_list() return not S.nets_loading end
 
 local function change(cmd, e, okmsg)
   send(cmd, { e.slot, link.enc_text(e.ssid) }, function(res)
@@ -370,30 +383,33 @@ local function build_nets()
     back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
   })
   pg:label({ w = W, text = function()
-    if S.nets_loading then return string.format("Reading the list... (%d of %d)", #S.nets, S.nets_n) end
+    if S.nets_loading then
+      return string.format("Reading the list... (%d of %d)", #(S.loading or {}), S.loading_n)
+    end
     if S.nets_n == 0 then return "No network saved." end
     local max = S.hello and int(S.hello.maxnets) or 5
     local s = string.format("%d networks; portal list %d of %d.", S.nets_n, portal_count(), max)
     if portal_count() >= max then s = s .. " Full: forget one to add another." end
     return s
   end })
-  if not S.nets_loading then
-    for _, e in ipairs(S.nets or {}) do
-      local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_SMALL })
-      local name = string.format("%d. %s", int(e.i) + 1, shown_ssid(e.ssid))
-      local tags = {}
-      if e.src == "S" then tags[#tags + 1] = "secrets.h (read-only)" end
-      if e.open == "1" then tags[#tags + 1] = "open" end
-      if e.used == "0" then tags[#tags + 1] = "duplicate above: never tried" end
-      local grey = e.src == "S" or e.used == "0"
-      row:label({ text = name, w = 300, color = grey and COLOR_THEME_DISABLED or nil })
-      row:label({ text = table.concat(tags, ", "), w = (e.src == "P") and 190 or 440,
-        color = grey and COLOR_THEME_DISABLED or nil })
-      if e.src == "P" then
-        row:button({ text = "Up", w = 70, press = function() change("UP", e, "Moved up.") return 0 end })
-        row:button({ text = "Down", w = 80, press = function() change("DOWN", e, "Moved down.") return 0 end })
-        row:button({ text = "Forget", w = 90, press = function() do_forget(e) return 0 end })
-      end
+  for _, e in ipairs(S.nets or {}) do
+    local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_SMALL })
+    local name = string.format("%d. %s", int(e.i) + 1, shown_ssid(e.ssid))
+    local tags = {}
+    if e.src == "S" then tags[#tags + 1] = "secrets.h (read-only)" end
+    if e.open == "1" then tags[#tags + 1] = "open" end
+    if e.used == "0" then tags[#tags + 1] = "duplicate above: never tried" end
+    local grey = e.src == "S" or e.used == "0"
+    row:label({ text = name, w = 300, color = grey and COLOR_THEME_DISABLED or nil })
+    row:label({ text = table.concat(tags, ", "), w = (e.src == "P") and 190 or 440,
+      color = grey and COLOR_THEME_DISABLED or nil })
+    if e.src == "P" then
+      row:button({ text = "Up", w = 70, active = idle_list,
+        press = function() change("UP", e, "Moved up.") return 0 end })
+      row:button({ text = "Down", w = 80, active = idle_list,
+        press = function() change("DOWN", e, "Moved down.") return 0 end })
+      row:button({ text = "Forget", w = 90, active = idle_list,
+        press = function() do_forget(e) return 0 end })
     end
   end
   msg_label(pg)
@@ -519,7 +535,11 @@ end
 
 local VISIBLE_WARNING = "Careful: what you type is VISIBLE on screen while the keyboard is open " ..
   "(EdgeTX has no password field). Close the keyboard with its check-mark key (Enter does " ..
-  "nothing in EdgeTX 2.12). The field then shows --- again; the password is kept until you save."
+  "nothing in EdgeTX 2.12). The field then shows --- again; the password is kept until you save. " ..
+  "EdgeTX drops trailing spaces, and its keyboard has no ^ ` | ~ keys: for such a password " ..
+  "use the Wi-Fi setup portal."
+
+local function not_saving() return not S.saving end
 
 local function do_add()
   local a = S.add
@@ -529,18 +549,22 @@ local function do_add()
     S.msg = "Type the password, or tick \"Open network\"." return
   end
   if not valid_pass(p) then S.msg = ERRORS.PASS return end
+  local gen = S.gen
   local ok = send("ADD", { link.enc_text(a.ssid), link.enc_text(p) }, function(res)
+    S.saving = false
     if res.ok == "1" then
       local m = { ADDED = "Added at the bottom of the portal list.",
         UPDATED = "Password of a saved network changed; its place is kept.",
         SAME = "Already saved with this password: nothing changed." }
-      go("nets", m[res.result])
+      if gen == S.gen then go("nets", m[res.result]) else S.msg = m[res.result] end
     else
       S.msg = err_text(res)
     end
   end)
   p, pw = nil, nil -- the hex copy lives in the client only until the reply
-  if ok then S.msg = "Saving..." end
+  -- Until the reply (or TIMEOUT): fields and Save inactive, so no keyboard is open when the
+  -- reply rebuilds the page, and no second ADD goes out.
+  if ok then S.msg, S.saving = "Saving...", true end
 end
 
 local function build_add()
@@ -555,7 +579,7 @@ local function build_add()
     local r = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
     r:label({ text = "Network name (SSID):", w = 240 })
     r:textEdit({ value = function() return S.add and S.add.ssid or "" end, length = 31, w = 400,
-      set = function(s) if S.add then S.add.ssid = s end end })
+      active = not_saving, set = function(s) if S.add then S.add.ssid = s end end })
     pg:label({ w = W, color = COLOR_THEME_DISABLED, text = "Type it exactly (case matters). A " ..
       "hidden network can be added, but it is never joined: the ESP32 joins only networks its scan hears." })
   end
@@ -566,7 +590,7 @@ local function build_add()
   local r2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM,
     visible = function() return not (S.add and S.add.open) end })
   r2:label({ text = "Password:", w = 240 })
-  r2:textEdit({ value = function() return "" end, length = 64, w = 400,
+  r2:textEdit({ value = function() return "" end, length = 64, w = 400, active = not_saving,
     set = function(s) pw = s end })
   pg:label({ w = W, text = function()
     if S.add and S.add.open then return "No password: anyone in range can join this network." end
@@ -577,7 +601,7 @@ local function build_add()
     visible = function() return not (S.add and S.add.open) end })
   msg_label(pg)
   local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Save", w = 160, press = function() do_add() return 0 end })
+  row:button({ text = "Save", w = 160, active = not_saving, press = function() do_add() return 0 end })
   row:button({ text = "Cancel", w = 160, press = function() go("nets") return 0 end })
 end
 
@@ -660,7 +684,7 @@ local function build()
   local entering = S.screen ~= S.shown
   S.shown, S.dirty = S.screen, false
   if entering then
-    if S.screen == "nets" then load_nets() S.dirty = false end
+    if S.screen == "nets" then S.nets, S.nets_n = {}, 0 load_nets() end
     if S.screen == "scan" then start_scan() S.dirty = false end
     if S.screen == "add" and not S.add then S.add = { ssid = "", fixed = false, open = false } end
   end
