@@ -122,7 +122,7 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 | `PPWLEN` / `PPWCHARS` | Portal password not 8–63 characters / not printable ASCII | no |
 | `FIXED` | The portal password is compiled in (`TSYNC_PORTAL_PASSWORD`): can't be changed here | no |
 | `STORE` | Flash write failed: nothing changed | maybe |
-| `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`) | no |
+| `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`); also any list change while the stored list has an unknown (newer) format, until the portal's *Forget all* or `WIPE` | no |
 | `NOPORTAL` | The setup portal can't run (stored portal password unusable, or a firmware self-check failed) | no |
 | `INTERNAL` | A reply didn't fit (a bug) | no |
 
@@ -154,7 +154,7 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 | `last` | when the last NTP sync happened, Unix seconds; `0` if never |
 | `state` | the sync schedule: `IDLE` (an attempt is due), `CONNECT` (scan/join), `NTP` (waiting for NTP), `DONE`, `GAVEUP`, `NONETS` (no network known) |
 | `wifi` | `OFF`, `SYNC` (on for a sync attempt) or `SCAN` (on for a `SCAN`) |
-| `ppw` | portal password: `COMPILED`, `SET`, `OPEN` (none: the next portal is an **open** first setup), `LOCKED` (unreadable: the portal refuses to open) |
+| `ppw` | portal password: `COMPILED`, `SET`, `OPEN` (none: the next portal is an **open** first setup), `LOCKED` (unreadable, or set once and since lost: the portal refuses to open) |
 | `src` | the network of the last successful sync or the current join: `S` (secrets.h), `P` (portal list) or `-` |
 | `rssi` | its signal at the scan, dBm; `0` if none |
 | `ssid` | its SSID (hex), `-` if none |
@@ -205,8 +205,10 @@ slot and gets the new password; a new one goes to the bottom.
 → `OK ADDED <slot>`, `OK UPDATED <slot>`, `OK SAME <slot>` (identical: nothing written); or `ER SSID`, `PASS`,
 `FULL`, `STORE`, `UNAVAIL`.
 
-If the ESP32 knew no network (`STATUS` state `NONETS`), an `ADD` that changed the list (`ADDED`/`UPDATED`) also
-starts a sync window, as `SYNC` would (if a scan is running, it doesn't: send `SYNC` once the scan is over).
+When the list changes (`ADD`, `FORGET`, …), the firmware applies it once no sync attempt or scan is running (until
+then `STATUS` shows `pend` = 1). If it knew no network before (state `NONETS`), the first network added starts a
+sync window at once, as `SYNC` would; during a scan this happens as soon as the scan is over. If the change leaves
+no network at all, the schedule parks in `NONETS`: no sync and no radio until a network is added again.
 
 The password is **write-only**: never echoed, logged or listed. The host client `tools/lua_link.py` reads it
 with `getpass` (or one line from stdin), never from the command line: its `raw` command refuses `ADD`/`PPWSET`
