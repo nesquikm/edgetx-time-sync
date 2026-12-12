@@ -20,8 +20,10 @@ This page is the **specification**. Three implementations follow it and are test
 - AUX2 in EdgeTX mode **LUA**: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's fixed default for LUA
   ports; the script never changes it).
 - The ESP32 uses its **UART0**, routed through the GPIO matrix to RX = GPIO20 (XIAO `D7`) and TX = GPIO6 (XIAO `D4`)
-  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)), with the internal pull-up on RX, so an
-  unconnected RX idles high and reads nothing.
+  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to AUX2: GND; ESP32 TX → 1 kΩ →
+  radio RX; radio TX → small-signal Schottky (band towards the radio) → ESP32 RX. **Never AUX2's 5V.** The diode
+  stops the radio's idle-high TX from back-powering an unpowered ESP32; the internal pull-up on RX makes the high
+  level, so an unconnected RX idles high and reads nothing.
 - The link is **optional**: with nothing wired, the firmware behaves as before. It only ever speaks in reply to a
   valid request, so an unconnected TX pin just idles high.
 - Not in the CRSF builds (`-DTSYNC_MODE_CRSF`): the module bay has no second UART, so the link is compiled out.
@@ -68,7 +70,8 @@ A receiver rejects lowercase hex, odd-length hex, leading zeros and out-of-range
 
 - The **radio is the master**: it sends one request, waits for its reply, and only then sends the next.
 - The **ESP32 only ever sends replies**, and one reply per request at most.
-- Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id), up to 3 times. A changing
+- Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id): **3 sends** in all, then
+  it gives up. A changing
   command may take a few hundred ms when it writes flash.
 - A new request gets a new id. The Lua tool starts at a pseudo-random id (from `getTime()`) and counts up, wrapping
   `FFFF` → `0001`.

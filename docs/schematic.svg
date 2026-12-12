@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" font-family="Helvetica, Arial, sans-serif" font-size="14">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="585" viewBox="0 0 900 585" font-family="Helvetica, Arial, sans-serif" font-size="14">
   <title>tx16s-mk3-time-sync wiring: ESP32-C3 to TX16S MK3 UART5 header</title>
-  <rect x="0" y="0" width="900" height="560" fill="#ffffff"/>
+  <rect x="0" y="0" width="900" height="585" fill="#ffffff"/>
   <text x="450" y="34" text-anchor="middle" font-size="20" font-weight="bold">ESP32-C3 → TX16S MK3 internal AUX header (NMEA GPS route)</text>
   <text x="450" y="56" text-anchor="middle" font-size="13" fill="#a00">Pin order as reported on V1.4.4 boards (silkscreen) — MEASURE YOURS FIRST (docs/electrical.md)</text>
 
@@ -61,5 +61,7 @@
     <text x="40" y="466">Never plug USB into the ESP32 while it is wired to the radio (its 5V pad is USB VBUS), unless the Schottky is fitted.</text>
     <text x="40" y="492">Header RX/TX names are the radio's point of view: the ESP32's TX goes to the header's RX.</text>
     <text x="40" y="518">Status: drawn from EdgeTX v2.12.6 source + the silkscreen reported on V1.4.4 boards. Not yet tested on a radio.</text>
+    <text x="40" y="544">Header TX stays unconnected: GPS mode needs no return wire, and its idle-high TX would back-power the ESP32.</text>
+    <text x="40" y="570">Optional Lua link to AUX2 (GND, TX, RX; never its 5V, diode on the radio's TX): see schematic-lua-link.svg.</text>
   </g>
 </svg>

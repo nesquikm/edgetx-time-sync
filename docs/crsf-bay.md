@@ -34,6 +34,8 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 
 ## Limits that make this the second choice
 
+- **No Lua link** ([lua-link.md](lua-link.md)): it is compiled out of the CRSF builds (the bay has one half-duplex
+  signal, already in use). Manage the networks with the setup portal, or build the AUX route for that.
 - It only works **while a model with an external CRSF module is selected**. In practice that means a dedicated
   "Clock sync" model that you select for a minute when the clock needs fixing.
 - The *Date* sensor has to be created once per model with the telemetry page's **Discover new** button. EdgeTX only

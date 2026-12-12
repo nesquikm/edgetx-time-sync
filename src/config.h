@@ -63,8 +63,11 @@
 #if TSYNC_LUA_LINK && defined(TSYNC_MODE_CRSF)
 #error "TSYNC_LUA_LINK needs the NMEA build: the CRSF bay route has no AUX2 (docs/lua-link.md)"
 #endif
-// UART0 through the GPIO matrix (docs/electrical.md §3). GPIO20 (XIAO D7) is
-// UART0's own RX pin, with a pull-up from reset. GPIO6 (XIAO D4, MTCK) is the
+// UART0 through the GPIO matrix (docs/electrical.md §3): GND, TX -> 1 kOhm ->
+// AUX2 RX, AUX2 TX -> small-signal Schottky (cathode to the radio) -> RX;
+// never AUX2's 5V. GPIO20 (XIAO D7) is UART0's own RX pin, with a pull-up from
+// reset: the diode lets the radio only pull it low, so its idle-high TX can't
+// back-power the ESP32 while AUX1 power is off. GPIO6 (XIAO D4, MTCK) is the
 // only free pin on both boards with a weak pull-up from reset release, so the
 // radio's RX sees an idle-high line through boot; not a strapping pin, no
 // boot-time glitch beyond ~5 ns, and the built-in USB-JTAG (default eFuses)
