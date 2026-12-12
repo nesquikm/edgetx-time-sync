@@ -37,4 +37,12 @@ size_t buildGga(char* out, size_t cap, const UtcTime& t);
 // two-digit year (year % 100). Returns length or 0 on error.
 size_t buildRmc(char* out, size_t cap, const UtcTime& t, FixStatus status);
 
+// Room for one GGA + RMC pair (each at most 82 chars incl. CRLF) and a NUL.
+constexpr size_t kNmeaPairMax = 2 * (kNmeaMaxSentence - 1) + 1;
+
+// What the firmware sends every period: GGA then RMC for the clock reading
+// (unixSeconds, micros), with the status decideStatus(clockSynced, ...) picks.
+// Returns the total length (excluding NUL), or 0 on error.
+size_t buildNmeaPair(char* out, size_t cap, int64_t unixSeconds, uint32_t micros, bool clockSynced);
+
 }  // namespace tsync

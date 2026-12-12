@@ -8,6 +8,9 @@
 // 512 bytes between polls. While the radio listens at a wrong baud rate, every
 // byte we send turns into one random junk byte (never the UBX sync byte 0xB5),
 // or, in the "silent" variant, into nothing (as if framing errors drop it).
+// The silent variant is a stress case rather than the expected one: a USART
+// at the wrong rate still receives most bytes (often with framing errors),
+// and whether the radio's driver keeps those is not modelled.
 // The radio polls every pollMin..pollMax ms (deterministic pseudo-random) and
 // now and then stalls for an extra 150 ms (UI work).
 #include <stdint.h>
@@ -107,22 +110,27 @@ Result run(const Scenario& sc) {
   std::deque<std::pair<int64_t, uint8_t>> line;
   int64_t nextSendMs = sc.espStartMs;
   int64_t lineFreeNs = 0;
-  char buf[kNmeaMaxSentence];
+  char buf[kNmeaPairMax];
   auto produceUntil = [&](int64_t ms) {
     for (; nextSendMs <= ms; nextSendMs += sc.periodMs) {
       if (sc.pauseAtMs >= 0 && nextSendMs >= sc.pauseAtMs && nextSendMs < sc.pauseAtMs + sc.pauseMs) continue;
       bool synced = false;
       const UtcTime t = espClock(sc, nextSendMs, synced);
-      FixStatus st = decideStatus(synced, t);
-      if (sc.forceActiveWhenSynced && synced) st = FixStatus::Active;
       int64_t at = nextSendMs * kNsPerMs;
       if (lineFreeNs > at) at = lineFreeNs;
-      for (int k = 0; k < 2; ++k) {
-        const size_t n = k == 0 ? buildGga(buf, sizeof buf, t) : buildRmc(buf, sizeof buf, t, st);
-        for (size_t i = 0; i < n; ++i) {
-          at += kByteNs;
-          line.emplace_back(at, static_cast<uint8_t>(buf[i]));
-        }
+      size_t n = 0;
+      if (sc.forceActiveWhenSynced && synced) {
+        // Control only: what a firmware WITHOUT the skip-minute rule would send.
+        n = buildGga(buf, sizeof buf, t);
+        n += buildRmc(buf + n, sizeof buf - n, t, FixStatus::Active);
+      } else {
+        // Exactly what nmeaTask sends: the firmware's own buildNmeaPair().
+        const int64_t unixMs = synced ? sc.utcAtBootMs + nextSendMs : nextSendMs - sc.espStartMs;
+        n = buildNmeaPair(buf, sizeof buf, unixMs / 1000, static_cast<uint32_t>(unixMs % 1000) * 1000, synced);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        at += kByteNs;
+        line.emplace_back(at, static_cast<uint8_t>(buf[i]));
       }
       lineFreeNs = at;
     }

@@ -58,4 +58,13 @@ size_t buildRmc(char* out, size_t cap, const UtcTime& t, FixStatus status) {
   return nmeaFinish(out, cap);
 }
 
+size_t buildNmeaPair(char* out, size_t cap, int64_t unixSeconds, uint32_t micros, bool clockSynced) {
+  if (out == nullptr || micros >= 1000000) return 0;
+  const UtcTime t = utcFromUnix(unixSeconds, static_cast<uint16_t>(micros / 1000));
+  const size_t g = buildGga(out, cap, t);
+  if (g == 0) return 0;
+  const size_t r = buildRmc(out + g, cap - g, t, decideStatus(clockSynced, t));
+  return r == 0 ? 0 : g + r;
+}
+
 }  // namespace tsync

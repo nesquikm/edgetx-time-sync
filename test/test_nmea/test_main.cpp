@@ -123,6 +123,7 @@ static void test_unsynced_1970_never_goes_out_active() {
 
 static void test_every_sentence_fits_nmea_limit_and_edgetx_buffers() {
   char buf[kNmeaMaxSentence];
+  int calls = 0;
   // Walk a few days in 37 s steps, both statuses.
   for (int64_t s = 1767225600; s < 1767225600 + 3 * 86400; s += 37) {
     const UtcTime t = utcFromUnix(s, static_cast<uint16_t>(s % 1000));
@@ -134,6 +135,7 @@ static void test_every_sentence_fits_nmea_limit_and_edgetx_buffers() {
     ParsedNmea p = parseLikeEdgeTx(buf);
     TEST_ASSERT_TRUE(p.ok);
     RadioAdjust r = radioAdjustFromRmc(p);
+    calls += r.called;
     if (r.called) {
       // Whatever we mark Active, the radio must accept and decode exactly.
       TEST_ASSERT_TRUE(r.accepted);
@@ -145,6 +147,20 @@ static void test_every_sentence_fits_nmea_limit_and_edgetx_buffers() {
       TEST_ASSERT_EQUAL(t.second, r.sec);
     }
   }
+  TEST_ASSERT_TRUE(calls > 1000);  // the loop above really checked Active sentences
+}
+
+static void test_builders_reject_bad_input_kill_list() {
+  char buf[kNmeaMaxSentence];
+  // A negative year still yields two digits (the policy marks it V anyway).
+  TEST_ASSERT_TRUE(buildRmc(buf, sizeof buf, T(-1, 1, 1, 1, 2, 3), FixStatus::Void) > 0);
+  TEST_ASSERT_NOT_NULL(strstr(buf, ",010199,"));
+  // nmeaFinish needs room for "*HH\r\n" AND the NUL: 6 + 5 + 1 = 12.
+  char b11[11] = "$GPABC";
+  TEST_ASSERT_EQUAL(0, nmeaFinish(b11, sizeof b11));
+  char b12[12] = "$GPABC";
+  TEST_ASSERT_EQUAL(11, nmeaFinish(b12, sizeof b12));
+  TEST_ASSERT_EQUAL(0, buildRmc(buf, sizeof buf, T(2026, 1, 32, 1, 0, 0), FixStatus::Active));
 }
 
 static void test_builders_reject_bad_input() {
@@ -168,15 +184,13 @@ static void test_centiseconds_truncate() {
 // Stream test: feed many GGA+RMC pairs, byte by byte, into the EdgeTX model.
 static void test_stream_through_edgetx_model() {
   EdgeTxNmeaStream radio;
-  char buf[kNmeaMaxSentence];
+  char buf[kNmeaPairMax];
   const int64_t t0 = 1781000000;  // 2026-06-09, mid-day UTC
-  // First 20 pairs before NTP sync (V), then 50 synced pairs (A), 10 Hz.
+  // First 20 pairs before NTP sync (V), then 50 synced pairs (A), 10 Hz, as
+  // the firmware's nmeaTask builds them.
   for (int i = 0; i < 70; ++i) {
-    const UtcTime t = utcFromUnix(t0 + i / 10, static_cast<uint16_t>((i % 10) * 100));
     const bool synced = i >= 20;
-    buildGga(buf, sizeof buf, t);
-    radio.feed(buf);
-    buildRmc(buf, sizeof buf, t, decideStatus(synced, t));
+    TEST_ASSERT_TRUE(buildNmeaPair(buf, sizeof buf, t0 + i / 10, static_cast<uint32_t>((i % 10) * 100000), synced) > 0);
     radio.feed(buf);
     TEST_ASSERT_EQUAL(0, radio.radioFix);  // never a (fake) GPS fix on screen
   }
@@ -219,6 +233,28 @@ static void test_pair_fits_10hz_at_9600() {
   TEST_ASSERT_TRUE(ms < 90.0);
 }
 
+static void test_nmea_pair_is_gga_then_rmc() {
+  char pair[kNmeaPairMax];
+  char g[kNmeaMaxSentence], r[kNmeaMaxSentence];
+  const int64_t s = 1781000000;
+  const UtcTime t = utcFromUnix(s, 456);
+  const size_t n = buildNmeaPair(pair, sizeof pair, s, 456789, true);
+  const size_t ng = buildGga(g, sizeof g, t);
+  const size_t nr = buildRmc(r, sizeof r, t, FixStatus::Active);
+  TEST_ASSERT_EQUAL(ng + nr, n);
+  TEST_ASSERT_EQUAL(0, strncmp(pair, g, ng));
+  TEST_ASSERT_EQUAL_STRING(r, pair + ng);
+  // Unsynced: status V; 1970 never goes out as A even if "synced".
+  buildNmeaPair(pair, sizeof pair, s, 0, false);
+  TEST_ASSERT_NOT_NULL(strstr(pair, ",V,"));
+  buildNmeaPair(pair, sizeof pair, 12345, 0, true);
+  TEST_ASSERT_NULL(strstr(pair, ",A,"));
+  // Errors: no room, bad microseconds.
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(pair, 60, s, 0, true));
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(pair, sizeof pair, s, 1000000, true));
+  TEST_ASSERT_EQUAL(0, buildNmeaPair(nullptr, sizeof pair, s, 0, true));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_checksum_reference_sentence);
@@ -232,6 +268,8 @@ int main(int, char**) {
   RUN_TEST(test_unsynced_1970_never_goes_out_active);
   RUN_TEST(test_every_sentence_fits_nmea_limit_and_edgetx_buffers);
   RUN_TEST(test_builders_reject_bad_input);
+  RUN_TEST(test_builders_reject_bad_input_kill_list);
+  RUN_TEST(test_nmea_pair_is_gga_then_rmc);
   RUN_TEST(test_centiseconds_truncate);
   RUN_TEST(test_stream_through_edgetx_model);
   RUN_TEST(test_stream_recovers_after_noise);

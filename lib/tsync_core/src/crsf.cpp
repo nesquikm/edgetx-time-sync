@@ -15,7 +15,8 @@ uint8_t crsfCrc8(const uint8_t* data, size_t len) {
 
 size_t buildCrsfGpsTime(uint8_t* out, size_t cap, const UtcTime& t) {
   if (out == nullptr || cap < kCrsfGpsTimeFrameLen) return 0;
-  if (t.year < 0 || t.year > 0xFFFF || t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 ||
+  // EdgeTX keeps year - 2000 in a uint8_t (telemetry/crossfire.cpp, GPS_TIME_ID).
+  if (t.year < 2000 || t.year > 2255 || t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 ||
       t.hour > 23 || t.minute > 59 || t.second > 59 || t.millis > 999) {
     return 0;
   }
@@ -64,6 +65,28 @@ CrsfFrameScanner::Result CrsfFrameScanner::feed(uint8_t b) {
       return crsfCrc8(body_, len_ - 1) == body_[len_ - 1] ? Result::FrameOk : Result::FrameBadCrc;
   }
   return Result::None;
+}
+
+bool CrsfResponder::onByte(uint8_t b, uint32_t now) {
+  frameEnded_ = scanner_.feed(b) == CrsfFrameScanner::Result::FrameOk;
+  return frameEnded_ && hunter_.onValidFrame(now);
+}
+
+CrsfResponder::Action CrsfResponder::poll(uint32_t now, bool rxIdle, bool mayTransmit) {
+  const bool ended = frameEnded_;
+  frameEnded_ = false;
+  if (hunter_.poll(now)) {
+    scanner_.reset();
+    return Action::SwitchBaud;
+  }
+  if (ended && rxIdle && mayTransmit && (!sentOnce_ || now - lastSentMs_ >= periodMs_)) return Action::Send;
+  return Action::None;
+}
+
+void CrsfResponder::onSent(uint32_t now) {
+  scanner_.reset();
+  lastSentMs_ = now;
+  sentOnce_ = true;
 }
 
 }  // namespace tsync

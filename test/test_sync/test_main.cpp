@@ -259,6 +259,41 @@ static void test_no_networks_never_touches_the_radio() {
   TEST_ASSERT_FALSE(m.radioActive());
 }
 
+// A join that blocks right up to the window end and "connects" exactly then:
+// the window wins, no NTP request.
+static void test_window_beats_a_late_connect() {
+  const SyncConfig cfg = {1, 30000, 25000, 30000, 10000, 0};
+  FakeHal h;
+  h.joinBlocksMs = 10000;
+  h.connectAfterMs = 10000;
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  m.step();
+  m.step();
+  TEST_ASSERT_EQUAL(0, h.ntpStarts);
+  TEST_ASSERT_EQUAL(0, h.count(SyncEvent::Connected));
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_FALSE(h.radio);
+}
+
+// loop() stalls past both the retry time and the window end: no new attempt.
+static void test_no_attempt_after_a_stall_past_the_window() {
+  const SyncConfig cfg = {3, 30000, 25000, 30000, 150000, 0};
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  SyncMachine m(h, cfg);
+  m.begin(true);
+  m.step();
+  h.now += 25000;
+  m.step();
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  h.now += 200000;
+  m.step();
+  TEST_ASSERT_EQUAL(1, h.joins);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -271,5 +306,7 @@ int main(int, char**) {
   RUN_TEST(test_resync_success_and_failure);
   RUN_TEST(test_never_synced_with_resync_still_gives_up);
   RUN_TEST(test_no_networks_never_touches_the_radio);
+  RUN_TEST(test_window_beats_a_late_connect);
+  RUN_TEST(test_no_attempt_after_a_stall_past_the_window);
   return UNITY_END();
 }

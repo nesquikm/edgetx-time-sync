@@ -3,7 +3,7 @@
 // copied): checksum = XOR of the characters between '$' and '*', compared
 // against two UPPERCASE hex digits; the sentence type is recognised from
 // characters 0 and 2..4 of the first field ("G?GGA" / "G?RMC"); each field
-// must fit a 15-byte buffer; RMC time is field 1, status field 2, date field 9;
+// must fit a 15-byte buffer (at most 14 characters plus NUL); RMC time is field 1, status field 2, date field 9;
 // GGA fix quality is field 6. rtcAdjust() gets year = 2000 + yy and skips the
 // minutes 00:00 and 23:59.
 #pragma once
@@ -20,6 +20,9 @@ struct ParsedNmea {
   std::vector<std::string> fields;
 };
 
+// Stricter than EdgeTX, which decodes each checksum digit as (c >= 'A' ?
+// c - 'A' + 10 : c - '0') with no range check, so it never rejects a
+// character outright. Irrelevant for our output (always 0-9, A-F).
 inline int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;

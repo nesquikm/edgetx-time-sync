@@ -142,7 +142,11 @@ class GpsPort {
 
   EdgeTxNmeaStream parser_;
   Mode mode_ = Mode::Auto;
-  size_t baudIndex_ = 0;  // the port opens at 9600, the first entry
+  // The port opens at 9600, the first entry. Simplification: EdgeTX's
+  // changeBaudrate() keeps its position in a function-static (current_rate)
+  // that survives a port reopen, so after an earlier hop a re-opened port
+  // moves on from where it was; each test here models one port opening.
+  size_t baudIndex_ = 0;
   int hops_ = 0;
   bool wakeInit_ = false;
   uint32_t lastByteTick_ = 0;

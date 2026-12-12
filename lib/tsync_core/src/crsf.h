@@ -90,4 +90,35 @@ class CrsfBaudHunter {
   bool locked_ = false;
 };
 
+// The bay-side reply logic, without the UART: feed it every received byte,
+// then poll() it once per loop. It answers only right after the LAST byte
+// read completed a valid radio frame, with the receive buffer empty (the
+// radio is now silent for most of a frame period), at most once per
+// `periodMs`, and only while the caller allows transmitting.
+class CrsfResponder {
+ public:
+  enum class Action : uint8_t { None, SwitchBaud, Send };
+
+  CrsfResponder(uint32_t primaryBaud, uint32_t alternateBaud, uint32_t switchAfterMs, uint32_t periodMs)
+      : hunter_(primaryBaud, alternateBaud, switchAfterMs), periodMs_(periodMs) {}
+
+  void start(uint32_t now) { hunter_.start(now); }
+  // Returns true when this byte completed the first valid frame at the
+  // current baud rate (worth a log line).
+  bool onByte(uint8_t b, uint32_t now);
+  // SwitchBaud: set the UART to baud(). Send: transmit now, then onSent().
+  Action poll(uint32_t now, bool rxIdle, bool mayTransmit);
+  // Call after sending (our echo has been dropped by the caller).
+  void onSent(uint32_t now);
+  uint32_t baud() const { return hunter_.baud(); }
+
+ private:
+  CrsfFrameScanner scanner_;
+  CrsfBaudHunter hunter_;
+  uint32_t periodMs_;
+  uint32_t lastSentMs_ = 0;
+  bool sentOnce_ = false;
+  bool frameEnded_ = false;
+};
+
 }  // namespace tsync
