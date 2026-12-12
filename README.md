@@ -42,7 +42,8 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
 
 **Optional: manage it from the radio.** With three more wires to the radio's AUX2 header, the **TimeSync** Lua tool
 (*SYS → Tools*) shows the sync status and the network in use, edits the saved networks (add from a scan or by name,
-reorder, forget), sets or clears the portal password, opens the setup portal, syncs now, or wipes the settings
+reorder, forget), sets or clears the portal password, opens the setup portal, syncs now, wipes the settings, or
+installs a new ESP32 firmware from the SD card
 ([details](#optional-manage-it-from-the-radio-lua-link)). Without those wires everything works as described here.
 
 ### Things the EdgeTX source taught us (v2.12.6)
@@ -158,7 +159,7 @@ reorder, forget), sets or clears the portal password, opens the setup portal, sy
 3. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s).
 4. *(Lua link only)* **SYS → Hardware**: set **AUX2** to **`LUA`** and leave its *Port power* **OFF** (nothing uses
    it). Only one port can be in LUA mode. Copy `radio/SCRIPTS/TOOLS/TimeSync/` to the SD card as
-   `/SCRIPTS/TOOLS/TimeSync/` (both files, `main.lua` and `link.lua`).
+   `/SCRIPTS/TOOLS/TimeSync/` (all its files: `main.lua`, `link.lua`, `update.lua`).
 
 To test it: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2 minutes.
 
@@ -181,7 +182,8 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
 
 ### Without a toolchain (browser flasher)
 
-1. Get `merged-<env>.bin` (e.g. `merged-supermini_esp32c3.bin`) from the GitHub Actions run of the commit you want (artifact *firmware*), or build it
+1. Get `merged-<env>.bin` (e.g. `merged-supermini_esp32c3.bin`) from the GitHub Actions run of the commit you want (artifact *firmware*, which also holds the
+   `firmware-<env>.bin` app images for [updates from the radio](#updating-the-firmware-from-the-radio)), or build it
    yourself with `tools/merge_bin.sh <env>`. It refuses to run while a `secrets.h` exists in `include/`, `src/` or
    `lib/`, or if the firmware was built with credentials some other way (e.g. a `TSYNC_PORTAL_PASSWORD` `-D` flag),
    because the image would then contain them in plain text; move the file away first, or pass `--allow-secrets` for
@@ -328,6 +330,8 @@ With the [AUX2 wiring](#optional-the-lua-link-on-aux2) and the [radio settings](
 - **Portal password**: set (typed twice) or clear. ⚠️ After a clear, the next portal is an **open first setup**.
 - **Open setup portal**, and **Wipe** (portal list and portal password, as the BOOT 10 s reset), each with a
   confirmation.
+- **Update firmware**: installs a `firmware-<env>.bin` from the SD card
+  ([below](#updating-the-firmware-from-the-radio)).
 
 ⚠️ EdgeTX has no password field: **what you type is visible on the radio's screen** (the tool says so). Passwords
 travel the wire as hex and are never sent back, shown in a list or written to the log. EdgeTX drops trailing spaces
@@ -337,6 +341,45 @@ and its keyboard has no `^`, `` ` ``, `|` or `~`: set such passwords in the port
 in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts. The protocol, the
 firmware rules (rate limit, flash-write pacing, repeats) and a host-side client are in
 [docs/lua-link.md](docs/lua-link.md).
+
+### Updating the firmware from the radio
+
+With the Lua link wired, the radio can install a new firmware from its SD card: no USB, no opening the radio. 🟡
+Not tried on hardware yet.
+
+1. Get **`firmware-<env>.bin`** for your board: `firmware-xiao_esp32c3.bin` or `firmware-supermini_esp32c3.bin`,
+   from the GitHub Actions run of the commit you want (artifact *firmware*), or build it with `tools/merge_bin.sh
+   <env>` (it writes it next to `merged-<env>.bin`, with the same secrets refusals). **Not** `merged-*.bin`: that one
+   starts with the bootloader and is for the browser flasher.
+2. Copy it to the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`** (create the folder; not `/FIRMWARE`, which is
+   the radio's own). Update the tool's Lua files from the same commit too.
+3. *SYS → Tools → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
+   other board, a CRSF build, a merged image or a damaged header is greyed out with the reason. Pick one: it shows
+   the installed and the new version (the same version asks whether to reinstall) and the expected time.
+4. Wait **about 4 minutes** (~935 KB at ~4.5 KB/s, 🟡 modelled): a bar, the speed and the time left. *Cancel* stops
+   it at any point before the switch; the old firmware stays.
+5. The ESP32 checks the image (the SHA-256 of what it received, the image's own checks), switches, restarts, and the
+   tool shows **"Updated: old → new"**. **Keep the radio on and the tool open until then**: the new firmware is on
+   trial until the tool talks to it (below).
+
+What protects you:
+- **Nothing changes until the whole image arrived and passed every check**: a cancel, a closed tool (the ESP32 drops
+  the half-received image after 15 s), a lost line, a damaged file or power loss mid-transfer leave the old firmware
+  running. A file for the wrong board (XIAO vs SuperMini) or variant (NMEA vs CRSF) is refused after its first
+  352 bytes, before anything is written.
+- **Rollback**: a newly installed firmware must prove that its Lua link works (the tool's first request after the
+  restart does that). If it doesn't within 5 minutes (`TSYNC_UPDATE_TRIAL_S`), or the ESP32 is reset before that,
+  the bootloader starts the previous firmware again and the tool says it was rolled back. So switching the radio off
+  right after an update also brings the old firmware back: harmless, update again.
+- A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing, with
+  the radio open as for the first install.
+- During the update Wi-Fi is off (the tool waits until a running sync is over) and the NMEA output keeps going; a
+  rare slow flash erase can make the radio's GPS port re-lock (~10 s), never a wrong time.
+- Firmware from before this feature (1.0.0) can't be updated this way: the tool says *"too old"*; flash it over USB
+  once. The CRSF builds have no Lua link, so no updates from the radio either.
+
+Protocol details: [docs/lua-link.md §7](docs/lua-link.md#7-firmware-update-over-the-link). From a computer (bench):
+`tools/lua_link.py <port> update firmware-<env>.bin`.
 
 ### Options
 
@@ -358,7 +401,8 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
 | `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The optional Lua link on AUX2. 0 compiles it out |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical §3.2](docs/electrical.md#32-pins-on-the-esp32) explains the choice) |
-| `TSYNC_FW_VERSION` | "1.0.0" | Reported to the radio's tool |
+| `TSYNC_FW_VERSION` | "1.1.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git) |
+| `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
 power-ups open the portal); steady while BOOT is held, then a second of fast flashing = portal password and networks
@@ -413,6 +457,7 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 up "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 forget "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TX16S-TimeSync; close it
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # ~3 min; see below
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
 ```
 
@@ -453,6 +498,9 @@ against `check_nmea.py`.)
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash
       write` under ~100 ms; `sync --wait` ends in `DONE`; `portal --yes` opens `TX16S-TimeSync` and the ESP32
       restarts when it closes.
+- [ ] (c) `update` with the image of the running version (it asks "reinstall?") ends in `updated` with the USB log
+      showing `[ota] the link works: new firmware … confirmed`; then once more with the link wires pulled right
+      after the restart: after 5 minutes the log shows the rollback and `hello` reports the previous version.
 - [ ] (c) With the link wires **unplugged** the NMEA output in (b) is unchanged (run (b) again).
 - [ ] (d) *(optional)* The TimeSync tool in the simulator shows the same status and list.
 - [ ] (e) The radio clock moves 30 s with `send_nmea.py`.
@@ -560,6 +608,9 @@ against `check_nmea.py`.)
   seconds): not in flight. Passwords typed in the tool are visible on screen (EdgeTX has no password field), and networks
   added from the radio are stored without a test join.
 - Lua link changes made while a sync attempt runs take effect at the next attempt (`pend` in the status).
+- A firmware update from the radio takes ~4 minutes (the radio's serial FIFO, not the baud rate, is the limit:
+  [docs/lua-link.md §7.6](docs/lua-link.md#76-why-not-faster)) and is 🟡 untested on hardware. It can't repair a
+  firmware whose Lua link works but that misbehaves otherwise: that needs USB.
 
 ## Troubleshooting
 
@@ -579,6 +630,11 @@ against `check_nmea.py`.)
 | TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX** (not CS: swap the two if unsure), AUX2 **TX** → 1 kΩ → diode → GPIO20, diode band towards the radio (diode test: [electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)); not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
 | TimeSync tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
 | TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
+| Update: the file is greyed out | Its reason is shown: use `firmware-<env>.bin` for **your** board (not `merged-*.bin`, not a CRSF build); a too-big or damaged file needs a fresh copy |
+| Update: "too old to update from the radio" | The ESP32 runs firmware from before link updates: flash it over USB once |
+| Update: "rolled back" | The new firmware started but its Lua link never answered (or the radio went off within 5 min of the restart): the old one runs again. Retry with the tool kept open; if it rolls back again, check that firmware on the bench (`lua_link.py update`, USB log) |
+| Update: "No answer after the restart" | Keep the tool open a little longer; otherwise power-cycle the radio: you then get the old firmware back (rollback) or, if it had been confirmed, the new one |
+| Update: ER HASH / VERIFY / FLASH | A damaged copy (copy the file again) or a flash write error; the old firmware stays in any case |
 | GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the AUX port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it keeps until the port is set again or the radio restarts (it falls back on its own only if NMEA had already locked since the radio booted). It never sets a wrong time that way, it just gets none |
 | CRSF bay route: the *Date* sensor stops updating | Reselect the model (or restart the radio): a reply the radio received cut short can leave EdgeTX waiting for the rest of a frame ([docs/crsf-bay.md](docs/crsf-bay.md#limits-that-make-this-the-second-choice)) |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal (and hold it 10 s only for the reset) |
@@ -587,7 +643,7 @@ against `check_nmea.py`.)
 
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
-                  Lua link line codec + command handler,
+                  Lua link line codec + command handler, firmware update session + image check + SHA-256,
                   Wi-Fi/NTP schedule, network list + priority + portal password (network_manager),
                   portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
@@ -597,8 +653,9 @@ test/             Unity tests, run natively: pio test -e native (includes a timi
                   radio's GPS auto-baud and rtcAdjust); test/vectors: the Lua link's shared test
                   vectors, also run by test/lua (run.sh: host Lua 5.3, LUA_32BITS, mocked EdgeTX API)
                   and test/python (python3 -m unittest discover -s test/python)
-tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.py Lua-link client,
-                  merge_bin.sh, check_dns_override.sh, check_cxx11.sh
+tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.py Lua-link client (also
+                  updates the firmware), merge_bin.sh (merged + app images), fw_version.py (git commit
+                  into the version), check_dns_override.sh, check_cxx11.sh
 docs/             electrical.md, lua-link.md (protocol), crsf-bay.md, schematic.svg,
                   schematic-lua-link.svg
 ```

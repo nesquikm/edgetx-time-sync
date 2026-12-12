@@ -307,6 +307,8 @@ Hardware* first (only one port can be in LUA mode). Screens:
   computer). While a save is in flight the fields and *Save* are inactive: the keyboard is not modal, and the reply
   rebuilds the page.
 - **Portal password**: set (typed twice) or clear (with a warning: the next portal is open first setup).
+- **Update firmware**: the `*.bin` files in `/SCRIPTS/TOOLS/TimeSync/update/` with what they are, then the transfer
+  with a progress bar and *Cancel*, and the result (§7).
 - **Wipe**: with a confirmation.
 
 The tool drains the AUX2 receive buffer when it starts (bytes that arrived while no script read them), polls
@@ -357,7 +359,8 @@ UABORT                        -> OK                 (discard, any time)
 
 - **`UINFO`**: `fw`, `board` as in `HELLO`; `variant` `NMEA`; `max` the largest image the inactive slot holds, bytes
   (`0`: no update possible); `boot` `NEW` (this boot confirmed a freshly installed firmware, §7.4), `RB` (an update
-  was rolled back: the slot it went to is marked invalid) or `-`; `sess` `IDLE`, `RECV` (receiving) or `READY`
+  was rolled back: the slot it went to is marked invalid; it stays so on every boot until a later update rewrites
+  that slot) or `-`; `sess` `IDLE`, `RECV` (receiving) or `READY`
   (verified, waiting for `UAPPLY`).
 - **`UBEGIN <size> <sha256>`**: `size` in bytes (≥ 384, ≤ `max`), `sha256` the announced hash as a text field
   (64 uppercase hex digits = 32 bytes). Starts a new session (an old one is discarded first). No flash write yet.
@@ -404,7 +407,9 @@ UABORT                        -> OK                 (discard, any time)
    `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the estimate
    plus the line stays ≤ 480 bytes: in practice up to two `UDATA` lines per `run()` (~50 ms). (The spec's first
    draft, 11.5 bytes/ms over all d ticks, overflowed the FIFO in a jittered-timing test.)
-5. `UEND`, `UAPPLY`; then `HELLO` every second (up to 30 s) until the ESP32 answers, and `UINFO`: the version and
+5. `UEND`, `UAPPLY` (no reply after 3 tries is not a failure: the first may have worked; the next step decides);
+   then, from 1 s after it (so the old firmware can't answer just before it restarts), `HELLO` every second (up to
+   30 s) until the ESP32 answers, and `UINFO`: the version and
    `boot` = `NEW` say the update took; the old version with `boot` = `RB` means it was rolled back.
 6. Cancel = `UABORT`, at any point before `UAPPLY`.
 
@@ -418,7 +423,8 @@ after the restart). Not confirmed within **5 minutes** (`TSYNC_UPDATE_TRIAL_S`):
 **keep the tool open after an update until it shows the new version**; switching the radio off before that brings
 back the old firmware (harmless: update again).
 
-A firmware flashed over USB is never on trial. While a new one is on trial it can't be updated again (the first
+A Wi-Fi setup portal opened during the trial (BOOT button, power trick) ends in a restart that nothing confirmed:
+that rolls the update back too. A firmware flashed over USB is never on trial. While a new one is on trial it can't be updated again (the first
 request confirms it anyway).
 
 ### 7.5 What can't go wrong, and what can
