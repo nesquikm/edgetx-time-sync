@@ -12,7 +12,7 @@ This page is the **specification**. Three implementations follow it and are test
 | Side | Code | Tests |
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), glue in `src/main.cpp` | `test/test_lua_link` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
 | Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero, the Companion simulator via its Tools → Serial Ports menu) | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
@@ -323,8 +323,25 @@ replay cache.
 Hardware* first (only one port can be in LUA mode). Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
-  the Wi-Fi state, the portal-password state. Buttons: *Sync now*, *Networks*, *Portal password*, *Open portal*
-  (confirmation), *Wipe*.
+  the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
+  portal* (confirmation), *Wipe*, *Update firmware*.
+- **Test**: runs a sync now (`SYNC`, then `DIAG` and `STATUS` about once a second) and shows each phase: scanning,
+  joining a network (its place in the try order, its signal), waiting for NTP, an attempt that failed and why, then
+  *synced* or *failed* with a reason and what to do. It then compares the clocks: the radio's clock is local time,
+  so the tool reads the radio's *Time zone* (and *Adjust RTC*, and the AUX1/AUX2 port modes) from the saved settings
+  file `/RADIO/radio.yml` (EdgeTX 2.12 has no Lua call for the time zone), converts, and shows the difference Δ in
+  seconds (±2 s): **|Δ| ≤ 20 s** is fine, EdgeTX leaves its clock alone; **more than 20 s** and EdgeTX corrects it
+  at its next once-a-minute check, from the GPS on AUX1. In that case the tool keeps watching for about two minutes
+  and reports when EdgeTX corrected its clock: that proves the AUX1 wire, which nothing else can (EdgeTX's
+  `getTxGPS()` takes the fix and satellite count from GGA, and this firmware's GGA always says "no fix", so it reads
+  the same with or without a GPS stream). Without the time zone it shows both clocks. The link on AUX2 and the NMEA
+  stream on AUX1 are separate wires: the ESP32 keeps sending NMEA during the test. With a firmware that predates
+  `DIAG` the test still runs, with the phases `STATUS` can tell.
+- **What to check** (opens by itself the first time `HELLO` gets no answer, and from the Status page while the ESP32
+  doesn't answer): a short checklist (AUX2 = LUA, AUX1 = GPS with *Port power* ON, the wiring, an NMEA firmware
+  build, the bench test). What a script can find out is marked: the port modes and AUX1's power from
+  `/RADIO/radio.yml` (and, live, `serialGetPower`), and on EdgeTX 3.0 which port is in LUA mode
+  (`serialGetLuaPort()`). EdgeTX 2.12 can't tell a script that, so the marks come from the saved settings.
 - **Networks**: the priority list; `secrets.h` entries greyed (read-only); portal entries with *Up*, *Down*,
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).
@@ -368,7 +385,8 @@ which starts with the bootloader). The ESP32 checks its first **352 bytes** befo
 The descriptor is a 64-byte string the firmware places right after the IDF's app descriptor (section
 `.rodata_custom_desc`); the running firmware reads its own copy for `HELLO`/`UINFO`. `<board>` is `XIAO`,
 `SUPERMINI` or `OTHER`, `<variant>` `NMEA`, `CRSF` or `NOLINK` (an NMEA build with `TSYNC_LUA_LINK` 0), `<version>` 1–32 bytes of `0x21`–`0x7E` except `*` (e.g.
-`1.1.0+1a2b3c4`: the version in `config.h`, plus the git commit when the build had one). Single spaces, NUL after
+`0.1.0+1a2b3c4`: the version in `config.h`, plus the git commit when the build had one, and `-dirty` if the work tree
+had uncommitted changes). Single spaces, NUL after
 the version, NULs to the end. The board and variant must equal the running firmware's: a XIAO image never goes onto
 a SuperMini (their LED and flash settings differ), and a CRSF or NOLINK image would leave no Lua link to undo it
 (nor to confirm it: such a build confirms itself at boot, §7.4).

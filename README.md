@@ -159,9 +159,11 @@ installs a new ESP32 firmware from the SD card
 3. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s).
 4. *(Lua link only)* **SYS → Hardware**: set **AUX2** to **`LUA`** and leave its *Port power* **OFF** (nothing uses
    it). Only one port can be in LUA mode. Copy `radio/SCRIPTS/TOOLS/TimeSync/` to the SD card as
-   `/SCRIPTS/TOOLS/TimeSync/` (all its files: `main.lua`, `link.lua`, `update.lua`).
+   `/SCRIPTS/TOOLS/TimeSync/` (all its files: `main.lua`, `link.lua`, `selftest.lua`, `update.lua`), or unzip a
+   release's `TimeSync-lua-<version>.zip` onto the SD card's root.
 
-To test it: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2 minutes.
+To test it: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2 minutes. With the Lua link,
+the tool's **Test** does the same while you watch (below).
 
 ## Firmware
 
@@ -210,7 +212,8 @@ If the upload doesn't start: hold **BOOT**, tap **RESET**, release **BOOT**, the
    because the image would then contain them in plain text; move the file away first, or pass `--allow-secrets` for
    an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`, which writes
    `merged-<env>-PRIVATE.bin`). The CI artifact only holds the NMEA builds (`xiao_esp32c3`,
-   `supermini_esp32c3`). For the [CRSF route](docs/crsf-bay.md), build the image yourself:
+   `supermini_esp32c3`); a [release](#download-a-release) has all four. For the [CRSF route](docs/crsf-bay.md),
+   take a release's image or build it yourself:
    `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf`.
 2. Open Espressif's web flasher **https://espressif.github.io/esptool-js/** in Chrome or Edge. Connect the board
    (BOOT-button dance if needed). Flash the merged file at address **0x0**.
@@ -344,6 +347,19 @@ With the [AUX2 wiring](#optional-the-lua-link-on-aux2) and the [radio settings](
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
 - **Sync now**: opens a sync window at once, as at power-up.
+- **Test**: syncs now and narrates it: scanning, joining *network* (its place in your priority list, its signal),
+  waiting for NTP, then *synced*, or *failed* with the reason and what to do (none of your networks heard, the
+  network refused the login: wrong password?, no NTP answer, ...). Then it compares the clocks: the radio's clock is
+  local time, so the tool reads your *Time zone* (plus *Adjust RTC* and the AUX1/AUX2 modes) from the radio's saved
+  settings (`/RADIO/radio.yml`; EdgeTX 2.12 has no Lua call for it) and shows the difference in seconds (±2 s).
+  Up to 20 s is fine: EdgeTX leaves its clock alone. More, and EdgeTX corrects it at its next once-a-minute check
+  from the GPS on AUX1; the tool keeps watching for about two minutes and says when that happened, which proves
+  the AUX1 wire. (To prove it on purpose, set the radio's time a minute or more wrong first.) The link (AUX2) and the
+  NMEA (AUX1) are separate wires, so the ESP32 keeps sending NMEA during the test.
+- **What to check**: a short checklist for when the ESP32 doesn't answer (it opens by itself the first time): AUX2 =
+  LUA, AUX1 = GPS with *Port power* ON, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. Settings a
+  script can see are marked (from the saved settings; on EdgeTX 3.0 also which port is in LUA mode). The tool keeps
+  asking meanwhile and says when it finds the ESP32.
 - **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have
   *Up*, *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
   Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
@@ -422,7 +438,7 @@ All in [`src/config.h`](src/config.h), overridable with `-D` flags in `platformi
 | `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
 | `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The optional Lua link on AUX2. 0 compiles it out (such an image is marked `NOLINK`, and the radio won't install it over the link: it would lose the link) |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical §3.2](docs/electrical.md#32-pins-on-the-esp32) explains the choice) |
-| `TSYNC_FW_VERSION` | "1.1.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git) |
+| `TSYNC_FW_VERSION` | "0.1.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
@@ -477,6 +493,8 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 add "Bench test"       # as
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 up "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 forget "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 test --compare-clock   # sync now, narrated; Δ to this computer
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 diag                   # why the last attempt failed
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TX16S-TimeSync; close it
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # ~3 min; see below
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
@@ -517,7 +535,9 @@ against `check_nmea.py`.)
 - [ ] (b) `check_nmea.py` exits 0: status V first, then A with the computer's UTC (±5 s), no gap over 200 ms.
 - [ ] (c) `lua_link.py` `hello` shows the firmware version; `status` shows `synced`; `list` matches the USB log's
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash
-      write` under ~100 ms; `sync --wait` ends in `DONE`; `portal --yes` opens `TX16S-TimeSync` and the ESP32
+      write` under ~100 ms; `sync --wait` ends in `DONE`; `test --compare-clock` ends in `synced` with a clock
+      difference of a second or two; `diag` after a wrong password (add a network with a wrong one) says
+      `wrong password?`; `portal --yes` opens `TX16S-TimeSync` and the ESP32
       restarts when it closes.
 - [ ] (c) `update` with the image of the running version (it asks "reinstall?") ends in `updated` with the USB log
       showing `[ota] the link works: new firmware … confirmed`; then once more with the link wires pulled right
@@ -648,8 +668,10 @@ against `check_nmea.py`.)
 | `[portal] the stored setup password is unreadable, invalid or lost: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
 | `saved network list has an unknown (newer) format` | Written by a newer firmware: kept, but not used; *Forget all* (or the BOOT reset) clears it |
 | Can't open the portal in the radio | With the Lua link: the TimeSync tool's *Open setup portal*. Otherwise toggle *Port power* OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the header 5 V really switches; make sure AUX1's TX is **not** wired to the ESP32, and that AUX2's TX reaches it only through the Schottky (either would keep the ESP32 powered: with AUX1 power off and AUX2 = LUA, plugging in the AUX2 pigtail must not lift its 3V3); SuperMini: try each OFF for 5 s; otherwise use BOOT on the bench |
-| TimeSync tool: "No answer from the ESP32" | AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX** (not CS: swap the two if unsure), AUX2 **TX** → 1 kΩ → diode → GPIO20, diode band towards the radio (diode test: [electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)); not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
+| TimeSync tool: "No answer from the ESP32" | The tool's *What to check* page; AUX2 = **LUA** (and no other port in LUA mode); AUX1 powered (the ESP32 runs from it); the wiring: ESP32 GPIO6 → AUX2 **RX** (not CS: swap the two if unsure), AUX2 **TX** → 1 kΩ → diode → GPIO20, diode band towards the radio (diode test: [electrical §3.6](docs/electrical.md#36-the-portal-trick-and-measuring-it)); not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
 | TimeSync tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
+| TimeSync *Test*: "refused the login: wrong password?" | The access point rejected the handshake (Wi-Fi driver reasons 14, 15, 23, 202, 204): add the network again with the right password. A very weak signal can look the same: check the signal shown while joining |
+| TimeSync *Test*: the difference stays over 20 s | *Adjust RTC* ON (the tool warns when the saved settings say OFF); AUX1 = GPS; the ESP32 GPIO21 → 1 kΩ → AUX1 **RX** wire; EdgeTX checks at most once a minute and not in the first minute after power-on, so give it 2 minutes |
 | TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
 | Update: the file is greyed out | Its reason is shown: use `firmware-<env>.bin` for **your** board (not `merged-*.bin`, not a CRSF build); a too-big or damaged file needs a fresh copy |
 | Update: "too old to update from the radio" | The ESP32 runs firmware from before link updates: flash it over USB once |
@@ -665,18 +687,21 @@ against `check_nmea.py`.)
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
                   Lua link line codec + command handler, firmware update session + image check + SHA-256,
-                  Wi-Fi/NTP schedule, network list + priority + portal password (network_manager),
+                  Wi-Fi/NTP schedule + its diagnosis (DIAG), network list + priority + portal password (network_manager),
                   portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
 src/              Arduino firmware (Wi-Fi, NTP, portal, output task, Lua link glue)
-radio/            the TimeSync Lua tool for the radio's SD card (SCRIPTS/TOOLS/TimeSync)
+radio/            the TimeSync Lua tool for the radio's SD card (SCRIPTS/TOOLS/TimeSync: main.lua UI,
+                  link.lua protocol, selftest.lua Test + What to check, update.lua firmware update)
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
                   radio's GPS auto-baud and rtcAdjust); test/vectors: the Lua link's shared test
                   vectors, also run by test/lua (run.sh: host Lua 5.3, LUA_32BITS, mocked EdgeTX API)
                   and test/python (python3 -m unittest discover -s test/python)
 tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.py Lua-link client (also
-                  updates the firmware), merge_bin.sh (merged + app images), fw_version.py (git commit
-                  into the version), check_dns_override.sh, check_cxx11.sh
+                  updates the firmware, runs the sync test), merge_bin.sh (merged + app images),
+                  package_release.sh (the release set), fw_version.py (git commit into the version),
+                  check_dns_override.sh, check_cxx11.sh
+.github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md)
 docs/             electrical.md, lua-link.md (protocol), crsf-bay.md, schematic.svg,
                   schematic-lua-link.svg
 ```
