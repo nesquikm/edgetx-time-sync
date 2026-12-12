@@ -30,6 +30,8 @@
 #   SYNC: the first one starts an attempt (state CONNECT, Wi-Fi SYNC); from then on an attempt is running
 #   no sync attempt runs before that, so changes apply at once (pend stays 0)
 #   PORTAL OPEN: ER BUSY while an attempt runs (so here always: the first SYNC started one).
+#   DIAG: window 2 open (RUN), attempt 2 of 3, joining candidate 1 of 2 = priority 1, "home" at -61 dBm; the
+#         window's latest failed attempt (attempt 1): JOIN, ended PASS (driver reason 15)
 #   firmware update (UINFO .. UABORT): variant NMEA, inactive OTA slot of 1310720 bytes, boot state "-", no session;
 #           UBEGIN checks its fields first, then gets ER BUSY while Wi-Fi is in use (here always: the attempt runs)
 
@@ -268,3 +270,23 @@ x	TS1 0045 UAPPLY*BB87\n	TS1 0045 ER NOSESS*7526\n
 x	TS1 0046 UABORT*1BBE\n	TS1 0046 OK*3DA8\n
 x	TS1 0047 UINFO X*9D35\n	TS1 0047 ER ARGS*D6D5\n
 x	TS1 0048 UINFO*96DA\n	TS1 0048 OK 1.0.0 XIAO NMEA 1310720 - IDLE*89C0\n
+
+# ---- DIAG (§4): what the sync schedule is doing, continuing the fixture
+x	TS1 0049 DIAG*F489\n	TS1 0049 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15*23F0\n
+x	TS1 004A DIAG X*AC69\n	TS1 004A ER ARGS*2786\n
+
+decode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15*1781\n	DIAG	ok=1;win=2;res=RUN;att=2;max=3;cand=1;ncand=2;prio=1;rssi=-61;ssid=home;fail=JOIN;why=PASS;code=15
+decode	TS1 0060 OK 0 - 0 3 0 0 0 0 - - - 0*A7F5\n	DIAG	ok=1;win=0;res=-;att=0;max=3;cand=0;ncand=0;prio=0;rssi=0;ssid=;fail=-;why=-;code=0
+decode	TS1 0060 OK 5 FAIL 3 3 0 0 0 0 - NONE - 0*F977\n	DIAG	ok=1;win=5;res=FAIL;att=3;max=3;cand=0;ncand=0;prio=0;rssi=0;ssid=;fail=NONE;why=-;code=0
+decode	TS1 0060 OK 7 OK 1 3 2 2 4 -70 436166C3A9 - - 0*7B94\n	DIAG	ok=1;win=7;res=OK;att=1;max=3;cand=2;ncand=2;prio=4;rssi=-70;ssid=Caf\xC3\xA9;fail=-;why=-;code=0
+decode	TS1 0060 OK 9 FAIL 3 3 1 1 2 -88 776F726B WINDOW - 0*4C37\n	DIAG	ok=1;win=9;res=FAIL;att=3;max=3;cand=1;ncand=1;prio=2;rssi=-88;ssid=work;fail=WINDOW;why=-;code=0
+decode	TS1 0060 OK 3 FAIL 1 3 1 1 1 -55 686F6D65 JOIN OTHER 203*234A\n	DIAG	ok=1;win=3;res=FAIL;att=1;max=3;cand=1;ncand=1;prio=1;rssi=-55;ssid=home;fail=JOIN;why=OTHER;code=203
+decode	TS1 004A ER UNKNOWN*F306\n	DIAG	ok=0;err=UNKNOWN
+baddecode	TS1 0060 OK 2 DONE 2 3 1 2 1 -61 686F6D65 JOIN PASS 15*0D5C\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 PASS PASS 15*6373\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN WRONG 15*29EE\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS*8A51\n	DIAG
+baddecode	TS1 0060 OK -1 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15*7F86\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS -15*7FE6\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686f6d65 JOIN PASS 15*A44A\n	DIAG
+baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15 0*2BF8\n	DIAG

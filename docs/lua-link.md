@@ -233,7 +233,36 @@ Portal list only; slot **and** SSID must match the entry, so a stale list can't 
 
 Opens a fresh sync window now (the same schedule as at power-up: up to `TSYNC_MAX_ATTEMPTS` attempts, Wi-Fi off at
 the latest `TSYNC_WIFI_WINDOW_S` later) → `OK STARTED`, or `OK RUNNING` if an attempt is already running; `ER NONETS`
-if no network is known; `ER BUSY` during a `SCAN`.
+if no network is known; `ER BUSY` during a `SCAN`. It also opens a fresh window when the clock has already synced:
+that is how the radio tool's **Test** runs a sync on demand.
+
+### `DIAG`: what the sync schedule is doing
+
+Read-only, repeatable, allowed at any time (also during a firmware update). It tells a client what `STATUS` can't:
+which attempt runs, which network is being joined, and why the newest window's latest attempt failed. A firmware
+that predates it answers `ER UNKNOWN`.
+
+→ `OK <win> <res> <att> <max> <cand> <ncand> <prio> <rssi> <ssid> <fail> <why> <code>`
+
+| Field | Value |
+|---|---|
+| `win` | sync windows opened since power-up (power-up, `SYNC`, the periodic re-sync, the first network added); `0`: none yet |
+| `res` | the newest window: `-` (none yet), `RUN` (open: an attempt runs or is due), `OK` (NTP set the clock in it), `FAIL` (it ended without a sync; also when the schedule parked because the last network was forgotten) |
+| `att`, `max` | attempts started in the newest window, and the most a window makes (`TSYNC_MAX_ATTEMPTS`). A window that synced keeps the attempt that did it |
+| `cand`, `ncand` | the network being joined (or last joined) in the current attempt, counted from 1, and how many known networks its scan heard (at or above `TSYNC_WIFI_MIN_RSSI`); both `0` before the scan's result and when it heard none |
+| `prio` | that network's place in the order the ESP32 tries (1 = top; the `NET` list with duplicates dropped); `0` if none |
+| `rssi`, `ssid` | its signal at the scan (dBm) and SSID (hex); `0` and `-` if none |
+| `fail` | why the newest window's latest failed attempt failed: `-` (none failed yet), `RADIO` (Wi-Fi didn't start, or the transmit power cap couldn't be set or confirmed: nothing was sent), `NONE` (the scan heard none of the known networks), `JOIN` (every network it heard failed to join), `NTP` (joined, but no NTP answer in time), `WINDOW` (the window's time ran out during the attempt) |
+| `why` | for `JOIN`, how the last failed join ended: `PASS` (the access point refused the handshake: most likely a wrong password), `NOAP` (the access point was no longer found), `TIMEOUT` (no result within the join timeout), `OTHER`; `-` otherwise |
+| `code` | the Wi-Fi driver's reason for that join's disconnect (ESP-IDF `wifi_err_reason_t`, e.g. `15` = 4-way handshake timeout), `0` if none |
+
+`PASS` stands for the driver reasons 14, 15, 23, 202 and 204 (MIC failure, 4-way handshake timeout, 802.1X
+authentication failed, authentication failed, handshake timeout), `NOAP` for 200 and 201 (beacon timeout, no access
+point found). They are hints, not proof: a very weak signal can also time out a handshake.
+
+The window counter lets a client tell its own window from an older one: read `DIAG`, send `SYNC`, and follow the
+window whose `win` is higher. The ESP32 can't answer while a scan runs (the sync attempt's scan blocks its loop for
+2–4 s), so a client expects a timeout or two right after `SYNC`.
 
 ### `PPWSET <pw>`, `PPWCLR`: the portal password
 
