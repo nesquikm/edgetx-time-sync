@@ -26,7 +26,8 @@
 # Either way it refuses an app image whose TimeSync descriptor (64 bytes at
 # offset 288, docs/lua-link.md §7.1) is missing or names another board or
 # variant than the environment's (xiao_* XIAO, supermini_* SUPERMINI, else
-# OTHER; *_crsf CRSF, else NMEA): the radio would refuse it anyway.
+# OTHER; *_crsf CRSF, else NMEA, or NOLINK for a -DTSYNC_LUA_LINK=0 build):
+# the radio would refuse it anyway.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -80,7 +81,7 @@ case "$env" in
 esac
 case "$env" in
   *_crsf) want_variant=CRSF ;;
-  *) want_variant=NMEA ;;
+  *) want_variant="NMEA or NOLINK" ;;
 esac
 hex="$(dd if="$b/firmware.bin" bs=1 skip=288 count=64 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"
 [ "${#hex}" -eq 128 ] || die "$b/firmware.bin is too short for a TimeSync descriptor"
@@ -96,7 +97,12 @@ done
 [[ "${hex:$i}" =~ ^(00)*$ ]] || die "$b/firmware.bin: the descriptor at offset 288 isn't NUL-padded"
 re='^TSYNC-IMAGE 1 ([A-Z]+) ([A-Z]+) ([^ *]{1,32})$'
 [[ "$desc" =~ $re ]] || die "$b/firmware.bin: no TimeSync descriptor at offset 288 (found \"$desc\")"
-[ "${BASH_REMATCH[1]}" = "$want_board" ] && [ "${BASH_REMATCH[2]}" = "$want_variant" ] ||
+case "${BASH_REMATCH[2]}" in
+  CRSF) variant_ok=$([ "$want_variant" = CRSF ] && echo 1 || echo 0) ;;
+  NMEA | NOLINK) variant_ok=$([ "$want_variant" != CRSF ] && echo 1 || echo 0) ;;
+  *) variant_ok=0 ;;
+esac
+[ "${BASH_REMATCH[1]}" = "$want_board" ] && [ "$variant_ok" -eq 1 ] ||
   die "$b/firmware.bin is for ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}, but $env means $want_board $want_variant"
 version="${BASH_REMATCH[3]}"
 
@@ -115,4 +121,8 @@ pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o "$out" 
   --flash_mode dio --flash_size 4MB \
   0x0 "$b/bootloader.bin" 0x8000 "$b/partitions.bin" 0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
 cp "$b/firmware.bin" "$app"
-echo "wrote $out (flash it at 0x0) and $app (update over the Lua link), version $version"
+if [ "${BASH_REMATCH[2]}" = NOLINK ]; then
+  echo "wrote $out (flash it at 0x0) and $app (a build without the Lua link: never installed over it), version $version"
+else
+  echo "wrote $out (flash it at 0x0) and $app (update over the Lua link), version $version"
+fi

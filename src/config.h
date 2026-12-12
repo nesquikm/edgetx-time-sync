@@ -107,8 +107,13 @@
 #else
 #define TSYNC_BOARD_WORD "OTHER"
 #endif
+// NOLINK: an NMEA build without the Lua link (TSYNC_LUA_LINK 0), which a
+// link build must not install: it could neither confirm itself nor be
+// updated again (and the Arduino core confirms it at once).
 #if defined(TSYNC_MODE_CRSF)
 #define TSYNC_VARIANT_WORD "CRSF"
+#elif !TSYNC_LUA_LINK
+#define TSYNC_VARIANT_WORD "NOLINK"
 #else
 #define TSYNC_VARIANT_WORD "NMEA"
 #endif
