@@ -13,9 +13,11 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "link_handler.h"
+#include "link_pin.h"
 #include "lua_link.h"
 #include "sha256.h"
 #include "update_session.h"
@@ -1426,6 +1428,149 @@ static void test_stall_add_to_empty_list_resent() {
   old.send(add);
   old.host.now += 7000;
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK SAME 0").c_str(), old.send(add).c_str());
+}
+
+// src/main.cpp linkPoll()/linkSend() with a late pin hand-over (link_pin.h
+// HeldOutput): the reply is held over several polls, nothing is read
+// meanwhile. The hold must reach the handler as ONE stall, told once the held
+// reply is out (resumed() moves the stamps taken before it on by the hold).
+// Round 4 as first written returned early without StallWatch::end(): every
+// poll more than kStallMs after the last end() called resumed() again with
+// the whole gap so far, so the replay cache and a paced reply's piece stamp
+// ended up seconds in the future (now - stamp wraps): the client's re-send
+// of a held ADD missed the cache, and the rest of a held paced reply went at
+// the next idle(). `fixed` = the poll as it is now; false = that control.
+struct HeldPollModel {
+  Rig rig;
+  StallWatch watch;
+  bool fixed;
+  uint32_t readyAt = 0;  // the NMEA task hands the pin over then
+  bool held = false;
+  size_t heldN = 0;
+  int resumedCalls = 0;
+  std::vector<std::pair<uint32_t, std::string>> rx;  // lines, by arrival time
+  size_t rxLine = 0, rxPos = 0;
+  std::vector<std::string> sent;
+  explicit HeldPollModel(bool f) : fixed(f) {}
+  bool available() const { return rxLine < rx.size() && rx[rxLine].first <= rig.host.now; }
+  size_t queued() const {
+    size_t q = 0;
+    for (size_t i = rxLine; i < rx.size() && rx[i].first <= rig.host.now; ++i)
+      q += rx[i].second.size() - (i == rxLine ? rxPos : 0);
+    return q;
+  }
+  uint8_t read() {
+    const uint8_t c = static_cast<uint8_t>(rx[rxLine].second[rxPos++]);
+    if (rxPos == rx[rxLine].second.size()) {
+      ++rxLine;
+      rxPos = 0;
+    }
+    return c;
+  }
+  void send(size_t n) {  // linkSend(): waits kLinkPinWaitMs at most, then holds
+    const uint32_t t0 = rig.host.now;
+    while (rig.host.now < readyAt && rig.host.now - t0 < kLinkPinWaitMs) ++rig.host.now;
+    if (rig.host.now < readyAt) {
+      held = true;
+      heldN = n;
+      return;
+    }
+    sent.push_back(std::string(rig.h.reply(), n));
+  }
+  bool flush() {  // flushHeldOutput(): true while still held
+    if (!held) return false;
+    if (rig.host.now < readyAt) return true;
+    held = false;
+    sent.push_back(std::string(rig.h.reply(), heldN));
+    return false;
+  }
+  void stall() {
+    const uint32_t gap = watch.begin(rig.host.now);
+    if (gap > 0) {
+      ++resumedCalls;
+      rig.h.resumed(gap, queued());
+    }
+  }
+  void poll() {
+    if (fixed) {
+      if (flush()) return;
+      stall();
+    } else {
+      stall();
+      if (flush()) return;
+    }
+    while (available()) {
+      const size_t n = rig.h.feed(read());
+      if (n > 0) send(n);
+      if (held) {
+        if (fixed) watch.end(rig.host.now);
+        return;
+      }
+    }
+    rig.h.idle();
+    watch.end(rig.host.now);
+  }
+  void runUntil(uint32_t t) {
+    while (rig.host.now < t) {
+      poll();
+      rig.host.now += 20;  // loop()'s delay
+    }
+  }
+};
+
+static void test_held_reply_is_one_stall() {
+  const uint32_t holds[] = {350, 500, 900, 2000};
+  for (bool fixed : {true, false}) {
+    for (uint32_t hold : holds) {
+      // A changing request (ADD), its reply held; the client re-sends the same
+      // line 1 s after its first try and again 1 s later.
+      HeldPollModel m(fixed);
+      m.rig.host.now = 10000;
+      m.watch.end(m.rig.host.now);
+      const std::string add = withCrc("TS1 0101 ADD 6C6162 -");
+      m.rx.push_back(std::make_pair(10020u, add));
+      m.rx.push_back(std::make_pair(11020u, add));
+      m.rx.push_back(std::make_pair(12020u, add));
+      m.readyAt = 10020 + hold;
+      const int changes = m.rig.host.listChanges;
+      m.runUntil(14000);
+      char what[64];
+      snprintf(what, sizeof what, "fixed %d, hold %u ms", fixed ? 1 : 0, static_cast<unsigned>(hold));
+      // Three tries, or two when both re-sends queued behind the hold (they
+      // reach the handler as one stall's backlog: one answer).
+      TEST_ASSERT_TRUE_MESSAGE(m.sent.size() == 3 || (hold > 1000 && m.sent.size() == 2), what);
+      const std::string ok = withCrc("TS1 0101 OK ADDED 3");
+      bool allCached = true;
+      for (size_t i = 0; i < m.sent.size(); ++i) allCached = allCached && m.sent[i] == ok;
+      if (fixed) {
+        TEST_ASSERT_EQUAL_STRING(ok.c_str(), m.sent[0].c_str());
+        TEST_ASSERT_TRUE_MESSAGE(allCached, what);
+        TEST_ASSERT_EQUAL_INT(changes + 1, m.rig.host.listChanges);
+        TEST_ASSERT_TRUE(m.resumedCalls <= 1);
+      } else if (hold >= 500) {
+        TEST_ASSERT_FALSE(allCached);  // the control loses it
+      }
+
+      // A paced reply (RXWIN 24: STATUS in pieces), its first piece held:
+      // the "+" for the next piece, 150 ms after it arrives, still gets it.
+      HeldPollModel p(fixed);
+      p.rig.host.now = 10000;
+      p.rig.send(withCrc("TS1 0100 RXWIN 24"));
+      p.watch.end(p.rig.host.now);
+      p.rx.push_back(std::make_pair(10020u, withCrc("TS1 0102 STATUS")));
+      p.readyAt = 10020 + hold;
+      p.runUntil(p.readyAt + 150);
+      TEST_ASSERT_EQUAL_UINT(1, p.sent.size());
+      p.rx.push_back(std::make_pair(p.rig.host.now, std::string("+24\n")));
+      p.runUntil(p.rig.host.now + 100);
+      if (fixed) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(2, p.sent.size(), what);
+        TEST_ASSERT_TRUE(p.resumedCalls <= 1);
+      } else if (hold >= 500) {
+        TEST_ASSERT_EQUAL_UINT(1, p.sent.size());  // the control: dropped by idle()
+      }
+    }
+  }
 }
 
 // StallWatch: the first poll is never a stall; > kStallMs since the end of
@@ -3053,6 +3198,7 @@ int main(int, char**) {
   RUN_TEST(test_stall_splits_a_line);
   RUN_TEST(test_stall_add_to_empty_list_resent);
   RUN_TEST(test_stall_watch);
+  RUN_TEST(test_held_reply_is_one_stall);
   RUN_TEST(test_reset_window);
   RUN_TEST(test_line_kinds);
   RUN_TEST(test_line_reader);

@@ -541,7 +541,7 @@ marked, else from the code:
 | A changing command (`ADD` …) | ≤ 120 ms + the flash write (a few ms; 19–31 ms measured with a sector erase; once **325 ms**, wall-clock, as a join started: round 3) | it waits for an NMEA pair first (§5, *Flash writes*) |
 | A `UDATA` sector chunk (§7) | ≤ 100 ms + 19–31 ms measured | as above |
 | The first request after ≥ 90 s without one (auto mode, §1.1) | the reply comes within ~0.3 s | the pin switch |
-| A reply whose pin hand-over takes longer than 0.3 s (auto mode) | until the NMEA task hands the pin over; nothing more is read meanwhile and no sync attempt starts | the reply is held, not dropped (round 3 dropped one: the hand-over took more than 300 ms during a join; the tool re-sent and recovered ~1 s later). Rare now that the task outranks Wi-Fi |
+| A reply whose pin hand-over takes longer than 0.3 s (auto mode) | until the NMEA task hands the pin over; nothing more is read meanwhile and no sync attempt starts | the reply is held, not dropped (round 3 dropped one: the hand-over took more than 300 ms during a join; the tool re-sent and recovered ~1 s later). Rare now that the task outranks Wi-Fi. The hold counts as one loop hold-up (the stamps of the replay cache and of a paced reply move on by it once the reply is out), so a re-send gets the cached reply and the next piece is still there |
 | The Wi-Fi setup portal | answers `ER PORTAL`, with gaps while the portal scans (not measured) | WiFiManager's blocking scan |
 
 What a client does:

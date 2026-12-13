@@ -1570,18 +1570,28 @@ tsync::link::StallWatch g_linkStall;
 
 void linkPoll() {
   if (g_link == nullptr) return;
-  const uint32_t gap = g_linkStall.begin(millis());
-  if (gap > 0) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
 #if TSYNC_LINK_AUTO_NMEA
   // Output still waiting for the pin: nothing more is read (it would replace
-  // reply()), and the partial-line timer waits too (nothing was read).
+  // reply()), and the partial-line timer waits too (nothing was read). The
+  // stall clock stopped when the output was held (below) and isn't read
+  // until it is out: the poll that sends it tells the handler about the
+  // whole hold ONCE (resumed() moves the reply's stamps on by it). Told at
+  // every poll, each with the whole gap so far, the replay cache and a paced
+  // reply's piece stamp went seconds into the future: a re-send of a held
+  // ADD missed the cache, the rest of a held paced reply was dropped
+  // (test_lua_link test_held_reply_is_one_stall).
   if (flushHeldOutput()) return;
 #endif
+  const uint32_t gap = g_linkStall.begin(millis());
+  if (gap > 0) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
   // After UAPPLY's OK nothing more is read: loop() restarts next.
   for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
     if (n > 0) linkSend(n);
-    if (linkOutputHeld()) return;
+    if (linkOutputHeld()) {
+      g_linkStall.end(millis());  // the hold starts: the reply's stamps were taken before it
+      return;
+    }
   }
   g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
 #if TSYNC_LINK_AUTO_NMEA
