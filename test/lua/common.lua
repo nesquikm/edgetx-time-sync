@@ -327,6 +327,32 @@ function C.mem_guard()
   if kb > C.MEM_LIMIT_KB then error("memory guard: Lua heap over " .. C.MEM_LIMIT_KB // 1024 .. " MB", 0) end
 end
 
+-- What a radio's LUA port may read before the ESP32's pin switch (audit of bench round 4, G4): in auto
+-- mode (spec §1.1) the link's TX carries NMEA at 9600 until the first valid request, and the port runs at
+-- 115200. A 9600 bit lasts 12 bit-times at 115200, so each low run reads as 0x00 with a framing error
+-- (a break), if the UART delivers such bytes at all (the bench's Flipper drops them; an STM32 USART may
+-- not); edges and clock skew give the high-bit patterns. ~2400 such bytes a second: ~120 per 50 ms.
+-- C.JUNK[kind](i, n): n junk bytes for the i-th call. "random": any byte, LF/CR and "TS1 " included.
+local FRAMING = { 0x00, 0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF }
+C.JUNK = {
+  nul = function(_, n) return string.rep("\0", n) end,
+  framing = function(i, n)
+    local t = {}
+    for k = 1, n do t[k] = string.char(FRAMING[(i * 7 + k * 3) % #FRAMING + 1]) end
+    return table.concat(t)
+  end,
+  random = function(i, n)
+    local t, x = {}, (i * 0x9E3779B1 + 12345) & 0x7FFFFFFF
+    for k = 1, n do
+      x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+      local b = (x >> 16) & 0xFF
+      if b == 0x41 then t[k] = "TS1 " elseif b == 0x42 then t[k] = "\n" else t[k] = string.char(b) end
+    end
+    return table.concat(t)
+  end,
+}
+C.JUNK_KINDS = { "nul", "framing", "random" }
+
 -- A 32-bit integer build is required: EdgeTX uses LUA_32BITS.
 assert(math.maxinteger == 2147483647, "needs a LUA_32BITS Lua build")
 

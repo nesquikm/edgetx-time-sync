@@ -124,13 +124,25 @@ local function world(o)
     end
   end
   W.deliver = deliver
+  -- E.junk(i): auto mode on a real radio (audit G4): until the first valid request the ESP32's TX
+  -- carries NMEA at 9600, which the radio's 115200 port may take in as framing-error junk, a tick's
+  -- worth each call; the pin switches 0.3 s after that request, and the first reply after the
+  -- switch comes behind LF LF (spec §1.1).
+  local function at_switch(bytes)
+    if not E.switch_at then return W.t + 1, bytes end
+    local pre = E.lf_done and "" or "\n\n"
+    E.lf_done = true
+    return math.max(W.t + 1, E.switch_at), pre .. bytes
+  end
   local function send_reply(line, exempt)
     local w = E.win
     if w == 0 or exempt or #line <= w then
-      queue[#queue + 1] = { at = W.t + 1, bytes = line }
+      local at, bytes = at_switch(line)
+      queue[#queue + 1] = { at = at, bytes = bytes }
       E.pending = nil
     else
-      queue[#queue + 1] = { at = W.t + 1, bytes = string.sub(line, 1, w) }
+      local at, bytes = at_switch(string.sub(line, 1, w))
+      queue[#queue + 1] = { at = at, bytes = bytes }
       E.pending, E.pend_t = line, W.t
       E.pieces = (E.pieces or 0) + 1
       if E.deaf_after_piece then E.deaf_until, E.deaf_after_piece = W.t + E.deaf_after_piece, nil end
@@ -228,6 +240,7 @@ local function world(o)
     end
     local fr = L.parse(line, "request")
     if not fr then E.bad = (E.bad or 0) + 1 return end
+    if E.junk and not E.switch_at then E.switch_at = W.t + 30 end
     if queued then
       if E.dup == line then E.dups = (E.dups or 0) + 1 return end
       E.dup = line
@@ -244,7 +257,9 @@ local function world(o)
     end
     local rep = answer(fr)
     local line_out = L.encode_frame(fr.id, rep)
-    if E.garble and E.garble > 0 then E.garble = E.garble - 1 line_out = "TS1 " .. string.sub(line_out, 6) end
+    if E.garble and E.garble > 0 and (not E.garble_only or E.garble_only == fr.word) then
+      E.garble = E.garble - 1 line_out = "TS1 " .. string.sub(line_out, 6)
+    end
     -- §3.1: <= 30 B whole (E.old_fw: firmware before 2026-12 paced those too)
     send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN" or (#line_out <= 30 and not E.old_fw))
     if fr.word == "SYNC" and E.sync_deaf then E.deaf_until = W.t + E.sync_deaf end
@@ -344,6 +359,10 @@ local function world(o)
     for k = 1, n or 1 do
       W.t = W.t + 5
       if k % 20 == 0 and E.utc_live ~= false then E.utc = E.utc + 1 W.radio = W.radio + 1 end
+      if E.junk and not (E.switch_at and W.t >= E.switch_at) then
+        E.junk_n = (E.junk_n or 0) + 1
+        deliver(E.junk(E.junk_n))
+      end
       E.resume()
       local keep = {}
       for _, q in ipairs(queue) do
@@ -764,6 +783,93 @@ do -- a hold-up right after a paced reply's first piece: one "+24", kept until t
   eq(W.lost, lost0, "piece stall: nothing lost from the ring")
   check(has(W.text(), "Network home") and not has(W.text(), "No answer"), "piece stall: status read after it")
   count("timeouts")
+end
+
+-- Bench round 4, c2: a request into a hold-up, its polite copy, and then the backlog's reply arrives
+-- damaged (an RX overrun), and the RXWIN that follows too. Since d292c78 the copy counted as a try, so
+-- the second damaged reception used the last one: "No answer from the ESP32: check the wiring", 0.6 s
+-- before the next request worked. Round 5: the copy is not a try (spec §6.2).
+local function silence_then_garbled(garbled)
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "c2: status up")
+  W.tick(10)
+  W.E.deaf_until, W.E.garble = W.t + 400, garbled -- the next STATUS goes into 4 s of silence
+  local t0, sends, noanswer = W.t, 0, false
+  for _ = 1, 500 do -- 25 s
+    W.tick(1)
+    if has(W.text(), "No answer") then noanswer = true end
+    if W.E.garble == 0 and W.t > W.E.deaf_until + 400 then break end
+  end
+  for _, wr in ipairs(W.writes) do if wr.t >= t0 and string.sub(wr.s, 1, 4) == "TS1 " then sends = sends + 1 end end
+  return W, noanswer, sends
+end
+
+do
+  for _, n in ipairs({ 1, 2 }) do
+    local W, noanswer = silence_then_garbled(n)
+    check(not noanswer, "c2, " .. n .. " damaged after the copy: never 'No answer'")
+    check(W.wait("Network home", 200) and not has(W.text(), "Garbled"), "c2, " .. n .. " damaged: status read: " .. W.text())
+    local unheard = W.E.unheard or 0
+    eq(unheard, 2, "c2, " .. n .. " damaged: the request and one copy went into the silence")
+  end
+  count("timeouts")
+end
+
+do -- replies that keep arriving damaged: after the 3 tries (the copy not among them) "Garbled reply",
+  -- not "No answer ... check the LUA port and wiring": the ESP32 does answer
+  local function run(silent)
+    local W = world({ yml = yml() })
+    W.start() W.open(1)
+    check(W.wait("Network home"), "garbled: status up")
+    W.tick(10)
+    W.E.garble, W.E.garble_only = 1000, "STATUS"
+    if silent then W.E.deaf_until = W.t + 400 end
+    local t0 = W.t
+    check(W.wait("Garbled reply", 800), "garbled: said: " .. W.text())
+    check(not has(W.text(), "No answer"), "garbled: not 'No answer'")
+    local req, rx = 0, 0
+    for _, wr in ipairs(W.writes) do
+      if wr.t >= t0 and wr.t < W.t then -- (at W.t the page's next request already went)
+        if has(wr.s, " STATUS*") then req = req + 1 elseif has(wr.s, " RXWIN ") then rx = rx + 1 end
+      end
+    end
+    return req, rx
+  end
+  local req, rx = run(true)
+  eq(req, 4, "garbled after a silence: STATUS sent 4 times (the request, its copy, 2 more tries)")
+  eq(rx, 2, "garbled after a silence: RXWIN before each of the 2 tries after damaged bytes")
+  req, rx = run(false)
+  eq(req, 3, "garbled, no silence: STATUS sent 3 times")
+  eq(rx, 2, "garbled, no silence: RXWIN before tries 2 and 3")
+  count("timeouts")
+end
+
+-- Audit G4: a real radio, the ESP32 in auto mode, the tool opened while NMEA still runs on the link's
+-- pin: framing-error junk fills the 31-byte ring until 0.3 s after the first valid request, and may
+-- overrun the first reply. The tool must get there (a retry at most), never with "No answer" or a
+-- message about the wiring; and the same for a request sent right into the junk (Test clock: TIME).
+do
+  for _, kind in ipairs(C.JUNK_KINDS) do
+    for _, page in ipairs({ 1, 2 }) do
+      local W = world({ yml = yml() })
+      W.E.junk = function(i) return C.JUNK[kind](i, 120) end
+      W.start() W.open(page)
+      local want = page == 1 and "Network home" or "ESP32 UTC"
+      local bad = nil
+      for _ = 1, 400 do -- 20 s
+        if has(W.text(), want) then break end
+        W.tick(1)
+        if has(W.text(), "No answer") or has(W.text(), "Garbled") or has(W.text(), "wiring") then bad = W.text() end
+      end
+      local what = "junk before the pin switch (" .. kind .. ", page " .. page .. ")"
+      check(has(W.text(), want), what .. ": the page works: " .. W.text())
+      check(bad == nil, what .. ": no error shown: " .. tostring(bad))
+      check(W.E.switch_at ~= nil and W.lost > 0, what .. ": the junk did overrun the ring")
+      check(W.t - W.E.switch_at < 400, what .. ": within 4 s of the switch (" .. (W.t - (W.E.switch_at or 0)) .. ")")
+    end
+  end
+  count("junk")
 end
 
 do -- 90 s in the menu: the ESP32's pin went back to NMEA and its window to 0. The next page asks for

@@ -72,6 +72,16 @@ signal, never cut in the middle of a byte.
 - A radio's port in **LUA** mode receives the 9600-baud NMEA as noise at 115200 until it sends its first request.
   The clients drain their receive buffer before each request and ignore lines that aren't frames, so they need no
   change. `tools/check_nmea.py` reads the pin at 9600 like GPIO21 (bench test).
+- ⚠️ **A risk only a real radio shows** (audit of bench round 4, 2026-12-13, G4). A 9600 bit lasts 12 bit-times at
+  115200, so each low run of the NMEA reads as a byte `0x00` with a framing error (a break), ~2400 a second, about
+  120 between two reads of a script. The bench's Flipper bridge drops such bytes (round 4: 0 bytes read from GPIO6
+  at 115200); an STM32 USART under EdgeTX may hand them to the script. On a monochrome radio they fill the 31-byte
+  ring until ~0.3 s after the first valid request, and the junk still in it when the switch's LFs and the first
+  reply come can cut that reply: the client's re-send (RXWIN first, for `mono.lua`) gets it, the pin having
+  switched. The bench can't reproduce it; `test/lua` feeds `mono.lua`, `link.lua` and `tsync.lua` such junk (runs
+  of `0x00`, high-bit framing patterns, random bytes with LFs and `TS1 ` pieces) into a 32-byte ring and an
+  unlimited one, and each takes the right reply, with one re-send at most and never *No answer* (round 5). To see
+  it on a radio: open the monochrome tool within ~3 s of powering the ESP32 (not yet done).
 - Tested in `test/test_link_pin` (a timed model of both ESP32 tasks, a monochrome radio's 32-byte receive ring and
   EdgeTX's GPS auto-detection: the switch at every phase of the NMEA period, the hold time, a GPS-mode radio that
   locks and never moves the pin, random noise). 🟡 Not yet measured on hardware.
@@ -137,7 +147,7 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 - **Re-sends.** A client re-sends the same line (same id), and only in these cases:
   - no reply within 1 s, or `ER CRC` / `ER FORMAT` (the line was damaged on the way): at once. Each of these sends
     counts as a **try**; after **3 tries** the client gives up and reports the last outcome (no reply, or the `ER CRC`
-    / `ER FORMAT`).
+    / `ER FORMAT`). The exception is a paced client's one copy into a silence, which isn't a try (§5, §6.2).
   - `ER RATE` / `ER WAIT`: after 1 s / 0.5 s. The ESP32 executed nothing, so the send it answers is not a try; at most
     **5** such re-sends per request, then the client reports the `ER RATE` / `ER WAIT`.
   - Any other reply (`OK` or another `ER` code) ends the request.
@@ -515,10 +525,21 @@ task starts before the BOOT-button window: ~0.3–0.5 s after power-up, est. fro
 end of `setup()`). On a **trial boot** (a new image after `UAPPLY`, §7.4) the boot's sync attempt waits until the
 first link request has confirmed the image and its reply is out, **2 s** after `setup()` at most, and then while the
 radio goes on asking (until 1 s passes without a request, 3 s after the confirmation at most), so the confirmation
-(a flash write) happens with Wi-Fi off and the tool's next question is answered before the scan. The BOOT-button window (3 s, [wifi-setup.md](wifi-setup.md)) is skipped after a **software**
+(a flash write) happens with Wi-Fi off and the tool's next question is answered before the scan. Off means the
+driver stopped: since round 5 a trial boot switches Wi-Fi off right after reading its network list (before, the
+driver stayed started but idle in station mode until the confirmation, in 5 of 6 confirmations of bench round 4,
+and the log line `[ota] confirmed with Wi-Fi off` overstated it; it now says `off` or `on` as it was). The BOOT-button window (3 s, [wifi-setup.md](wifi-setup.md)) is skipped after a **software**
 restart (`UAPPLY`, the portal's end), which nobody can time a button press to; power-up, the RESET button, a
 USB port-open reset, a crash or a brownout still wait for it, and the quick-power-ups gesture is unchanged. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
   (no `TS` frame, no valid CRC).
+- **NTP.** Once joined, lwIP's SNTP asks one server at a time: `time.cloudflare.com`, `time.google.com`,
+  `pool.ntp.org` (`TSYNC_NTP_SERVER_1..3`; anycast first since 2026-12-13, round 5: before, `pool.ntp.org` came first
+  and a member that didn't answer cost a boot's first attempt 20–23 s or a 30 s timeout, on 4 of 15 boots in round 4).
+  The first request goes out after a random **0–5 s** (`sntp_init()`, built into the precompiled liblwip), so a fast
+  sync still takes 0.2–5.1 s from "connected" (round 4, measured); a server that doesn't answer costs 15 s before
+  the next is asked, and the attempt ends at 30 s (`TSYNC_NTP_TIMEOUT_S`). lwIP keeps its server index from one
+  attempt to the next until the ESP32 restarts. The USB log names the server that answered (`[ntp] UTC … via
+  <server>`), and on `[ntp] timeout` each server's address (if DNS gave one) and whether it was asked and answered.
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
   when you ask for it from the radio. Don't run them in flight.
 
@@ -698,7 +719,12 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
   soon as it is complete; a reply that keeps coming in pieces extends the 1 s timeout. At the timeout (since
   2026-12-13, following §5):
   - **bytes came but no reply** (noise, a cut or garbled line, a restart that forgot the window): `RXWIN 24` again,
-    then the request again (3 tries);
+    then the request again (3 tries). The one copy sent into a silence (next item) is not one of them: it is a
+    re-send (`PORTAL OPEN`'s `ER PORTAL` counts as done after it), but the backlog it waits for can overrun the
+    31-byte ring once, and that must still leave two tries (bench round 4, c2: with the copy counted, from
+    2026-12-13 round 4 to round 5, an overrun and one more unmatched line ended in *No answer ... check the wiring*
+    0.6 s before the next request worked). After the 3 tries the tool says *Garbled reply* if a reply's start
+    (`TS1 `) came, and *No answer* only if nothing or noise alone did (round 5; before, *No answer* either way);
   - **nothing came** (the ESP32 is busy: a sync attempt's start, a scan): a hold-up, not a lost line. The firmware
     keeps the half-sent reply and answers a queued line after the silence, so the tool sends no `RXWIN`, no second
     `+` and never `SYNC` again; it sends the request once more (one copy that the firmware would drop as a repeat

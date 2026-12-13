@@ -174,9 +174,14 @@ def close_tty(fd):
 class Radio:
     """One run of the tool: the host Lua in lockstep, the radio's serial hardware in real time."""
 
-    def __init__(self, fd, sd, lua, period_ms=50, ring=512, out=sys.stdout):
+    def __init__(self, fd, sd, lua, period_ms=50, ring=512, out=sys.stdout, wire=None):
         self.fd, self.sd, self.lua, self.period = fd, sd, lua, period_ms / 1000.0
         self.ring, self.out = ring, out
+        self.wire = wire  # a text file: every byte read ("<") and written (">"), with the wall-clock time
+
+    def _wire(self, way, data):
+        if self.wire is not None and data:
+            self.wire.write("%.4f %s %r\n" % (time.time(), way, bytes(data)))
 
     def run(self, limit_s, cut_at=None, cut_s=0.0, log_prefix="    ", script=None, screen=None, events=None,
             on_screen=None):
@@ -211,6 +216,8 @@ class Radio:
                     data = os.read(self.fd, 4096)
                 except (BlockingIOError, InterruptedError):
                     data = b""
+                if data:
+                    self._wire("<" if not cutting else "< (cut)", data)
                 if data and not cutting:
                     rx += data
                     st["rx_bytes"] += len(data)
@@ -227,6 +234,7 @@ class Radio:
                             w = os.write(self.fd, chunk)
                         except BlockingIOError:
                             w = 0
+                        self._wire(">", chunk[:w])
                         if w < len(chunk):  # the OS buffer is full: it goes out later (never on a real UART)
                             fifo[0:0] = chunk[w:]
                 if now >= nxt:
@@ -469,6 +477,8 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
 #   ("press", text)     a colour button with that text      ("key", "ENTER"|"EXIT"|"NEXT"|"PREV")  a mono key
 #   ("menu", n) / ("confirm",)  answer the open lvgl.menu / lvgl.confirm      ("sleep", s)  let it run
 # and checks over the whole run: "want" texts that must have shown at some point, "never" texts that must not.
+# Steps and "want" texts hold on any ESP32; "emu_want" texts (the emulator's own networks and scan) are checked
+# only with --emu (bench round 4: nets and scan wanted the fixture's SSIDs, so they could pass only there).
 SILENCE_TEXT = {"color": "Sync attempt starting", "mono": "doesn't answer while it scans"}
 NO_ANSWER = {"color": "No answer from the ESP32", "mono": "stopped answering"}
 SCREENS = {
@@ -482,28 +492,36 @@ SCREENS = {
                  want=[SILENCE_TEXT["color"], "Sync schedule: joining Wi-Fi"], never=[NO_ANSWER["color"]]),
     "nets": dict(kind="color", desc="Networks: the saved list",
                  steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
-                        ("sleep", 4)],
-                 want=["Networks (tried top first)", "home"], never=[NO_ANSWER["color"]]),
+                        ("wait", "1. ", 10), ("sleep", 4)],
+                 want=["Networks (tried top first)", "1. "], emu_want=["1. home", "cafe"],
+                 never=[NO_ANSWER["color"]]),
     "scan": dict(kind="color", desc="Add from scan: SCAN runs, the list comes, one is picked",
                  steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
                         ("press", "Add from scan"), ("wait", "Choose a network", 20), ("press", "Choose a network"),
-                        ("wait", "## menu", 3), ("menu", 2), ("wait", "Network: cafe", 3), ("sleep", 1)],
-                 want=["Add from scan", "neighbour-5G", "Network: cafe"], never=[NO_ANSWER["color"]]),
+                        ("wait", "## menu", 3), ("menu", 2), ("wait", "Add a network", 3), ("sleep", 1)],
+                 want=["Add from scan", "Choose a network", "Add a network"],
+                 emu_want=["neighbour-5G", "Network: cafe"], never=[NO_ANSWER["color"]]),
     "test": dict(kind="color", desc="Test: the radio-side checks and the clock test",
                  steps=[("wait", "Clock: synced", 15), ("press", "Test"), ("wait", "Synced: NTP set", 40),
                         ("sleep", 2)],
                  want=["ESP32 clock (UTC)", "Difference", "doesn't answer while it scans"],
                  never=[NO_ANSWER["color"], "The ESP32 doesn't answer: see What to check", "stopped answering"]),
-    "mono-status": dict(kind="mono", desc="mono Status (31-byte ring, RXWIN 24 pieces)",
-                        steps=[("wait", "TimeSync", 3), ("key", "ENTER"), ("wait", "Sync: ", 10), ("sleep", 5)],
-                        want=["Firmware ", "Sync: done"], never=["No answer", NO_ANSWER["mono"]]),
+    # "Sync: done" waited for up to 40 s: opened right after a port-open boot, the page reads STATUS through the
+    # boot's sync attempt (its silence, the join, NTP), which is what this scenario is for; round 4 waited 10 s
+    # for "Sync: " and 5 s more, and failed twice (c3, c5) on a boot whose NTP took longer. 40 s: the boot
+    # (~3.4 s), the scan (<= ~8 s), the join, and NTP well past its 0-5 s start delay; a FAIL here is an NTP slower
+    # than ~25 s (the firmware's P1 acceptance wants <= 6 s), and the USB log's [ntp] line says which server.
+    "mono-status": dict(kind="mono", desc="mono Status (31-byte ring, RXWIN 24 pieces), through a boot's sync",
+                        steps=[("wait", "TimeSync", 3), ("key", "ENTER"), ("wait", "Sync: ", 10),
+                               ("wait", "Sync: done", 40), ("sleep", 3)],
+                        want=["Firmware ", "Sync: done"], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
     "mono-sync": dict(kind="mono", desc="mono Sync now (31-byte ring): waits through the silence",
                       steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "NEXT"), ("key", "ENTER"),
                              ("wait", SILENCE_TEXT["mono"], 8), ("wait", "Synced.", 30), ("sleep", 2)],
-                      want=[SILENCE_TEXT["mono"], "Synced."], never=["No answer", NO_ANSWER["mono"]]),
+                      want=[SILENCE_TEXT["mono"], "Synced."], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
     "mono-clock": dict(kind="mono", desc="mono Test clock",
                        steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "ENTER"), ("sleep", 10)],
-                       want=["TimeSync Test clock", "Difference"], never=["No answer", NO_ANSWER["mono"]]),
+                       want=["TimeSync Test clock", "Difference"], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
 }
 SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "mono-status", "mono-sync", "mono-clock"]
 
@@ -600,14 +618,15 @@ def make_screen_sd(sd):
                  "   AUX2:\r\n      mode: LUA\r\n      power: 0\r\n")
 
 
-def screen_verdict(sc, script, kind):
-    """(ok, reasons): every step done, every "want" text seen, no "never" text ever shown."""
+def screen_verdict(sc, script, kind, emu=False):
+    """(ok, reasons): every step done, every "want" text seen (and "emu_want" with emu), no "never" text ever
+    shown."""
     bad = []
     if script.failed:
         bad.append(script.failed)
     elif script.i < len(sc["steps"]):
         bad.append("stopped at step %d of %d" % (script.i + 1, len(sc["steps"])))
-    for w in sc.get("want", []):
+    for w in sc.get("want", []) + (sc.get("emu_want", []) if emu else []):
         if not any(shows(text, w) for _, text in script.timeline):
             bad.append("never showed %r" % w)
     for n in sc.get("never", []):
@@ -622,16 +641,20 @@ def run_screens(a, port, out=sys.stdout):
     names = a.screen or SCREEN_ORDER
     fd = open_tty(port)
     results = []
+    wire = open(a.wire, "a", buffering=1) if getattr(a, "wire", None) else None
     try:
         for name in names:
             sc = SCREENS[name]
             print("\n=== %s: %s" % (name, sc["desc"]), file=out, flush=True)
             ring = a.mono_ring if sc["kind"] == "mono" else 512
-            radio = Radio(fd, a.sd, a.lua, period_ms=a.period_ms if sc["kind"] == "color" else 100, ring=ring, out=out)
+            radio = Radio(fd, a.sd, a.lua, period_ms=a.period_ms if sc["kind"] == "color" else 100, ring=ring, out=out,
+                          wire=wire)
+            if wire:
+                wire.write("%.4f # scenario %s\n" % (time.time(), name))
             script = StepScript(sc["steps"], out)
             kv, logs, st = radio.run(a.screen_limit_s, script=SD_TOOL + "main.lua", screen=sc["kind"],
                                      events=script.events, on_screen=script.on_screen)
-            ok, bad = screen_verdict(sc, script, sc["kind"])
+            ok, bad = screen_verdict(sc, script, sc["kind"], emu=bool(getattr(a, "emu", False)))
             errs = [l for l in logs if l.startswith("script error")]
             if errs:
                 ok, bad = False, bad + errs
@@ -646,6 +669,8 @@ def run_screens(a, port, out=sys.stdout):
             time.sleep(a.gap_s)
     finally:
         close_tty(fd)
+        if wire:
+            wire.close()
     print("\n=== summary", file=out)
     for name, ok in results:
         print("%s %s" % ("PASS" if ok else "FAIL", name), file=out)
@@ -742,6 +767,7 @@ def main(argv=None):
     c.add_argument("--mono-ring", type=int, default=32, help="the monochrome radio's receive ring (32: 31 usable)")
     c.add_argument("--period-ms", type=int, default=50, help="ms between the colour tool's run() calls")
     c.add_argument("--screen-limit-s", type=float, default=90, help="a scenario's time limit")
+    c.add_argument("--wire", metavar="LOG", help="append every byte read and written, timestamped, to LOG")
     c.add_argument("--gap-s", type=float, default=1.0, help="pause between scenarios")
     c.add_argument("--lua", default=default_lua())
     c.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"))

@@ -520,6 +520,42 @@ do -- foreign id and noise ignored
   count("client")
 end
 
+-- Audit G4 (bench round 4): framing-error junk on a real radio's port until the ESP32's pin switch
+-- (auto mode: NMEA at 9600 read at 115200, ~120 bytes per 50 ms), then LF LF and the reply (spec §1.1).
+-- The client takes the reply without a re-send; if the LFs were lost and the reply came glued to the
+-- junk, a re-send gets it. Either way the right reply, never TIMEOUT.
+do
+  for _, kind in ipairs(C.JUNK_KINDS) do
+    for _, lfs in ipairs({ "\n\n", "" }) do
+      local p, c, res, req = new(1000)
+      req("HELLO")
+      local id = idof(p.tx[1])
+      for i = 1, 6 do -- 0.3 s of junk before the switch
+        p.rx = p.rx .. C.JUNK[kind](i, 120)
+        c.poll()
+        p.now = p.now + 5
+      end
+      p.rx = p.rx .. lfs .. reply(id, "OK", "1", "1.0.0", "XIAO", "5")
+      local answered = 1
+      for _ = 1, 400 do
+        if #res > 0 then break end
+        c.poll()
+        while answered < #p.tx do -- a re-send: the pin has switched, the reply comes clean
+          answered = answered + 1
+          p.rx = p.rx .. reply(idof(p.tx[answered]), "OK", "1", "1.0.0", "XIAO", "5")
+        end
+        p.now = p.now + 1
+      end
+      local what = "junk before the switch (" .. kind .. (lfs == "" and ", LFs lost" or "") .. ")"
+      check(#res == 1 and res[1].res.ok == "1" and res[1].res.fw == "1.0.0",
+        what .. ": the reply taken: " .. tostring(res[1] and res[1].res.err))
+      if lfs ~= "" and kind ~= "random" then eq(#p.tx, 1, what .. ": no re-send needed") end
+      check(#p.tx <= 2, what .. ": one re-send at most (" .. #p.tx .. " sends)")
+    end
+  end
+  count("client")
+end
+
 do -- partial chunks reassembled over several polls; CRLF
   local p, c, res, req = new(0)
   req("HELLO")

@@ -103,7 +103,7 @@ All in [`src/config.h`](../src/config.h), overridable with `-D` flags in `platfo
 | `TSYNC_NMEA_PERIOD_MS` | 100 | Sentence pair interval. The line must never be silent for ~200 ms ([why](../README.md#what-the-edgetx-source-taught-us)); a pair takes ~82 ms |
 | `TSYNC_TX_PIN` | 21 | NMEA output pin of the two-connector install (and the CRSF builds' bay pin) |
 | `TSYNC_LED_PIN` | 8 on SuperMini, none on XIAO | Status LED (the XIAO has no user LED) |
-| `TSYNC_NTP_SERVER_1..3` | pool.ntp.org, time.google.com, time.cloudflare.com | NTP servers |
+| `TSYNC_NTP_SERVER_1..3` | time.cloudflare.com, time.google.com, pool.ntp.org | NTP servers, asked one at a time in this order, 15 s each ([why this order](lua-link.md#5-firmware-behaviour); pool.ntp.org was first before 2026-12-13) |
 | `TSYNC_WIFI_JOIN_TIMEOUT_S` / `TSYNC_WIFI_CONNECT_TIMEOUT_S` | 10 / 30 | Time to join one network, and all networks of one attempt together (after the scan) |
 | `TSYNC_WIFI_MIN_RSSI` | −85 | Networks heard weaker than this (dBm) are skipped; −127 = no limit. With the TX power cap, the access point hears us ~11 dB weaker than we hear it |
 | `TSYNC_PORTAL_PASSWORD` | (set in the portal) | WPA2 password for the portal, 8–63 characters, compiled in. Without it, the first portal session sets one |

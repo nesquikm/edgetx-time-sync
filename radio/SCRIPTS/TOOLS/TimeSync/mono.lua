@@ -20,7 +20,9 @@
 --    once more (an identical copy queued behind the first gets no reply of its own; never SYNC) and
 --    no second "+" for the same piece (every copy would get it), and gives up only after 15 s
 --    without any reply. A piece still missing 12 s after its "+" (longer than any hold-up) won't
---    come: RXWIN and the request again.
+--    come: RXWIN and the request again. The copy is not one of the 3 tries: the backlog it waits
+--    for can overrun the ring once, and that must still leave two tries (spec §6.2). A reply's
+--    start but never a whole reply after the 3 tries: "Garbled", not "No answer".
 --  * While a tool runs, no other script does (lua/interface.cpp:1031-1034): tsync.lua is paused.
 --  * loadScript(path) compiles a .lua (or loads its .luac) and returns the chunk; the chunk gets
 --    its arguments as "..." (lua/api_general.cpp luaLoadScript).
@@ -123,7 +125,7 @@ local function handle(l, now)
     if (e == "RATE" or e == "WAIT") and cur.waits < 5 then
       cur.waits, cur.again = cur.waits + 1, now + (e == "RATE" and 100 or 50) return true
     end
-    if e == "PORTAL" and cur.cmd == "PORTAL" and cur.tries > 1 then finish({ ok = true, f = {} }) return true end
+    if e == "PORTAL" and cur.cmd == "PORTAL" and (cur.tries > 1 or cur.re) then finish({ ok = true, f = {} }) return true end
     finish({ err = e })
     return true
   end
@@ -141,7 +143,7 @@ local function poll(now)
     rxbuf = rxbuf .. s
     local p = string.find(rxbuf, "TS1 ", 1, true)
     if p and p > 1 then rxbuf = sub(rxbuf, p) end -- noise in front of a reply
-    if p then cur.heard = now end
+    if p then cur.heard, cur.ts = now, true end
     local l = match(rxbuf, "^(.*)[\r\n]$")
     if l or #rxbuf > 200 then rxbuf = "" end
     if l and l ~= "" and handle(l, now) then return end
@@ -171,12 +173,14 @@ local function poll(now)
     elseif not cur.got and now - cur.heard < SILENT then -- silent: a hold-up (see the header)
       cur.quiet, cur.dl = true, now + 100
       if not (cur.re or part or cur.cmd == "SYNC") then
-        cur.re, cur.tries = true, cur.tries + 1
+        cur.re = true -- a re-send (PORTAL above), not a try
         xmit(now)
       end
       return
     end
-    finish({ err = "TIMEOUT" })
+    -- bytes at the last try, and a reply's start ("TS1 ") among them at some try: the ESP32 answers,
+    -- damaged; else (15 s of silence, or noise only, e.g. NMEA on a wrongly wired port) no answer
+    finish({ err = (cur.got or part) and cur.ts and "GARBLED" or "TIMEOUT" })
   end
 end
 
@@ -198,6 +202,8 @@ local function wrap(out, text)
 end
 
 local ERR = { TIMEOUT = "No answer from the ESP32: check the LUA port and wiring (Setup check).",
+  GARBLED = "Garbled reply, 3 tries: the ESP32 answers, but its bytes arrive damaged. Try again; if it stays, " ..
+  "check the wiring (Setup check).",
   BADREPLY = "Garbled reply: check the wiring.", PORTAL = "The setup portal is open: the ESP32 " ..
   "answers again after it restarts.", BUSY = "Wi-Fi is busy (a sync or scan): try again soon.",
   NONETS = "No network saved: add one in the setup portal.",

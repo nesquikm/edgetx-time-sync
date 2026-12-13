@@ -13,8 +13,10 @@ second adapter for one of them.
 
 **(a) USB log.** Plug the ESP32 into the computer and open its USB serial port at 115200 (e.g.
 `pio device monitor`). Expected: `[tsync] mode NMEA, TX pin 21`, `[tsync] Lua link on UART0: RX 20, TX 6, 115200
-baud`, the networks in priority order, the scan, then `[ntp] UTC <date time>, Wi-Fi off`. No passwords
-appear in it.
+baud`, the networks in priority order, the scan, then `[ntp] UTC <date time> via <server>, Wi-Fi off` (the NTP
+server that answered; `time.cloudflare.com` first, [why](lua-link.md#5-firmware-behaviour)). An `[ntp] timeout
+after 30 s: …` line lists each server with its address, if DNS gave one, and `asked, no answer` or `no address`.
+No passwords appear in it.
 Don't time anything from the log's arrival times: the USB port is not a clock. The firmware writes it without ever
 waiting (so it can't hold up the NMEA stream), and up to bench round 1 (2026-12-13) a line could even stick in the
 ESP32 until the next one was written, minutes later; the firmware now re-arms the port every 50 ms, so a line comes
@@ -164,19 +166,29 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   `stopped answering`):
 
   ```sh
-  LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py screens /dev/cu.usbserial-XXXX
+  LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py screens /dev/cu.usbserial-XXXX --wire wire.log
   # one at a time: --screen status (sync, nets, scan, test, mono-status, mono-sync, mono-clock)
   python3 tools/lua_bench.py screens --emu --scan-ms 7800 --join-hold-ms 380   # round 3's longest silence
   ```
 
+  `--wire LOG` appends every byte the tool's side read (`<`) and wrote (`>`) to LOG, with the computer's clock
+  (seconds since 1970, so it lines up with a timestamped USB log) and a `# scenario <name>` line before each run:
+  what tells two replies in one burst from one damaged reply (bench round 4's c2 had none, and stayed unexplained).
+
   `status` (idle: the rows fill in), `sync` (*Sync now*: *Sync attempt starting…* shows during the 7-8 s silence,
-  then *joining Wi-Fi*, then *done*; never *No answer*), `nets` (the saved list), `scan` (*Add from scan*: `SCAN`
-  runs, the list comes, *Choose a network* picks the second one into *Add a network*; nothing is saved), `test` (the
-  Test page through a whole sync), `mono-status`, `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and
-  `mono-clock` (*Test clock*). `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on for ~10 s);
-  nothing else changes it. `--emu` gives the emulator two saved networks (`home`, `cafe`) and its sync model: a sync
-  attempt blocks its loop for `--scan-ms` (7000) + `--join-hold-ms` (350) while bytes queue, `SCAN` takes
-  `--link-scan-ms` (7000) and finds six networks.
+  then *joining Wi-Fi*, then *done*; never *No answer*), `nets` (the saved list: *Networks (tried top first)* and an
+  entry `1. …`), `scan` (*Add from scan*: `SCAN` runs, the list comes, *Choose a network* picks the second one into
+  *Add a network*; nothing is saved), `test` (the Test page through a whole sync), `mono-status` (Status, waiting
+  up to 40 s for *Sync: done*: opened right after the port-open boot it reads `STATUS` through the boot's sync
+  attempt), `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and `mono-clock` (*Test clock*). The mono
+  scenarios also fail on *Garbled reply*. `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on
+  for ~10 s); nothing else changes it. Every scenario's steps and texts hold on any ESP32 with a saved network in
+  range; with `--emu` they also check the emulator's own names (`1. home`, the scan's `neighbour-5G`, *Network:
+  cafe*). Before 2026-12-13 (bench round 4), `nets` and `scan` wanted those names on a device too, so they could
+  pass only on the emulator, and `mono-status` gave *Sync: done* ~15 s, so a boot whose NTP took longer failed it.
+  `--emu` gives the emulator two saved networks (`home`, `cafe`) and its sync model: a sync attempt blocks its loop
+  for `--scan-ms` (7000) + `--join-hold-ms` (350) while bytes queue, `SCAN` takes `--link-scan-ms` (7000) and finds
+  six networks.
 - **EdgeTX's own Lua** (`test/edgetx/bridge.sh`, `test/edgetx/bridge_serial.cpp`): the scripts inside EdgeTX
   v2.12.6's test build, over EdgeTX's real Lua serial path (`serialInit(SP_AUX1, UART_MODE_LUA)`), with a driver
   for the AUX UART that forwards to the serial device. Needs the EdgeTX tree and builds of `test/edgetx/run.sh`
@@ -204,14 +216,17 @@ What the bridges do **not** reproduce: the radio's CPU (a `run()` of the transfe
 the transfer, §7.5 of [lua-link.md](lua-link.md)), the SD card's read speed, EdgeTX's Lua memory limit and
 instruction-count preemption (the host Lua has neither; the EdgeTX bridge runs the tool's state without the GUI
 and its modal windows), the actual DMA and UART interrupt timing (the TX FIFO is drained in ~1 ms steps), and the
-radio's own pin levels: the adapter stands in for the radio's TX/RX. A USB-UART adapter adds latency the radio
+radio's own pin levels: the adapter stands in for the radio's TX/RX. Nor what a radio's 115200 port makes of the
+NMEA that auto mode sends at 9600 before the first request: the Flipper drops those framing-error bytes, an STM32
+may deliver them (§1.1 of [lua-link.md](lua-link.md#11-auto-mode-nmea-on-the-links-tx-pin-until-a-link-client-talks);
+only `test/lua` models them). A USB-UART adapter adds latency the radio
 doesn't have (an FTDI chip's latency timer is 16 ms by default; the Flipper's USB bridge a few ms): it can make a
 bench run slower. A pass here proves the Lua against the firmware over a real serial line;
 the radio itself still has to show the same in (d) or on the bench with the radio.
 
 **(g) PASS list.** Install only when all of these hold:
 
-- [ ] (a) USB log: `[ntp] UTC …, Wi-Fi off` with the right UTC time; no password in the log.
+- [ ] (a) USB log: `[ntp] UTC … via <server>, Wi-Fi off` with the right UTC time; no password in the log.
 - [ ] (b) `check_nmea.py` exits 0: status V first, then A with the computer's UTC (±5 s), no gap over 200 ms.
 - [ ] (c) `lua_link.py` `hello` shows the firmware version; `status` shows `synced`; `list` matches the USB log's
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash

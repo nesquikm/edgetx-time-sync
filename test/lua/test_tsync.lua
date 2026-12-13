@@ -564,6 +564,45 @@ do -- the first reply after the ESP32's pin switch: LF, LF, reply; NMEA noise be
   count("noise")
 end
 
+-- Audit G4 (bench round 4): a real radio, the ESP32 in auto mode. Until its first valid request the link's
+-- pin carries NMEA at 9600, which the 115200 port may read as framing-error junk (~120 bytes per 50 ms),
+-- before and after the script's request, until the pin switches 0.3 s after it; then LF LF and the reply.
+-- On a monochrome radio (32-byte ring) the junk overruns the ring and may cut the first reply: the one
+-- re-send gets it. Never a wrong push, and the clock is set from the first or second request.
+do
+  for _, kind in ipairs(C.JUNK_KINDS) do
+    for _, ring in ipairs({ 32, false }) do
+      local R = radio({ t0 = 6000, ring = ring or nil })
+      local reqs, switch_at, sent = {}, nil, false
+      R.on_write = function(line)
+        local fr = L.parse(line, "request")
+        reqs[#reqs + 1] = fr and fr.id
+        if not switch_at then switch_at = R.t + 30
+        elseif fr then R.deliver(L.encode_frame(fr.id, { "OK", "1765000000", "0" })) end -- after the switch
+      end
+      local i = 0
+      for _ = 1, 600 do -- 30 s
+        R.t = R.t + 5
+        if not switch_at or R.t < switch_at then
+          i = i + 1
+          R.deliver(C.JUNK[kind](i, 120))
+        elseif not sent then
+          sent = true
+          R.deliver("\n\n" .. L.encode_frame(reqs[1], { "OK", "1765000000", "0" }))
+        end
+        R.script.run()
+        if #R.pushes >= 2 then break end
+      end
+      local what = "junk before the switch (" .. kind .. ", ring " .. tostring(ring) .. ")"
+      check(#R.pushes == 2, what .. ": pushed (" .. #R.pushes .. " pushes, " .. #reqs .. " requests)")
+      if #R.pushes == 2 then check_push(R, 1, 1765000000, what) end
+      check(#reqs >= 1 and #reqs <= 2, what .. ": the first or second request (" .. #reqs .. ")")
+      if ring then check(R.lost > 0, what .. ": the junk did overrun the ring") end
+    end
+  end
+  count("noise")
+end
+
 do -- replies the script must not take: CRC wrong, lowercase hex, leading zero, too big, extra fields
   local function bad(raw, what)
     local R = radio({ t0 = 6100 })

@@ -243,7 +243,10 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #define TSYNC_WIFI_MIN_RSSI -85
 #endif
 // lwIP SNTP waits 15 s (plus a random 0-5 s start delay) before moving on to
-// the next server, so 30 s gives the second server a chance.
+// the next server, so 30 s gives the second server a chance. The start delay
+// (esp_random() % 5000 ms in sntp_init(), compiled into the precompiled
+// liblwip: no define changes it) is most of a fast sync's NTP time: 0.2-5.1 s,
+// spread evenly, on the bench (round 4).
 #ifndef TSYNC_NTP_TIMEOUT_S
 #define TSYNC_NTP_TIMEOUT_S 30
 #endif
@@ -271,14 +274,24 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #endif
 static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYNC_HOURS: 0..500");
 
+// Anycast services first (one address, answered by a nearby site), the pool last.
+// lwIP SNTP asks one server at a time, starting each attempt at the server
+// where the boot's previous attempt ended (its index survives sntp_stop();
+// a restart resets it to server 1), and moves on only after 15 s without an
+// answer. With pool.ntp.org first, a pool member that didn't answer cost the
+// first attempt after a boot 20-23 s, or a full 30 s timeout (bench round 4,
+// 2026-12-13: 4 of 15 boots), while every attempt that started on a server
+// that had answered took 0.2-5.1 s (time.google.com after a failover, else
+// pool.ntp.org). Before 2026-12-13 (round 5)
+// the order was pool.ntp.org, time.google.com, time.cloudflare.com.
 #ifndef TSYNC_NTP_SERVER_1
-#define TSYNC_NTP_SERVER_1 "pool.ntp.org"
+#define TSYNC_NTP_SERVER_1 "time.cloudflare.com"
 #endif
 #ifndef TSYNC_NTP_SERVER_2
 #define TSYNC_NTP_SERVER_2 "time.google.com"
 #endif
 #ifndef TSYNC_NTP_SERVER_3
-#define TSYNC_NTP_SERVER_3 "time.cloudflare.com"
+#define TSYNC_NTP_SERVER_3 "pool.ntp.org"
 #endif
 
 // --------------------------------------------------------- setup portal ----

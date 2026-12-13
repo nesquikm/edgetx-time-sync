@@ -63,6 +63,43 @@ inline uint8_t answeredServer(const uint8_t* reach, size_t n) {
 // the first) keeps the one that answered last.
 inline uint8_t keepNtpServer(uint8_t last, uint8_t read) { return read != 0 ? read : last; }
 
+// -------------------------------------------- an attempt's servers, logged --
+// What each server did in one attempt, for the USB log: "[ntp] UTC ... via
+// <server>" and, on "[ntp] timeout", every server's state (bench round 4 had
+// to infer from STATUS which server failed). Read in lwIP's thread right
+// before the line is logged. What esp-lwip does (ESP-IDF 4.4.7's liblwip,
+// read from its disassembly, 2026-12-13, round 5): sntp_request() zeroes the
+// current server's address before it asks DNS and stores the answer (so does
+// sntp_dns_found()); sntp_send_request() shifts its reachability left;
+// sntp_recv() sets bit 0. sntp_stop() zeroes the reachability but keeps the
+// addresses, so the firmware clears them at each start (sntp_setserver(i,
+// NULL), then the name again): an address means "resolved in this attempt".
+//   Answered        bit 0: its latest request was answered
+//   AnsweredBefore  an earlier request answered, the latest not
+//   NoAnswer        resolved and asked (in this attempt), never answered
+//   NoAddress       not asked, DNS still busy, or DNS gave no address
+enum class NtpServerState : uint8_t { NoAddress, NoAnswer, Answered, AnsweredBefore };
+
+inline NtpServerState ntpServerState(bool hasAddress, uint8_t reach) {
+  if ((reach & 1) != 0) return NtpServerState::Answered;
+  if (reach != 0) return NtpServerState::AnsweredBefore;
+  return hasAddress ? NtpServerState::NoAnswer : NtpServerState::NoAddress;
+}
+
+inline const char* ntpServerStateText(NtpServerState s) {
+  switch (s) {
+    case NtpServerState::Answered:
+      return "answered";
+    case NtpServerState::AnsweredBefore:
+      return "answered before, not the last request";
+    case NtpServerState::NoAnswer:
+      return "asked, no answer";
+    case NtpServerState::NoAddress:
+      break;
+  }
+  return "no address (not asked yet, or no DNS answer)";
+}
+
 // ------------------------------------------------------- the USB log kick --
 // The USB log (HWCDC, arduino-esp32 2.0.17 cores/esp32/HWCDC.cpp) can leave
 // a line in its TX ring with nothing to send it until the next write (bench

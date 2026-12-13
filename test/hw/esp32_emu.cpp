@@ -246,7 +246,7 @@ class EmuHost : public LinkHost {
       s.rssi = kAps[0].rssi;
       strcpy(s.ssid, g_nets->list().at(0).ssid);
     }
-    s.ntp = "pool.ntp.org";
+    s.ntp = "time.cloudflare.com";  // the firmware's first server (src/config.h)
   }
   void diag(Diag& d) override {
     memset(&d, 0, sizeof d);
@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
       } else if (g_sync == EmuSync::Ntp && t >= g_phaseEnd) {
         g_sync = EmuSync::Done;
         g_lastSync = (int64_t)time(nullptr);
-        logf("[ntp] synced, Wi-Fi off (attempt took %u ms)\n", t - g_attemptAt);
+        logf("[ntp] synced via time.cloudflare.com, Wi-Fi off (attempt took %u ms)\n", t - g_attemptAt);
       }
       stall.end(nowMs());
       if (O.autoMode && g_pinLink && g_out.empty() && now - g_lastRequest > O.holdS * 1000) {

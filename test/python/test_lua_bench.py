@@ -4,9 +4,11 @@ verdicts read a run's results as documented.
 
     python3 -m unittest discover -s test/python -v
 """
+import contextlib
 import hashlib
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 
@@ -199,6 +201,50 @@ class Screens(unittest.TestCase):
             self.assertIn(sc["kind"], ("color", "mono"), name)
             for st in sc["steps"]:
                 self.assertIn(st[0], ("wait", "sleep", "press", "key", "menu", "confirm"), name)
+
+    def test_device_scenarios_need_no_emulator_fixture(self):
+        # Bench round 4 (audit P2): nets and scan wanted the emulator's SSIDs, so they could pass only there.
+        # Steps and "want" texts must hold on any ESP32; the fixture's names go in "emu_want".
+        fixture = ("home", "cafe", "work", "hotspot", "neighbour-5G")
+        for name, sc in lb.SCREENS.items():
+            texts = [st[1] for st in sc["steps"] if st[0] == "wait"] + sc.get("want", [])
+            for t in texts:
+                for f in fixture:
+                    self.assertIsNone(re.search(r"\b%s\b" % re.escape(f), t),
+                                      "%s: %r needs the emulator's %r" % (name, t, f))
+
+    def test_emu_want_checked_only_with_emu(self):
+        import io
+        sc = {"steps": [], "want": ["Networks (tried top first)"], "emu_want": ["1. home"], "never": []}
+        s = lb.StepScript(sc["steps"], io.StringIO())
+        s.on_screen(1.0, "# TimeSync / Networks (tried top first)\n1. office")
+        self.assertEqual(lb.screen_verdict(sc, s, "color"), (True, []))
+        ok, bad = lb.screen_verdict(sc, s, "color", emu=True)
+        self.assertFalse(ok)
+        self.assertIn("never showed '1. home'", bad)
+
+    def test_mono_status_waits_for_done(self):
+        # Audit P3: "Sync: done" within ~15 s failed after a port-open boot whose NTP was slow (c3, c5).
+        sc = lb.SCREENS["mono-status"]
+        waits = {st[1]: st[2] for st in sc["steps"] if st[0] == "wait"}
+        self.assertGreaterEqual(waits.get("Sync: done", 0), 40)
+        self.assertIn("Sync: done", sc["want"])
+
+    def test_wire_log(self):
+        import io
+        w = io.StringIO()
+        r = lb.Radio(-1, "/nonexistent", "lua", wire=w)
+        r._wire(">", b"TS1 0001 HELLO*ABCD\n")
+        r._wire("<", b"")
+        r._wire("<", b"\x00\xff")
+        lines = w.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith("> b'TS1 0001 HELLO*ABCD\\n'"), lines[0])
+        self.assertTrue(lines[1].endswith("< b'\\x00\\xff'"), lines[1])
+        out = io.StringIO()  # the option exists on the screens command
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            lb.main(["screens", "--help"])
+        self.assertIn("--wire LOG", out.getvalue())
 
     def test_screen_sd_has_the_whole_tool(self):
         with tempfile.TemporaryDirectory() as d:

@@ -507,6 +507,31 @@ void kickUsbLog() {
 #endif
 }
 
+// Before a deliberate restart: gets the USB log's last lines out. A bare
+// delay(100) lost the rollback's line in round 4 (it sat in the TX ring, like
+// the stuck lines kickUsbLog() releases). This kicks the same way and waits
+// until the ring is empty, 300 ms at most, then a moment for the last packet.
+// Not HWCDC::flush(): with the TX timeout at 0 (setup()) it empties the ring
+// instead (above), and so it does whenever the core thinks the host is gone.
+// No host (in the radio): nothing to wait for. Link builds only (UAPPLY and
+// the trial's rollback are the restarts it serves).
+#if TSYNC_LUA_LINK
+void flushUsbLog() {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  const uint32_t t0 = millis();
+  while (HWCDC::isPlugged() && millis() - t0 < 300 &&
+         g_usbRing.pending(static_cast<uint32_t>(Serial.availableForWrite()))) {
+    usb_serial_jtag_ll_txfifo_flush();
+    usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
+    delay(5);
+  }
+  delay(20);
+#else
+  delay(300);
+#endif
+}
+#endif
+
 // -------------------------------------------------------------- SNTP glue --
 // Which server answered (STATUS ntp). Runs in lwIP's thread only, so it may
 // read SNTP's state. Not from onTimeSync() itself: esp-lwip's sntp_recv()
@@ -520,6 +545,75 @@ void noteNtpServer() {
   uint8_t reach[3];
   for (uint8_t i = 0; i < 3; ++i) reach[i] = sntp_getreachability(i);
   g_ntpServer = tsync::keepNtpServer(g_ntpServer, tsync::answeredServer(reach, 3));
+}
+
+// The configured names, by lwIP's server index (STATUS ntp, the [ntp] lines).
+const char* const kNtpServers[3] = {TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3};
+
+// Each server's state in the current attempt, for the USB log (esp_glue.h,
+// "an attempt's servers"). Written in lwIP's thread, read in loop() once
+// g_ntpSnapDone shows the request it asked for.
+struct NtpServerSnap {
+  uint8_t reach;
+  bool hasAddress;
+  char address[48];  // IPv6 needs up to 45 characters
+};
+NtpServerSnap g_ntpSnap[3];
+volatile uint32_t g_ntpSnapWanted = 0;
+volatile uint32_t g_ntpSnapDone = 0;
+
+void ntpSnapshotInLwip(void*) {
+  noteNtpServer();
+  for (uint8_t i = 0; i < 3; ++i) {
+    NtpServerSnap& n = g_ntpSnap[i];
+    n.reach = sntp_getreachability(i);
+    const ip_addr_t* a = sntp_getserver(i);
+    n.hasAddress = a != nullptr && !ip_addr_isany(a);
+    n.address[0] = 0;
+    if (n.hasAddress && ipaddr_ntoa_r(a, n.address, sizeof n.address) == nullptr) n.address[0] = 0;
+  }
+  g_ntpSnapDone = g_ntpSnapWanted;
+}
+
+// Reads the servers' states in lwIP's thread and waits for them, 100 ms at
+// most (it only queues behind whatever lwIP is doing). Called from loop()
+// before an [ntp] line, while SNTP still runs (the machine stops it after
+// the event). False: not read (log without them).
+bool readNtpServers() {
+  const uint32_t want = g_ntpSnapWanted + 1;
+  g_ntpSnapWanted = want;
+  if (tcpip_callback(ntpSnapshotInLwip, nullptr) != ERR_OK) return false;
+  const uint32_t t0 = millis();
+  while (g_ntpSnapDone != want) {
+    if (millis() - t0 >= 100) return false;
+    delay(1);
+  }
+  return true;
+}
+
+// "via <server>" for the [ntp] UTC line: the one whose latest request was
+// answered, from the snapshot just read.
+const char* ntpAnsweredName(bool read) {
+  if (!read) return "(server not read)";
+  uint8_t reach[3];
+  for (uint8_t i = 0; i < 3; ++i) reach[i] = g_ntpSnap[i].reach;
+  const uint8_t a = tsync::answeredServer(reach, 3);
+  return a != 0 ? kNtpServers[a - 1] : "(server unknown)";
+}
+
+// The "[ntp] timeout" line's list: each server, its address if DNS gave one
+// in this attempt, and what it did. Built whole, so it is logged in one go.
+void ntpServersText(char* out, size_t size) {
+  size_t used = 0;
+  out[0] = 0;
+  for (uint8_t i = 0; i < 3 && used < size; ++i) {
+    const NtpServerSnap& n = g_ntpSnap[i];
+    const int w = snprintf(out + used, size - used, "%s%s%s%s: %s", i == 0 ? "" : "; ", kNtpServers[i],
+                           n.address[0] != 0 ? " " : "", n.address,
+                           tsync::ntpServerStateText(tsync::ntpServerState(n.hasAddress, n.reach)));
+    if (w < 0) break;
+    used += static_cast<size_t>(w);
+  }
 }
 
 void noteNtpServerInLwip(void*) { noteNtpServer(); }
@@ -536,15 +630,27 @@ void onTimeSync(struct timeval* tv) {
 
 // lwIP is not thread-safe here (no core locking in this build), so SNTP is
 // started and stopped from lwIP's own thread.
+// No restart with the names rotated when the first server is slow (audit of
+// bench round 4, fix P1 option 3; decided against in round 5): the firmware
+// can't see whether lwIP has sent its first request yet (sntp_init() waits a
+// random 0-5 s first, and there is no getter for it or for the server index),
+// so a restart after ~4 s would hit ~20% of attempts whose first server was
+// fine, and each restart draws a new 0-5 s delay. It would only pay off when
+// the first server is down, which the anycast-first order makes rare and the
+// [ntp] timeout line now shows. test/test_esp_glue models both.
 void sntpStartInLwip(void*) {
   if (sntp_enabled()) {
     noteNtpServer();  // a stop that never ran (its callback couldn't be queued)
     sntp_stop();
   }
   sntp_setoperatingmode(SNTP_OPMODE_POLL);
-  sntp_setservername(0, TSYNC_NTP_SERVER_1);
-  sntp_setservername(1, TSYNC_NTP_SERVER_2);
-  sntp_setservername(2, TSYNC_NTP_SERVER_3);
+  for (uint8_t i = 0; i < 3; ++i) {
+    // Forget the last attempt's DNS answers (sntp_stop() keeps them), so the
+    // timeout line shows this attempt's; this clears the name too, so set it
+    // after. lwIP's index of the server to ask stays where it was.
+    sntp_setserver(i, nullptr);
+    sntp_setservername(i, kNtpServers[i]);
+  }
   sntp_init();
 }
 
@@ -681,7 +787,8 @@ void rebuildPriorityList() {
 }
 
 // Builds the priority list: secrets.h's networks, then the portal's. Leaves
-// the radio in station mode (not transmitting) if there is one.
+// the radio in station mode (not transmitting) if there is one; setup()
+// switches it off on a trial boot.
 void loadNetworks() {
   g_prioCount = 0;
   if (!WiFi.mode(WIFI_STA)) LOG("[wifi] could not start the Wi-Fi driver\n");
@@ -919,13 +1026,20 @@ void EspSyncHal::onEvent(SyncEvent e) {
       break;
     case SyncEvent::NtpSynced: {
       g_syncNet = g_joinNet;
+      const bool read = readNtpServers();
       const UtcTime t = nowUtc();
-      LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u, Wi-Fi off\n", static_cast<long>(t.year), t.month, t.day,
-          t.hour, t.minute, t.second);
+      LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u via %s, Wi-Fi off\n", static_cast<long>(t.year), t.month,
+          t.day, t.hour, t.minute, t.second, ntpAnsweredName(read));
       break;
     }
     case SyncEvent::NtpTimeout:
-      LOG("[ntp] timeout\n");
+      if (readNtpServers()) {
+        char servers[400];
+        ntpServersText(servers, sizeof servers);
+        LOG("[ntp] timeout after %u s: %s\n", TSYNC_NTP_TIMEOUT_S, servers);
+      } else {
+        LOG("[ntp] timeout after %u s (the servers' state could not be read)\n", TSYNC_NTP_TIMEOUT_S);
+      }
       break;
     case SyncEvent::RetryScheduled:
       LOG("[wifi] failed, retry in %u s\n", TSYNC_RETRY_INTERVAL_S);
@@ -1096,6 +1210,7 @@ bool g_trialOver = false;         // the deadline passed and the rollback didn't
 uint32_t g_trialStartMs = 0;
 tsync::TrialSyncHold g_trialHold;  // the boot's sync attempt waits for the confirmation (trial_hold.h)
 bool g_bootConfirmed = false;     // this boot confirmed a freshly installed image (UINFO boot NEW)
+bool g_confirmWifiOff = false;    // ... and Wi-Fi was off (driver stopped) while it did
 bool g_bootRolledBack = false;    // an earlier update was rolled back (UINFO boot RB)
 volatile bool g_restartAfterReply = false;  // UAPPLY succeeded: restart once the OK is out
 
@@ -1133,7 +1248,7 @@ void trialPoll() {
   LOG("[ota] no link request within %u s of the update\n", static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S));
   if (esp_ota_check_rollback_is_possible()) {
     LOG("[ota] rolling back to the previous firmware\n");
-    delay(100);  // let the log line out
+    flushUsbLog();  // the restart would lose the line (round 4: it never came out)
     // Marks this slot invalid and restarts; returns only if that failed.
     const esp_err_t e = esp_ota_mark_app_invalid_rollback_and_reboot();
     LOG("[ota] rollback failed (%s): the previous firmware comes back at the next reset; a link request "
@@ -1304,9 +1419,8 @@ class EspLinkHost : public tsync::link::LinkHost {
     s.src = n.valid ? (n.fromPortal ? 'P' : 'S') : '-';
     s.rssi = n.valid ? n.rssi : 0;
     strlcpy(s.ssid, n.valid ? n.ssid : "", sizeof s.ssid);
-    static const char* const kServers[] = {TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3};
     const uint8_t srv = g_ntpServer;
-    s.ntp = (srv >= 1 && srv <= 3) ? kServers[srv - 1] : nullptr;
+    s.ntp = (srv >= 1 && srv <= 3) ? kNtpServers[srv - 1] : nullptr;
     s.pending = g_netsDirty;
   }
 
@@ -1415,12 +1529,14 @@ class EspLinkHost : public tsync::link::LinkHost {
   void requestSeen() override {
     g_trialHold.request(millis());  // a trial boot's sync attempt waits while the radio talks (trial_hold.h)
     if (!g_trial) return;
+    const bool wifiWasOff = WiFi.getMode() == WIFI_OFF;
     if (!confirmImage()) {
       LOG("[ota] trying again at the next request\n");
       return;
     }
     g_trialHold.confirmed(millis());
     g_bootConfirmed = true;
+    g_confirmWifiOff = wifiWasOff;
     LOG("[ota] the link works: new firmware %s confirmed\n", g_descOk ? g_desc.version : TSYNC_FW_VERSION_FULL);
   }
   const char* bootState() override { return g_bootConfirmed ? "NEW" : (g_bootRolledBack ? "RB" : "-"); }
@@ -2226,7 +2342,8 @@ bool syncHeld() {
           "later\n",
           static_cast<unsigned>(tsync::kTrialSyncHoldMs));
     } else {
-      LOG("[ota] confirmed with Wi-Fi off; the radio's follow-up answered (%lu ms): the sync attempt starts\n",
+      LOG("[ota] confirmed with Wi-Fi %s; the radio's follow-up answered (%lu ms): the sync attempt starts\n",
+          g_confirmWifiOff ? "off" : "on",
           static_cast<unsigned long>(g_trialHold.sinceConfirm(now)));
     }
   }
@@ -2363,6 +2480,15 @@ void setup() {
 
   loadNetworks();
   hookScanDoneEvent();  // the default event loop exists now: the boot's sync scan is timed too
+#if TSYNC_LUA_LINK
+  // A trial boot holds its sync attempt until the link confirms the image
+  // (trial_hold.h): Wi-Fi off now, so the confirmation's flash write runs
+  // with the driver stopped. Left in station mode by loadNetworks() (bench
+  // round 4), it was started but idle at 5 of 6 confirmations, and
+  // radioGuard() switched it off only after them ("radio on outside an
+  // attempt" on every trial boot); the attempt starts it again either way.
+  if (g_trial && WiFi.getMode() != WIFI_OFF) wifiOff();
+#endif
   if (g_prioCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
   g_sync.begin(g_prioCount > 0);
 }
@@ -2373,8 +2499,8 @@ void loop() {
   if (g_restartAfterReply && !linkOutputHeld()) {
     LinkSerial.flush();  // UAPPLY's OK first
     LOG("[ota] restarting into the new firmware\n");
-    wifiOff();   // off already (an update session keeps it off); belt and braces
-    delay(100);  // let the log line out
+    wifiOff();      // off already (an update session keeps it off); belt and braces
+    flushUsbLog();  // the line out before the restart
     esp_restart();
   }
   trialPoll();
