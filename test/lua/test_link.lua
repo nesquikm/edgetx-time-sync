@@ -520,7 +520,7 @@ do -- foreign id and noise ignored
   count("client")
 end
 
--- Audit G4 (bench round 4): framing-error junk on a real radio's port until the ESP32's pin switch
+-- Bench, 2026-12-13: framing-error junk on a real radio's port until the ESP32's pin switch
 -- (auto mode: NMEA at 9600 read at 115200, ~120 bytes per 50 ms), then LF LF and the reply (spec §1.1).
 -- The client takes the reply without a re-send; if the LFs were lost and the reply came glued to the
 -- junk, a re-send gets it. Either way the right reply, never TIMEOUT.

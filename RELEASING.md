@@ -6,8 +6,9 @@ build time.
 
 ## Cutting a release
 
-1. On `main`, bump `TSYNC_FW_VERSION` in [src/config.h](src/config.h) to the new `X.Y.Z` and merge it. CI must be
-   green on that commit.
+1. On `main`, bump `TSYNC_FW_VERSION` in [src/config.h](src/config.h) to the new `X.Y.Z`, give
+   [CHANGELOG.md](CHANGELOG.md) its `## X.Y.Z` section (the release notes link to it; packaging refuses a version
+   without one), and merge it. CI must be green on that commit.
 2. Tag that commit of `main` and push the tag:
 
    ```sh

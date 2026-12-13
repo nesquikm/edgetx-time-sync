@@ -327,7 +327,7 @@ function C.mem_guard()
   if kb > C.MEM_LIMIT_KB then error("memory guard: Lua heap over " .. C.MEM_LIMIT_KB // 1024 .. " MB", 0) end
 end
 
--- What a radio's LUA port may read before the ESP32's pin switch (audit of bench round 4, G4): in auto
+-- What a radio's LUA port may read before the ESP32's pin switch (bench, 2026-12-13): in auto
 -- mode (spec §1.1) the link's TX carries NMEA at 9600 until the first valid request, and the port runs at
 -- 115200. A 9600 bit lasts 12 bit-times at 115200, so each low run reads as 0x00 with a framing error
 -- (a break), if the UART delivers such bytes at all (the bench's Flipper drops them; an STM32 USART may

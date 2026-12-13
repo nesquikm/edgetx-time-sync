@@ -51,7 +51,6 @@ flashing included.
 
 ## 3. The wiring
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 ![One connector to an AUX port](wiring-one-connector.svg)
 
 ```
@@ -76,7 +75,6 @@ flashing included.
 - **Never plug USB into the ESP32 while it is wired to the radio:** its 5V pad is USB VBUS. Unplug it from the radio
   first ([electrical.md §1.6](electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 These four wires serve every port mode: **GPS** (the ESP32 sends NMEA on GPIO6 until the radio's Lua script talks to
 it) and **LUA** (the radio tool and the LUA-only route). GPIO21 also carries NMEA, for an
 [install with two connectors](install-tx16s-mk3.md#alternative-two-connectors).

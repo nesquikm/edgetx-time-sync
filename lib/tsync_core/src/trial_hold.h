@@ -3,7 +3,7 @@
 // After UAPPLY the new firmware boots "on trial" and the first link request
 // confirms it: an otadata flash write. Started at once, the boot's sync
 // attempt (Wi-Fi on, a 7-8 s blocking scan, then the join) put that request
-// behind the scan, so the confirmation landed in the join (bench round 3,
+// behind the scan, so the confirmation landed in the join (bench,
 // 2026-12-13): 3 of 4 such boots wrote flash while the join ran, the first
 // NTP after them was slow or failed, and once the reply to the confirming
 // request was dropped (the NMEA task, which hands the link's pin over, was
@@ -26,7 +26,7 @@
 // restart): the radio tool's update.lua sends its first HELLO 0.2 s after
 // UAPPLY's OK (it usually falls into the boot, and is lost or answered at
 // once) and then one every 1 s (its link timeout), so the second HELLO arrives
-// at ~1.2 s, the third at ~2.2 s (the update.lua of bench round 3 and before:
+// at ~1.2 s, the third at ~2.2 s (the update.lua used until 2026-12-13:
 // first at 1 s). The ESP32 restarts ~0.03 s after the OK (the reply's flush).
 // So 2 s from setup() covers the 0.2 s and the 1.2 s HELLO of the current tool
 // and the 1 s HELLO of the older one, with ~0.8 s to spare for a radio whose

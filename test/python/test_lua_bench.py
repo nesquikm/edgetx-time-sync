@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import importlib.util
 import os
+import pathlib
 import re
 import tempfile
 import unittest
@@ -53,7 +54,7 @@ class Images(unittest.TestCase):
             tool = os.path.join(d, "SCRIPTS", "TOOLS", "TimeSync")
             for f in ("link.lua", "update.lua", "lbench.lua", "lbench_cfg.lua", os.path.join("update", "fw.bin")):
                 self.assertTrue(os.path.exists(os.path.join(tool, f)), f)
-            cfg = open(os.path.join(tool, "lbench_cfg.lua")).read()
+            cfg = pathlib.Path(os.path.join(tool, "lbench_cfg.lua")).read_text()
             self.assertIn("cancel_at = 30,", cfg)
             self.assertIn("force = false,", cfg)
             self.assertIn("file = 'fw.bin',", cfg)
@@ -97,7 +98,7 @@ class Verdicts(unittest.TestCase):
 
 class Throughput(unittest.TestCase):
     def test_counts_from_ubegins_answer(self):
-        # round-lua's upgrade run: UBEGIN waited 12.4 s for v0.1.0's boot sync (ER BUSY); the bench
+        # a 2026-12-13 bench run's upgrade run: UBEGIN waited 12.4 s for v0.1.0's boot sync (ER BUSY); the bench
         # printed 4182 B/s over the whole span, the data phase itself ran at ~4423 B/s
         kv = {"t_start_ms": "1150", "t_data_start_ms": "13550", "t_data_end_ms": "228950"}
         rate, secs, wait = lb.throughput(kv, 952608)
@@ -203,7 +204,7 @@ class Screens(unittest.TestCase):
                 self.assertIn(st[0], ("wait", "sleep", "press", "key", "menu", "confirm"), name)
 
     def test_device_scenarios_need_no_emulator_fixture(self):
-        # Bench round 4 (audit P2): nets and scan wanted the emulator's SSIDs, so they could pass only there.
+        # Bench, 2026-12-13: nets and scan wanted the emulator's SSIDs, so they could pass only there.
         # Steps and "want" texts must hold on any ESP32; the fixture's names go in "emu_want".
         fixture = ("home", "cafe", "work", "hotspot", "neighbour-5G")
         for name, sc in lb.SCREENS.items():
@@ -239,11 +240,23 @@ class Screens(unittest.TestCase):
         self.assertIn("'Network: ' did not show", s.failed or "")
 
     def test_mono_status_waits_for_done(self):
-        # Audit P3: "Sync: done" within ~15 s failed after a port-open boot whose NTP was slow (c3, c5).
+        # Bench, 2026-12-13: "Sync: done" within ~15 s failed after a port-open boot whose NTP was slow.
         sc = lb.SCREENS["mono-status"]
         waits = {st[1]: st[2] for st in sc["steps"] if st[0] == "wait"}
-        self.assertGreaterEqual(waits.get("Sync: done", 0), 40)
+        self.assertGreaterEqual(waits.get("Sync: done", 0), 8 + 10 + 30)
         self.assertIn("Sync: done", sc["want"])
+
+    def test_color_sync_waits_for_done(self):
+        # Bench, 2026-12-13: the colour sync waited 15 s for "done" after "joining Wi-Fi" and failed on an NTP
+        # failover. It must cover a slow join (10 s) and the whole NTP timeout (30 s), like mono-status.
+        sc = lb.SCREENS["sync"]
+        waits = {st[1]: st[2] for st in sc["steps"] if st[0] == "wait"}
+        self.assertGreaterEqual(waits["Sync schedule: done"], 10 + 30 + 2)
+        self.assertEqual(waits["Sync schedule: done"], lb.SYNC_DONE_AFTER_JOIN_S)
+        self.assertEqual(waits["Sync schedule: done"], 45)
+        mono = {st[1]: st[2] for st in lb.SCREENS["mono-status"]["steps"] if st[0] == "wait"}
+        self.assertEqual(mono["Sync: done"], lb.SYNC_DONE_AFTER_START_S)
+        self.assertGreater(mono["Sync: done"], waits["Sync schedule: done"])  # it also waits out the scan
 
     def test_wire_log(self):
         import io
@@ -267,7 +280,7 @@ class Screens(unittest.TestCase):
             tool = os.path.join(d, "SCRIPTS", "TOOLS", "TimeSync")
             for f in ("main.lua", "color.lua", "mono.lua", "monostat.lua", "link.lua", "selftest.lua"):
                 self.assertTrue(os.path.exists(os.path.join(tool, f)), f)
-            self.assertIn("mode: LUA", open(os.path.join(d, "RADIO", "radio.yml")).read())
+            self.assertIn("mode: LUA", pathlib.Path(os.path.join(d, "RADIO", "radio.yml")).read_text())
 
     def test_emu_sync_args(self):
         import argparse

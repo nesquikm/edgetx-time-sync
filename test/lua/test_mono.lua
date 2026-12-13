@@ -124,7 +124,7 @@ local function world(o)
     end
   end
   W.deliver = deliver
-  -- E.junk(i): auto mode on a real radio (audit G4): until the first valid request the ESP32's TX
+  -- E.junk(i): auto mode on a real radio (bench, 2026-12-13): until the first valid request the ESP32's TX
   -- carries NMEA at 9600, which the radio's 115200 port may take in as framing-error junk, a tick's
   -- worth each call; the pin switches 0.3 s after that request, and the first reply after the
   -- switch comes behind LF LF (spec §1.1).
@@ -785,14 +785,14 @@ do -- a hold-up right after a paced reply's first piece: one "+24", kept until t
   count("timeouts")
 end
 
--- Bench round 4, c2: a request into a hold-up, its polite copy, and then the backlog's reply arrives
--- damaged (an RX overrun), and the RXWIN that follows too. Since d292c78 the copy counted as a try, so
--- the second damaged reception used the last one: "No answer from the ESP32: check the wiring", 0.6 s
--- before the next request worked. Round 5: the copy is not a try (spec §6.2).
+-- Bench, 2026-12-13: a request into a hold-up, its polite copy, and then the backlog's reply arrives
+-- damaged (an RX overrun), and the RXWIN that follows too. While the copy counted as a try, the second
+-- damaged reception used the last one: "No answer from the ESP32: check the wiring", 0.6 s before the
+-- next request worked. Since 2026-12-13 the copy is not a try (spec §6.2).
 local function silence_then_garbled(garbled)
   local W = world({ yml = yml() })
   W.start() W.open(1)
-  check(W.wait("Network home"), "c2: status up")
+  check(W.wait("Network home"), "copy then damage: status up")
   W.tick(10)
   W.E.deaf_until, W.E.garble = W.t + 400, garbled -- the next STATUS goes into 4 s of silence
   local t0, sends, noanswer, garbled_msg = W.t, 0, false, false
@@ -809,12 +809,12 @@ end
 do
   for _, n in ipairs({ 1, 2 }) do
     local W, noanswer, _, garbled_msg = silence_then_garbled(n)
-    check(not noanswer, "c2, " .. n .. " damaged after the copy: never 'No answer'")
+    check(not noanswer, "copy then damage, " .. n .. " damaged after the copy: never 'No answer'")
     -- (the page's next request clears an error, so the end screen alone can't tell: watched throughout)
-    check(not garbled_msg, "c2, " .. n .. " damaged after the copy: never 'Garbled' (a try left)")
-    check(W.wait("Network home", 200) and not has(W.text(), "Garbled"), "c2, " .. n .. " damaged: status read: " .. W.text())
+    check(not garbled_msg, "copy then damage, " .. n .. " damaged after the copy: never 'Garbled' (a try left)")
+    check(W.wait("Network home", 200) and not has(W.text(), "Garbled"), "copy then damage, " .. n .. " damaged: status read: " .. W.text())
     local unheard = W.E.unheard or 0
-    eq(unheard, 2, "c2, " .. n .. " damaged: the request and one copy went into the silence")
+    eq(unheard, 2, "copy then damage, " .. n .. " damaged: the request and one copy went into the silence")
   end
   count("timeouts")
 end
@@ -881,7 +881,7 @@ do -- PORTAL OPEN whose OK never arrived (executed, its reply lost): the silence
   count("portal")
 end
 
--- Audit G4: a real radio, the ESP32 in auto mode, the tool opened while NMEA still runs on the link's
+-- Bench, 2026-12-13: a real radio, the ESP32 in auto mode, the tool opened while NMEA still runs on the link's
 -- pin: framing-error junk fills the 31-byte ring until 0.3 s after the first valid request, and may
 -- overrun the first reply. The tool must get there (a retry at most), never with "No answer" or a
 -- message about the wiring; and the same for a request sent right into the junk (Test clock: TIME).
@@ -1038,6 +1038,7 @@ do -- the portal
   eq(#W.E.log, 0, "portal: nothing sent before ENTER")
   W.key(EVT.ENTER)
   check(W.wait("Portal open"), "portal: opened")
+  check(has(W.text(), "TimeSync-Setup") and has(W.text(), "TX16S-TimeSync"), "portal: both access point names: " .. W.text())
   check(has(table.concat(W.E.log, ","), "PORTAL OPEN"), "portal: PORTAL OPEN")
   W.menu() W.open(1)
   check(W.wait("setup portal is open"), "portal: then every request: ER PORTAL, explained")

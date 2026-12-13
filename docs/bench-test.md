@@ -14,11 +14,13 @@ second adapter for one of them.
 **(a) USB log.** Plug the ESP32 into the computer and open its USB serial port at 115200 (e.g.
 `pio device monitor`). Expected: `[tsync] mode NMEA, TX pin 21`, `[tsync] Lua link on UART0: RX 20, TX 6, 115200
 baud`, the networks in priority order, the scan, then `[ntp] UTC <date time> via <server>, Wi-Fi off` (the NTP
-server that answered; `time.cloudflare.com` first, [why](lua-link.md#5-firmware-behaviour)). An `[ntp] timeout
-after 30 s: …` line lists each server with its address, if DNS gave one, and `asked, no answer` or `no address`.
+server that answered; usually `time.cloudflare.com`, [how it asks](lua-link.md#5-firmware-behaviour)). If that
+wasn't the first request's quick answer, an `[ntp] answered after N ms: …` line follows with each server, its address
+if DNS gave one, and what it did (`answered`, `asked, no answer (N requests)`, `no address (…)`); an `[ntp] timeout
+after 30 s: …` line has the same list.
 No passwords appear in it.
 Don't time anything from the log's arrival times: the USB port is not a clock. The firmware writes it without ever
-waiting (so it can't hold up the NMEA stream), and up to bench round 1 (2026-12-13) a line could even stick in the
+waiting (so it can't hold up the NMEA stream), and until 2026-12-13 a line could even stick in the
 ESP32 until the next one was written, minutes later; the firmware now re-arms the port every 50 ms, so a line comes
 within about that. Durations worth knowing are in the lines themselves (`flash write: N ms`, `scan done after N ms`).
 
@@ -32,7 +34,6 @@ python3 tools/check_nmea.py /dev/cu.usbmodemflip_XXXX1    # any 3.3 V USB-UART a
 # and warns if A comes before any V (start it before powering the ESP32, so it sees V first)
 ```
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 The one-connector cable sends NMEA on **GPIO6** too, until the first link request: run (b) once more with the
 Flipper's pin 14 on GPIO6's resistor instead of GPIO21, with nothing sending to GPIO20.
 
@@ -148,7 +149,7 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   Both bridges report the **data phase** from `UBEGIN`'s answer (`t_data_start_ms`) to the last chunk, and the wait
   before it apart (`after N s waiting for UBEGIN` / `begin phase N s`: `ER BUSY` while a sync runs, a start that got
   no reply), so the B/s is the transfer's own rate and can be held against the tool's progress display. Before
-  2026-12-13 it counted from `t_start_ms` (the transfer made), and round-lua's `upgrade` printed 4182 B/s for a data
+  2026-12-13 it counted from `t_start_ms` (the transfer made), and a 2026-12-13 bench run's `upgrade` printed 4182 B/s for a data
   phase that ran at ~4423 B/s after 12.4 s of `ER BUSY`. `line_bytes` (the bridges print *line bytes*; *bytes
   written* before) is what went on the wire, UDATA lines and all, not what was written to flash. Every change of the
   tool's note is logged (`note: ...`, counted in `notes`): the first `BUSY` retry, a `UBEGIN` that got no reply. A
@@ -168,24 +169,26 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   ```sh
   LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py screens /dev/cu.usbserial-XXXX --wire wire.log
   # one at a time: --screen status (sync, nets, scan, test, mono-status, mono-sync, mono-clock)
-  python3 tools/lua_bench.py screens --emu --scan-ms 7800 --join-hold-ms 380   # round 3's longest silence
+  python3 tools/lua_bench.py screens --emu --scan-ms 7800 --join-hold-ms 380   # the bench's longest silence
   ```
 
   `--wire LOG` appends every byte the tool's side read (`<`) and wrote (`>`) to LOG, with the computer's clock
   (seconds since 1970, so it lines up with a timestamped USB log) and a `# scenario <name>` line before each run:
-  what tells two replies in one burst from one damaged reply (bench round 4's c2 had none, and stayed unexplained).
+  what tells two replies in one burst from one damaged reply (one such case on 2026-12-13 had none, and stayed unexplained).
 
   `status` (idle: the rows fill in), `sync` (*Sync now*: *Sync attempt starting…* shows during the 7-8 s silence,
-  then *joining Wi-Fi*, then *done*; never *No answer*), `nets` (the saved list: *Networks (tried top first)* and an
+  then *joining Wi-Fi*, then *done* within 45 s of it; never *No answer*), `nets` (the saved list: *Networks (tried top first)* and an
   entry `1. …`), `scan` (*Add from scan*: `SCAN` runs, the list comes, *Choose a network* picks the second one into
   *Add a network*, its name filled in as *Network: …*, never the typed-name field; nothing is saved), `test` (the Test page through a whole sync), `mono-status` (Status, waiting
-  up to 40 s for *Sync: done*: opened right after the port-open boot it reads `STATUS` through the boot's sync
+  up to 53 s for *Sync: done*: opened right after the port-open boot it reads `STATUS` through the boot's sync
   attempt), `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and `mono-clock` (*Test clock*). The mono
   scenarios also fail on *Garbled reply*. `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on
   for ~10 s); nothing else changes it. Every scenario's steps and texts hold on any ESP32 with a saved network in
   range; with `--emu` they also check the emulator's own names (`1. home`, the scan's `neighbour-5G`, *Network:
-  cafe*). Before 2026-12-13 (bench round 4), `nets` and `scan` wanted those names on a device too, so they could
-  pass only on the emulator, and `mono-status` gave *Sync: done* ~15 s, so a boot whose NTP took longer failed it.
+  cafe*). Before 2026-12-13, `nets` and `scan` wanted those names on a device too, so they could
+  pass only on the emulator, and `mono-status` and `sync` gave *done* ~15 s, so a sync whose NTP took longer failed
+  them. The waits now come from the firmware's limits (a join up to 10 s, NTP up to 30 s, a `STATUS` poll, plus the
+  scan for `mono-status`; `tools/lua_bench.py`), so they fail only on an attempt that failed.
   `--emu` gives the emulator two saved networks (`home`, `cafe`) and its sync model: a sync attempt blocks its loop
   for `--scan-ms` (7000) + `--join-hold-ms` (350) while bytes queue, `SCAN` takes `--link-scan-ms` (7000) and finds
   six networks.
@@ -209,7 +212,7 @@ pseudo-terminal to use as the port; `python3 tools/lua_bench.py run --emu` runs 
 synthetic images. Its sync model (`--nets home --boot-sync 1`: an attempt at every boot, blocking the loop for
 `--scan-ms` + `--join-hold-ms`) shows the trial boot's hold (§7.4 of [lua-link.md](lua-link.md)): `run --emu
 --scenario normal --nets home --boot-sync 1 --boot-ms 300` logs `[ota] … confirmed (Wi-Fi off)` before `[wifi]
-attempt 1/2`, and `--hold 0` (the firmware before round 4) the confirmation during the attempt. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
+attempt 1/2`, and `--hold 0` (the firmware before 2026-12-13) the confirmation during the attempt. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
 
 What the bridges do **not** reproduce: the radio's CPU (a `run()` of the transfer takes ~0.2 ms, at most
 ~1.5 ms, in the EdgeTX debug build on a computer; on an STM32 it is slower, and a GUI loop slower than 50 ms slows
@@ -226,7 +229,8 @@ the radio itself still has to show the same in (d) or on the bench with the radi
 
 **(g) PASS list.** Install only when all of these hold:
 
-- [ ] (a) USB log: `[ntp] UTC … via <server>, Wi-Fi off` with the right UTC time; no password in the log.
+- [ ] (a) USB log: `[ntp] UTC … via <server>, Wi-Fi off` with the right UTC time, normally within a second or two
+      of `asking NTP` (no `[ntp] answered after` line); no password in the log.
 - [ ] (b) `check_nmea.py` exits 0: status V first, then A with the computer's UTC (±5 s), no gap over 200 ms.
 - [ ] (c) `lua_link.py` `hello` shows the firmware version; `status` shows `synced`; `list` matches the USB log's
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash

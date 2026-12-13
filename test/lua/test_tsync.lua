@@ -564,7 +564,7 @@ do -- the first reply after the ESP32's pin switch: LF, LF, reply; NMEA noise be
   count("noise")
 end
 
--- Audit G4 (bench round 4): a real radio, the ESP32 in auto mode. Until its first valid request the link's
+-- Bench, 2026-12-13: a real radio, the ESP32 in auto mode. Until its first valid request the link's
 -- pin carries NMEA at 9600, which the 115200 port may read as framing-error junk (~120 bytes per 50 ms),
 -- before and after the script's request, until the pin switches 0.3 s after it; then LF LF and the reply.
 -- On a monochrome radio (32-byte ring) the junk overruns the ring and may cut the first reply: the one

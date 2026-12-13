@@ -1,0 +1,77 @@
+# Changelog
+
+What changed between releases. Every release's files and how to install them are on its
+[release page](https://github.com/nesquikm/edgetx-time-sync/releases).
+
+## 0.2.0
+
+Changes since v0.1.0 (2026-12-13). Firmware, radio scripts and documentation; tested on the bench (ESP32-C3 on USB,
+a Flipper Zero as the radio's port, an ESP32 emulator, EdgeTX v2.12.6's own simulator builds), not yet in a radio.
+
+**Update both**: the firmware (over USB, or from a colour radio with the tool) and the radio's scripts (the zip).
+The new tool works with v0.1.0 firmware and says what that firmware can't do; `tsync.lua` and the monochrome tool
+need this firmware.
+
+### Radios and routes
+
+- **Not just the TX16S MK3 any more.** The project is now *edgetx-time-sync*, and the docs cover every EdgeTX radio:
+  [radios.md](docs/radios.md) says which route works where, where the port is and how to power the ESP32;
+  [install.md](docs/install.md) is the general install, [install-tx16s-mk3.md](docs/install-tx16s-mk3.md) the
+  worked example.
+- **The LUA-only route**, for radios with no GPS mode (Boxer, Pocket, Zorro, GX12, TX12 MK2 and others): a background
+  script, `SCRIPTS/FUNCTIONS/tsync.lua`, asks the ESP32 for the time over an AUX port in LUA mode and sets the radio's
+  clock through a *Date* sensor ([lua-only-route.md](docs/lua-only-route.md)).
+- **One connector serves both AUX routes (auto mode).** The ESP32 sends NMEA on its link pin (GPIO6) from power-up
+  until a Lua script talks to it, answers the script from then on, and goes back to NMEA 90 s after the last request
+  (`TSYNC_LINK_AUTO_HOLD_S`). The same 4 wires work with the port in GPS or LUA mode.
+- **TX16S MK3: one connector on UART5 (AUX1), no diode**, is now the recommended install; USART3 (AUX2) is only the
+  second connector of the two-connector alternative (it disappears in Bluetooth builds).
+
+### Firmware
+
+- **New link commands:** `TIME` (the ESP32's clock, read as the reply goes out, for `tsync.lua` and the tool's clock
+  test) and
+  `RXWIN` (replies paced in pieces for radios whose serial receive buffer holds 31 bytes) (§4 of
+  [lua-link.md](docs/lua-link.md)).
+- **Its own NTP client.** All three servers are looked up at once and asked 1.5 s apart, each again every 2 s, and
+  the first valid reply sets the clock (corrected for the round trip). lwIP's SNTP client, used before, waited a
+  random 0–5 s and then 15 s per server: one lost reply cost 15 s, two the whole 30 s attempt. Server order:
+  `time.cloudflare.com`, `time.google.com`, `pool.ntp.org` (`pool.ntp.org` was first). `STATUS` names the server that
+  answered, and the USB log says what each server did when an answer was slow or none came.
+- **The Wi-Fi setup access point is now `TimeSync-Setup`** (v0.1.0: `TX16S-TimeSync`).
+- **Firmware updates over the link:** a new firmware's first boot waits for the radio's confirming request before
+  it starts Wi-Fi (2 s at most), with Wi-Fi off, so the confirmation's flash write never meets a join; the tool's
+  first `HELLO` after the restart goes 0.2 s after `UAPPLY`'s `OK`. The USB log line says whether Wi-Fi was off.
+- **Link robustness:** a reply whose pin hand-over is slow is held, not dropped; a backlog of identical requests
+  queued during a silence (a sync attempt's scan, ~7 s) gets one reply; link scans may take up to 12 s (the Arduino
+  core's 6 s limit reported every scan on the bench as failed).
+- **DIAG wording:** a join whose handshake timed out (Wi-Fi driver reasons 15 and 204) now reads "didn't finish the
+  login in time: weak signal, or a wrong password?" in the tool and "handshake timed out" in the USB log; only a
+  refused handshake (14, 23, 202) says "wrong password?" (before, all five did).
+- **The NMEA task runs above the Wi-Fi task** (priority 24, was 3), so a join can't hold the stream off long enough
+  for EdgeTX to switch its GPS baud rate; the USB log reports each attempt's longest NMEA pause.
+- The USB log no longer leaves a line stuck in the ESP32 until the next one.
+
+### Radio tool
+
+- **Monochrome radios get a tool too** (`mono.lua` and its pages): status, sync now, the clock test, networks,
+  the setup portal and a setup check. Firmware updates stay on colour radios.
+- **Colour screens of every size**, not just 800 × 480, and AUX ports other than AUX2.
+- **Patience:** a request without a reply counts as "busy" for 15 s before the tool says *No answer*; the copy it
+  re-sends into a silence is not one of its 3 tries; a reply that arrives damaged three times says *Garbled reply*,
+  not *No answer*.
+- *Test* and *What to check* cover the LUA-only route (the Global Function, the *Date* sensor, *Adjust RTC*) and say
+  when the firmware is too old for it.
+
+### Tools and tests
+
+- `tools/lua_bench.py` runs the radio's real Lua tool and update against an ESP32 or `test/hw/esp32_emu.cpp`;
+  `test/edgetx/` runs `tsync.lua` and the update inside EdgeTX's own test build.
+- `tools/lua_link.py` speaks `TIME` and `RXWIN`, and counts its re-sends the way the radio tool does.
+- Releases list their changes here: `tools/package_release.sh` refuses a version without a section in this file.
+
+## 0.1.0
+
+The first release (2026-12-13), as *tx16s-mk3-time-sync*: the GPS port route for the RadioMaster TX16S MK3 (NMEA on
+UART5/AUX1, the optional Lua link on AUX2), the experimental CRSF bay route, the Wi-Fi setup portal
+(`TX16S-TimeSync`), the colour radio tool and firmware updates from the radio over the Lua link.

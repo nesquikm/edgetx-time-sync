@@ -45,6 +45,7 @@ import argparse
 import fcntl
 import hashlib
 import os
+import pathlib
 import select
 import shutil
 import subprocess
@@ -478,7 +479,16 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
 #   ("menu", n) / ("confirm",)  answer the open lvgl.menu / lvgl.confirm      ("sleep", s)  let it run
 # and checks over the whole run: "want" texts that must have shown at some point, "never" texts that must not.
 # Steps and "want" texts hold on any ESP32; "emu_want" texts (the emulator's own networks and scan) are checked
-# only with --emu (bench round 4: nets and scan wanted the fixture's SSIDs, so they could pass only there).
+# only with --emu (bench, 2026-12-13: nets and scan wanted the fixture's SSIDs, so they could pass only there).
+#
+# How long a sync may take to show "done", from the firmware's limits (src/config.h): once the screen says
+# "joining Wi-Fi", the join takes up to TSYNC_WIFI_JOIN_TIMEOUT_S (10 s; 1-2 s normally), NTP up to
+# TSYNC_NTP_TIMEOUT_S (30 s; a few seconds normally), and the next STATUS poll up to ~2 s (STATUS_EVERY): 42 s, 45
+# with margin. So a sync wait fails only on an attempt that failed (it is then retried 30 s later, which is not
+# waited for). Before the join shows, the boot's sync attempt also runs its scan (up to ~8 s): 53 s from its start.
+# (Before 2026-12-14 the colour sync waited 15 s and failed on any NTP that needed lwIP's 15 s failover.)
+SYNC_DONE_AFTER_JOIN_S = 10 + 30 + 2 + 3
+SYNC_DONE_AFTER_START_S = 8 + SYNC_DONE_AFTER_JOIN_S
 SILENCE_TEXT = {"color": "Sync attempt starting", "mono": "doesn't answer while it scans"}
 NO_ANSWER = {"color": "No answer from the ESP32", "mono": "stopped answering"}
 SCREENS = {
@@ -488,7 +498,7 @@ SCREENS = {
     "sync": dict(kind="color", desc="Sync now: the silence while the attempt starts reads as one, never as no answer",
                  steps=[("wait", "Clock: synced", 15), ("press", "Sync now"), ("wait", "Sync started", 5),
                         ("wait", SILENCE_TEXT["color"], 6), ("wait", "Sync schedule: joining Wi-Fi", 15),
-                        ("wait", "Sync schedule: done", 15), ("sleep", 3)],
+                        ("wait", "Sync schedule: done", SYNC_DONE_AFTER_JOIN_S), ("sleep", 3)],
                  want=[SILENCE_TEXT["color"], "Sync schedule: joining Wi-Fi"], never=[NO_ANSWER["color"]]),
     "nets": dict(kind="color", desc="Networks: the saved list",
                  steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
@@ -510,14 +520,13 @@ SCREENS = {
                         ("sleep", 2)],
                  want=["ESP32 clock (UTC)", "Difference", "doesn't answer while it scans"],
                  never=[NO_ANSWER["color"], "The ESP32 doesn't answer: see What to check", "stopped answering"]),
-    # "Sync: done" waited for up to 40 s: opened right after a port-open boot, the page reads STATUS through the
-    # boot's sync attempt (its silence, the join, NTP), which is what this scenario is for; round 4 waited 10 s
-    # for "Sync: " and 5 s more, and failed twice (c3, c5) on a boot whose NTP took longer. 40 s: the boot
-    # (~3.4 s), the scan (<= ~8 s), the join, and NTP well past its 0-5 s start delay; a FAIL here is an NTP slower
-    # than ~25 s (the firmware's P1 acceptance wants <= 6 s), and the USB log's [ntp] line says which server.
+    # Opened right after a port-open boot, the page reads STATUS through the boot's sync attempt (its silence, the
+    # scan, the join, NTP), which is what this scenario is for; on 2026-12-13 it waited 10 s for "Sync: " and 5 s
+    # more, and failed twice on a boot whose NTP took longer. "Sync: " shows before the scan, so the wait is
+    # SYNC_DONE_AFTER_START_S (above); a FAIL here is a failed attempt, and the USB log's [ntp] line says why.
     "mono-status": dict(kind="mono", desc="mono Status (31-byte ring, RXWIN 24 pieces), through a boot's sync",
                         steps=[("wait", "TimeSync", 3), ("key", "ENTER"), ("wait", "Sync: ", 10),
-                               ("wait", "Sync: done", 40), ("sleep", 3)],
+                               ("wait", "Sync: done", SYNC_DONE_AFTER_START_S), ("sleep", 3)],
                         want=["Firmware ", "Sync: done"], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
     "mono-sync": dict(kind="mono", desc="mono Sync now (31-byte ring): waits through the silence",
                       steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "NEXT"), ("key", "ENTER"),
@@ -712,7 +721,7 @@ def emu_sync_args(a):
 def add_emu_sync_opts(p):
     p.add_argument("--nets", help="emulator: SSIDs on its portal list (comma-separated)")
     p.add_argument("--boot-sync", type=int, choices=[0, 1], help="emulator: a sync attempt at every boot")
-    p.add_argument("--scan-ms", type=int, help="emulator: an attempt's blocking scan (7000; round 3: 6800-7800)")
+    p.add_argument("--scan-ms", type=int, help="emulator: an attempt's blocking scan (7000; bench, 2026-12-13: 6800-7800)")
     p.add_argument("--join-hold-ms", type=int, help="emulator: the join's start, loop blocked (350)")
     p.add_argument("--join-ms", type=int, help="emulator: CONNECT after the scan (1500)")
     p.add_argument("--ntp-ms", type=int, help="emulator: NTP (500)")
@@ -856,15 +865,15 @@ def main(argv=None):
         new_img = make_image("0.3.0+emu", size=a.size, seed=3)
         old_img = make_image("0.1.9+emu", size=a.size, seed=2)
         if a.image:
-            new_img = open(a.image, "rb").read()
+            new_img = pathlib.Path(a.image).read_bytes()
         emu, port = start_emu(a, os.path.join(a.work, "emu.log"))
         print("emulator on %s (log: %s)" % (port, os.path.join(a.work, "emu.log")))
     else:
         if not a.port or not a.image:
             raise SystemExit("run needs a serial port and --image (or --emu)")
         port = a.port
-        new_img = open(a.image, "rb").read()
-        old_img = open(a.old_image, "rb").read() if a.old_image else new_img
+        new_img = pathlib.Path(a.image).read_bytes()
+        old_img = pathlib.Path(a.old_image).read_bytes() if a.old_image else new_img
     for img in (new_img, old_img):
         if image_desc(img) is None:
             raise SystemExit("not a TimeSync app image (no descriptor at offset 288)")

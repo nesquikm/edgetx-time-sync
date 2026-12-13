@@ -7,7 +7,7 @@ Updates from the radio's SD card: [radio-tools.md](radio-tools.md#updating-the-f
 
 [GitHub Releases](https://github.com/nesquikm/edgetx-time-sync/releases) has every tagged version, built by CI from the tagged commit (never on someone's
 own machine). ⚠️ They are **pre-releases, untested on hardware** (see the [project status](../README.md)); please report
-results. The tool and the USB log show such a build's version with its commit, e.g. `0.1.0+1a2b3c4`. Builds of
+results. The tool and the USB log show such a build's version with its commit, e.g. `0.2.0+1a2b3c4`. Builds of
 every push to `main` are only in the CI run's artifacts; only tagged releases are published.
 
 | File | Use it for |
@@ -50,7 +50,7 @@ run into an open connector).
 
 ```sh
 git clone https://github.com/nesquikm/edgetx-time-sync && cd edgetx-time-sync
-pip install platformio            # or use the VS Code PlatformIO extension
+pip install "platformio==6.2.0"  # the version CI uses; or the VS Code PlatformIO extension
 pio test -e native                # unit tests, run on your computer
 pio run -e xiao_esp32c3 -t upload        # Seeed XIAO ESP32C3
 pio run -e supermini_esp32c3 -t upload   # ESP32-C3 SuperMini
@@ -72,7 +72,7 @@ networks, portal password) alone.
    `src/` or `lib/`, or if the firmware was built with credentials some other way (e.g. a `TSYNC_PORTAL_PASSWORD`
    `-D` flag), because the image would then contain them in plain text; move the file away first, or pass
    `--allow-secrets` for an image that only you will flash (`tools/merge_bin.sh --allow-secrets <env>`, which writes
-   `merged-<env>-PRIVATE.bin` and `update-<env>-PRIVATE.bin`). The CI artifact only holds the NMEA builds
+   `merged-<env>-PRIVATE.bin`, `update-<env>-PRIVATE.bin` and `firmware-<env>-PRIVATE.bin`). The CI artifact only holds the NMEA builds
    (`xiao_esp32c3`, `supermini_esp32c3`); a [release](#download-a-release) has merged and update images for all four.
    For the [CRSF route](crsf-bay.md), take a release's images or build them yourself:
    `tools/merge_bin.sh xiao_esp32c3_crsf` or `tools/merge_bin.sh supermini_esp32c3_crsf` (it also writes a
@@ -103,14 +103,18 @@ All in [`src/config.h`](../src/config.h), overridable with `-D` flags in `platfo
 | `TSYNC_NMEA_PERIOD_MS` | 100 | Sentence pair interval. The line must never be silent for ~200 ms ([why](../README.md#what-the-edgetx-source-taught-us)); a pair takes ~82 ms |
 | `TSYNC_TX_PIN` | 21 | NMEA output pin of the two-connector install (and the CRSF builds' bay pin) |
 | `TSYNC_LED_PIN` | 8 on SuperMini, none on XIAO | Status LED (the XIAO has no user LED) |
-| `TSYNC_NTP_SERVER_1..3` | time.cloudflare.com, time.google.com, pool.ntp.org | NTP servers, asked one at a time in this order, 15 s each ([why this order](lua-link.md#5-firmware-behaviour); pool.ntp.org was first before 2026-12-13) |
+| `TSYNC_NTP_SERVER_1..3` | time.cloudflare.com, time.google.com, pool.ntp.org | NTP servers, all looked up at once; the first asked at once, the second 1.5 s and the third 3 s later, each again every 2 s until one answers ([how](lua-link.md#5-firmware-behaviour); pool.ntp.org was first before 2026-12-13) |
+| `TSYNC_NTP_TIMEOUT_S` | 30 | How long a connected attempt waits for an NTP answer (10..120) |
 | `TSYNC_WIFI_JOIN_TIMEOUT_S` / `TSYNC_WIFI_CONNECT_TIMEOUT_S` | 10 / 30 | Time to join one network, and all networks of one attempt together (after the scan) |
 | `TSYNC_WIFI_MIN_RSSI` | −85 | Networks heard weaker than this (dBm) are skipped; −127 = no limit. With the TX power cap, the access point hears us ~11 dB weaker than we hear it |
+| `TSYNC_PORTAL_TIMEOUT_S` | 300 | The setup portal closes this long after the last page load, and at the latest twice this long after it opened (10..3600) |
+| `TSYNC_PORTAL_POWER_CYCLES` | 3 | Quick power-ups in a row that open the setup portal ([how](wifi-setup.md#opening-the-portal)) |
 | `TSYNC_PORTAL_PASSWORD` | (set in the portal) | WPA2 password for the portal, 8–63 characters, compiled in. Without it, the first portal session sets one |
 | `TSYNC_BOOT_WIPE_HOLD_MS` | 10000 | How long BOOT must be held for the portal-password reset |
 | `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The Lua link (the radio tools and the LUA-only route). 0 compiles it out (such an image is marked `NOLINK`, and the radio won't install it over the link: it would lose the link) |
+| `TSYNC_LINK_AUTO_NMEA` / `TSYNC_LINK_AUTO_HOLD_S` | 1 (0 in CRSF builds) / 90 | One-connector auto mode: the link's TX pin (GPIO6) carries NMEA from power-up until a valid link request, and again after this many seconds without one (66..3600) ([details](lua-link.md#11-auto-mode-nmea-on-the-links-tx-pin-until-a-link-client-talks)) |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical.md §1.9](electrical.md#19-pins-on-the-esp32) explains the choice) |
-| `TSYNC_FW_VERSION` | "0.1.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
+| `TSYNC_FW_VERSION` | "0.2.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick

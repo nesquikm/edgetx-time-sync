@@ -58,7 +58,6 @@ several radios. Check your radio's notes.
 
 ## The routes
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 | | **GPS port** | **LUA-only** | **CRSF bay** (experimental) |
 |---|---|---|---|
 | How | The ESP32 streams NMEA into an AUX port in **GPS** mode | A background Lua script asks the ESP32 for the time over an AUX port in **LUA** mode | The ESP32 sits in the external module bay and sends a CRSF GPS-time frame |
@@ -76,6 +75,10 @@ syncs in every model, nothing else to set up) or to **LUA** (the radio tool, set
 route). Radios with two AUX ports can also use [two connectors](docs/install-tx16s-mk3.md#alternative-two-connectors):
 NMEA on one, the Lua link on the other.
 
+**RadioMaster TX16S MK3:** one connector on **UART5 (AUX1)**, no diode (AUX1's *Port power* stays on). Prefer UART5
+over USART3: AUX2 disappears in Bluetooth and `KCX_BTAUDIO` firmware builds. Step by step:
+[install-tx16s-mk3.md](docs/install-tx16s-mk3.md).
+
 ## Quick start
 
 1. **Look up your radio** in [radios.md](docs/radios.md): the route, the port, and how to power the ESP32.
@@ -88,13 +91,13 @@ NMEA on one, the Lua link on the other.
    networks. Add your phone's hotspot too. Details: [wifi-setup.md](docs/wifi-setup.md).
 5. **Bench test** it on USB with a 3.3 V USB-UART adapter or a Flipper Zero ([below](#bench-test-before-installing-flipper-zero)).
 6. **Wire and install** it: [install.md](docs/install.md) for any radio, [install-tx16s-mk3.md](docs/install-tx16s-mk3.md)
-   for the worked example, [crsf-bay.md](docs/crsf-bay.md) for the bay. **Measure every pin first.**
+   for the worked example (TX16S MK3: one connector on UART5/AUX1, no diode), [crsf-bay.md](docs/crsf-bay.md) for
+   the bay. **Measure every pin first.**
 7. **Radio settings**: *Adjust RTC* **ON** and your *Time zone* (SYS → Radio Settings → GPS on colour radios, the
    GPS section of the radio setup page on monochrome ones), and the port's mode (SYS → Hardware). The LUA-only route also needs its script and a sensor per model.
 8. **Test**: set the radio clock 1 minute wrong, reboot the radio, and wait 2–3 minutes. Or use the radio tool's
    *Test*.
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 ![One connector to an AUX port](docs/wiring-one-connector.svg)
 
 ## Bill of materials
@@ -135,7 +138,6 @@ Test everything on the desk first: the ESP32 on its own USB, and a **Flipper Zer
 
 All at tag v2.12.6:
 
-<!-- PENDING: firmware TIME command and RXWIN reply chunking (the 32-byte row) -->
 | Behaviour | Consequence for this design | Source |
 |---|---|---|
 | The GPS port exists only on targets that compile `INTERNAL_GPS`: 11 radios | Radios without it use the LUA-only or the CRSF route | [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp) lines 526–528, [radios.md](docs/radios.md) |
@@ -184,7 +186,6 @@ All at tag v2.12.6:
 
 ## Troubleshooting
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 | Symptom | Check |
 |---|---|
 | Radio shows no GPS data at all | The port's mode = GPS; the ESP32's TX (GPIO6 on one connector, GPIO21 on two) goes to the port's **RX**; 9600 baud is automatic; the ESP32 has power (LED, USB log). After the tool was open, NMEA resumes about 90 s after its last request |
@@ -200,7 +201,7 @@ All at tag v2.12.6:
 | `saved network list has an unknown (newer) format` | Written by a newer firmware: kept, but not used; *Forget all* (or the BOOT reset) clears it |
 | Can't open the portal in the radio | The radio tool's *Open setup portal*. The power-toggle trick needs a port with *Port power*, and the diode if the radio's TX is wired to the ESP32; toggle OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the 5 V really switches; SuperMini: try each OFF for 5 s; otherwise use BOOT on the bench ([wifi-setup.md](docs/wifi-setup.md#opening-the-portal)) |
 | Radio tool: "No answer from the ESP32" | The tool's *What to check* page; the port = **LUA** (and no other port in LUA mode); the ESP32 has power; the wiring: ESP32 GPIO6 → 1 kΩ → the port's **RX** (not CS: swap the two if unsure), the port's **TX** → 1 kΩ (→ diode, band towards the radio) → GPIO20 (diode test: [electrical §1.11](docs/electrical.md#111-testing-the-diode-and-the-back-feed)); not a CRSF build; `lua_link.py` on the bench (bench test (c)) |
-| Monochrome tool: "Garbled reply" | The ESP32 answers, but its replies arrive damaged three times in a row: try again; if it stays, the same wiring checks as for *No answer* |
+| Radio tool: "Garbled reply" (monochrome: *Garbled reply, 3 tries* or *Garbled reply: check the wiring*; colour: *Something answers, but garbled*) | The ESP32 answers, but its replies arrive damaged (three times in a row, or a reply that doesn't read as one): try again; if it stays, the same wiring checks as for *No answer*, and the port's baud rate (115200) |
 | Radio tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
 | Radio tool *Test*: "refused the login: wrong password?" | The access point rejected the handshake (Wi-Fi driver reasons 14, 23, 202): add the network again with the right password |
 | Radio tool *Test*: "didn't finish the login in time: weak signal, or a wrong password?" | The handshake timed out (driver reasons 15, 204): a weak signal does that with the right password too (reason 15 at −66 dBm on the bench). Move the ESP32 or the access point closer; if it repeats at a good signal, add the network again with the right password. (Before 2026-12-13 these said "wrong password?" as well) |
@@ -234,13 +235,14 @@ All at tag v2.12.6:
 | [docs/radio-tools.md](docs/radio-tools.md) | The radio's Lua tools and firmware updates from the SD card |
 | [docs/bench-test.md](docs/bench-test.md) | Testing on the desk before installing |
 | [docs/lua-link.md](docs/lua-link.md) | The Lua link protocol (specification) |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
 
 ## Repository layout
 
 ```
 lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calendar maths, sync policy,
                   Lua link line codec + command handler, firmware update session + image check + SHA-256,
-                  Wi-Fi/NTP schedule + its diagnosis (DIAG), network list + priority + portal password (network_manager),
+                  Wi-Fi/NTP schedule + its diagnosis (DIAG), NTP client, network list + priority + portal password (network_manager),
                   portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
 src/              Arduino firmware (Wi-Fi, NTP, portal, output task, Lua link glue)
@@ -250,12 +252,17 @@ radio/            the radio's Lua scripts for the SD card (SCRIPTS/TOOLS/TimeSyn
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
                   radio's GPS auto-baud and rtcAdjust); test/vectors: the Lua link's shared test
                   vectors, also run by test/lua (run.sh: host Lua 5.3, LUA_32BITS, mocked EdgeTX API)
-                  and test/python (python3 -m unittest discover -s test/python)
+                  and test/python (python3 -m unittest discover -s test/python); test/hw: the bench
+                  helpers (esp32_emu.cpp, an ESP32 emulator on a pseudo-terminal; lbench.lua, the update
+                  driver; the screen mock and EdgeTX shim); test/edgetx: tsync.lua and the update driver
+                  inside EdgeTX's own test build (run.sh, bridge.sh)
 tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.py Lua-link client (also
                   updates the firmware, runs the sync test), merge_bin.sh (merged, update + app images),
                   package_release.sh (the release set), fw_version.py (git commit into the version),
+                  lua_bench.py (the radio's real Lua tool and update against an ESP32 or the emulator),
                   check_dns_override.sh, check_cxx11.sh
-.github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md)
+.github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md), Dependabot
+                  (dependabot.yml: the workflows' pinned actions)
 docs/             the pages above, and the wiring drawings (wiring-*.svg)
 ```
 

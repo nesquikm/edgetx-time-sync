@@ -87,7 +87,8 @@ local portal = {}
 function portal.lines(o)
   local P = T.P
   if P.msg then wrap(o, P.msg) return end
-  wrap(o, "Opens the ESP32's Wi-Fi TimeSync-Setup for about 5 min: add networks there with a phone.")
+  wrap(o, "Opens the ESP32's Wi-Fi TimeSync-Setup (TX16S-TimeSync on v0.1.0) for about 5 min: add networks " ..
+    "there with a phone.")
   wrap(o, "ENTER: open it, EXIT: back")
 end
 
@@ -95,7 +96,8 @@ function portal.enter()
   local P = T.P
   if P.msg then return end
   if T.request("PORTAL", "OPEN", function(res)
-    P.msg = res.ok and "Portal open: join TimeSync-Setup with a phone. The ESP32 restarts when it closes." or
+    P.msg = res.ok and "Portal open: join TimeSync-Setup (TX16S-TimeSync on v0.1.0) with a phone. The ESP32 " ..
+      "restarts when it closes." or
       T.err(res)
   end) then P.msg = "Opening..." end
 end

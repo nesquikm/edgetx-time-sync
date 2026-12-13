@@ -446,8 +446,10 @@ local function do_wipe()
 end
 
 -- PORTAL OPEN: the ESP32 opens its Wi-Fi access point; afterwards every request gets ER PORTAL
--- until it restarts. The firmware's default TSYNC_PORTAL_TIMEOUT_S is 300 s (src/config.h).
-local PORTAL_TEXT = "The ESP32 opens its Wi-Fi access point (TimeSync-Setup) for up to 5 minutes " ..
+-- until it restarts. The firmware's default TSYNC_PORTAL_TIMEOUT_S is 300 s (src/config.h). The access
+-- point's name is the default build's (TSYNC_PORTAL_SSID); firmware v0.1.0 still used TX16S-TimeSync.
+local PORTAL_SSID = "TimeSync-Setup (TX16S-TimeSync on v0.1.0)"
+local PORTAL_TEXT = "The ESP32 opens its Wi-Fi access point " .. PORTAL_SSID .. " for up to 5 minutes " ..
   "after the last page load (10 at most, default build); the link answers 'portal open' until the " ..
   "ESP32 restarts. Wired = physical access: this replaces the power-toggle trick. Open it now?"
 
@@ -459,7 +461,7 @@ local function do_portal()
       send("PORTAL", { "OPEN" }, function(res)
         if res.ok == "1" then
           S.portal_open, S.hello = true, nil
-          S.msg = "Setup portal open: join the Wi-Fi TimeSync-Setup with a phone. This tool " ..
+          S.msg = "Setup portal open: join the Wi-Fi " .. PORTAL_SSID .. " with a phone. This tool " ..
             "reconnects by itself after the ESP32 restarts."
         else
           S.msg = err_text(res)
@@ -486,7 +488,7 @@ local function build_status()
     flexFlow = lvgl.FLOW_COLUMN,
   })
   pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return S.portal_open end,
-    text = "Setup portal open on the ESP32 (Wi-Fi TimeSync-Setup): the link answers 'portal open' " ..
+    text = "Setup portal open on the ESP32 (Wi-Fi " .. PORTAL_SSID .. "): the link answers 'portal open' " ..
       "until the portal closes and the ESP32 restarts. Reconnecting by itself." })
   local hints = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return S.noanswer and not S.portal_open end })

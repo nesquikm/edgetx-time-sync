@@ -658,7 +658,7 @@ class Garbled(LinkError):
 
 # The longest the ESP32 goes without answering while it works normally (docs/lua-link.md section 5, "When the
 # ESP32 can't answer"): a sync attempt's start (Wi-Fi on, then its blocking scan) takes up to ~11 s (measured:
-# 7.1-7.6 s, bench round 3). No reply for this long in a row: it stopped answering.
+# 7.1-7.6 s on the bench, 2026-12-13). No reply for this long in a row: it stopped answering.
 SILENCE_S = 15.0
 QUIET_TEXT = "no answer: the ESP32 can't answer while a sync attempt starts (up to ~11 s); waiting"
 
@@ -672,7 +672,7 @@ def call_patient(link, tokens, silence=SILENCE_S, on_quiet=None):
     With --rxwin (a monochrome radio's client, section 6.2) Link.request() itself waits out a silence of up to
     `silence` s with the SAME id (one re-send of the identical line, nothing else), so this takes no new id
     during a silence: a second id would be a second line queued behind the first, and its reply a second
-    burst into a 31-byte ring (bench round 3, bug 1)."""
+    burst into a 31-byte ring (bench, 2026-12-13)."""
     start = link.clock()
     told = [False]
 
@@ -723,7 +723,7 @@ class Link:
     RXWIN again first (auto mode resets the window after 90 s). So a silence leaves at most
     the request and one identical copy queued, which the firmware answers once.
     rxwin 0: whole replies, and RXWIN 0 before the first request, so a window an earlier client
-    left behind can't cut the replies (round 2, B2); again before a re-send whose timeout ended in
+    left behind can't cut the replies (bench, 2026-12-13); again before a re-send whose timeout ended in
     a reply's first piece without its LF (a window still set). Sent once otherwise: a restart sets
     0 by itself. Its ER UNKNOWN (a firmware without pacing), ER PORTAL or no reply are fine.
     None: never send RXWIN (library use)."""
@@ -897,7 +897,7 @@ class Link:
     def _request_paced(self, tokens, tries_max=None):
         """request() with --rxwin: the timeouts of a monochrome radio's tool (mono.lua, section 6.2; see the
         class docstring). NoReply after `self.silence` s without any reply; Garbled after the tries when bytes
-        kept coming without a reply. The one copy sent into a silence is not a try (section 6.2, round 5:
+        kept coming without a reply. The one copy sent into a silence is not a try (section 6.2, bench, 2026-12-13:
         when it was, since d292c78, one damaged reception after it left a single try, and a second one ended
         in "no answer")."""
         now = self.clock()
@@ -1578,7 +1578,8 @@ def cmd_portal(link, a, out):
     # ER PORTAL to a re-send is the success asked for (Link.call); to the first send it means
     # the portal was open already: an error, like any other request then.
     link.call(["PORTAL", "OPEN"])
-    out("setup portal opening: join the ESP32's access point (TimeSync-Setup) and browse to 192.168.4.1; "
+    out("setup portal opening: join the ESP32's access point (TimeSync-Setup; TX16S-TimeSync on firmware v0.1.0) "
+        "and browse to 192.168.4.1; "
         "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
 
 
@@ -2732,7 +2733,7 @@ def client_checks():
     Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100).call(["HELLO"])
     check(len(port.written) == 1, "rxwin None: %r" % port.written)
 
-    # 13. --rxwin through a 7 s stall (bench round 3, bug 1): SYNC, then call_patient STATUS while the
+    # 13. --rxwin through a 7 s stall (bench, 2026-12-13): SYNC, then call_patient STATUS while the
     #     ESP32's loop is held up. What queues meanwhile is answered after the stall, back to back, a copy
     #     of the line just answered skipped (section 5); "+" lines get their piece. The client must leave
     #     at most one line's answer queued: no RXWIN, no new id, no second "+" during the silence, so
@@ -2869,7 +2870,7 @@ def client_checks():
     check(len(t48) >= 1 and len(t_rx) == 1 and t_rx[0] - t48[0] >= Link.LOST_S - 0.2,
           "piece lost after a stall: RXWIN again %.1f s after the lost piece's '+' (want >= %d)"
           % ((t_rx[0] - t48[0]) if len(t48) and len(t_rx) == 1 else -1, Link.LOST_S))
-    # e. The silent copy is not one of the 3 tries, as in mono.lua (round 5; d292c78 counted it): silence,
+    # e. The silent copy is not one of the 3 tries, as in mono.lua (since 2026-12-13; it counted before): silence,
     #    the copy, then bytes without a reply each time: RXWIN and the request twice more, then Garbled (not
     #    NoReply: the ESP32 answers, damaged).
     def silent_then(garbled):
@@ -2900,7 +2901,7 @@ def client_checks():
         check(False, "silence, then garbled: %r, not Garbled" % e)
     check(sent_cmds(port.written) == ["RXWIN", "STATUS", "STATUS", "STATUS", "RXWIN", "STATUS", "RXWIN", "STATUS"],
           "silence, then garbled: sent %r" % sent_cmds(port.written))
-    # f. Bench round 4 c2: after the copy, one reception damaged by an overrun and one more unmatched: the
+    # f. Bench, 2026-12-13: after the copy, one reception damaged by an overrun and one more unmatched: the
     #    third try gets the reply (with the copy counted, the second damaged one ended in "no answer").
     for garbled in (1, 2):
         port, link = silent_then(garbled)

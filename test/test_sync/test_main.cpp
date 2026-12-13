@@ -885,7 +885,7 @@ static void test_networks_changed_other_cases() {
 }
 
 // Gave up (no sync in the window), then the list changes: the window gave up
-// on another list, so a fresh one opens at once (round 3, owner decision
+// on another list, so a fresh one opens at once (bench, 2026-12-13, owner decision
 // 2026-12-13: a network change ends "gave up", like SYNC and a restart).
 static void test_list_change_after_gave_up_opens_a_window() {
   FakeHal h;  // never connects
@@ -1033,7 +1033,7 @@ static void test_watch_keeps_the_failing_reason() {
 // it reads the link (a request that has arrived: requestSeen(), the first one
 // confirms the image, an otadata write, here a record of whether the radio was
 // on), then steps the schedule unless the hold says wait. The scan blocks
-// 7.4 s (round 3's worst boot scan). requestAt: the first request (-1: none);
+// 7.4 s (the bench's worst boot scan). requestAt: the first request (-1: none);
 // more: later requests (the tool's follow-up). Returns {confirmed at, radio on
 // at the confirm, attempt started at, the follow-up requests that came while
 // the radio was on}.
@@ -1114,7 +1114,7 @@ static void test_trial_hold_confirms_before_the_scan() {
   // Not a trial boot: nothing waits, requests or not.
   const TrialRun normal = trialBoot(false, true, 1200, {1300});
   TEST_ASSERT_EQUAL_UINT32(200, normal.attemptAt);
-  // Control, round 3's firmware (no hold): the HELLO at 1.2 s waits out the scan and confirms during the join,
+  // Control, the bench's firmware (no hold): the HELLO at 1.2 s waits out the scan and confirms during the join,
   // and so does its follow-up.
   const TrialRun r3 = trialBoot(true, false, 1200, {1260});
   TEST_ASSERT_EQUAL_UINT32(200, r3.attemptAt);

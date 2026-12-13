@@ -1,7 +1,7 @@
 // Decisions of the firmware's ESP32 glue (src/main.cpp), kept here so
-// they are unit-tested natively (test/test_esp_glue). Each one works around
-// a timing detail of the framework (Arduino core 2.0.17, esp-lwip of
-// ESP-IDF 4.4.7) that the bench showed to matter.
+// they are unit-tested natively (test/test_esp_glue). Most work around a
+// timing detail of the framework (Arduino core 2.0.17, ESP-IDF 4.4.7) that
+// the bench showed to matter.
 #pragma once
 
 #include <stddef.h>
@@ -23,8 +23,8 @@ namespace tsync {
 // Elapsed time is millis() arithmetic: correct across the 32-bit wrap.
 enum class ScanPoll : uint8_t { Running, Done, Failed, TimedOut };
 
-// The firmware's own limit for a link scan. Measured on the bench (round 2,
-// 2026-12-13, XIAO ESP32-C3, 15-33 access points in range): 6.2-7.2 s by
+// The firmware's own limit for a link scan. Measured on the bench (2026-12-13,
+// XIAO ESP32-C3, 15-33 access points in range): 6.2-7.2 s by
 // the driver's own event, and the blocking sync scan took 3.0-7.3 s; 10 s
 // left only ~2.8 s of margin. The clients give up 15 s after they sent SCAN
 // (the radio tool) or after its OK (tools/lua_link.py); the OK waits for
@@ -43,67 +43,15 @@ inline ScanPoll pollScan(bool doneBit, bool scanningBit, uint32_t nowMs, uint32_
 }
 
 // ---------------------------------------------------- the NTP server used --
-// Which configured server (1-based) answered SNTP's latest request, from
-// each server's reachability shift register (sntp_getreachability(): bit 0 =
-// its latest request was answered); 0 = none. The lowest one wins if several
-// did. Read it in lwIP's thread at the right moment: esp-lwip's sntp_recv()
-// runs the time-sync callback (sntp.c:504) before it sets the answering
-// server's bit 0 (:508), and sntp_stop() zeroes every register (:688-695).
-// So read it right before sntp_stop(), or from a callback queued to lwIP's
-// thread from the time-sync callback (it runs after sntp_recv() returns).
-inline uint8_t answeredServer(const uint8_t* reach, size_t n) {
-  for (size_t i = 0; i < n && i < 255; ++i) {
-    if ((reach[i] & 1) != 0) return static_cast<uint8_t>(i + 1);
-  }
-  return 0;
-}
-
-// The server STATUS reports from now on: a newly read one replaces it, a
-// reading of "none" (an attempt without an answer, or a second read after
-// the first) keeps the one that answered last.
+// The server STATUS reports (1-based; 0 = none yet): the one whose reply set
+// the clock in the latest attempt that synced (ntp_client.h, answeredBy()).
+// An attempt without an answer (0) keeps the one that answered last.
 inline uint8_t keepNtpServer(uint8_t last, uint8_t read) { return read != 0 ? read : last; }
-
-// -------------------------------------------- an attempt's servers, logged --
-// What each server did in one attempt, for the USB log: "[ntp] UTC ... via
-// <server>" and, on "[ntp] timeout", every server's state (bench round 4 had
-// to infer from STATUS which server failed). Read in lwIP's thread right
-// before the line is logged. What esp-lwip does (ESP-IDF 4.4.7's liblwip,
-// read from its disassembly, 2026-12-13, round 5): sntp_request() zeroes the
-// current server's address before it asks DNS and stores the answer (so does
-// sntp_dns_found()); sntp_send_request() shifts its reachability left;
-// sntp_recv() sets bit 0. sntp_stop() zeroes the reachability but keeps the
-// addresses, so the firmware clears them at each start (sntp_setserver(i,
-// NULL), then the name again): an address means "resolved in this attempt".
-//   Answered        bit 0: its latest request was answered
-//   AnsweredBefore  an earlier request answered, the latest not
-//   NoAnswer        resolved and asked (in this attempt), never answered
-//   NoAddress       not asked, DNS still busy, or DNS gave no address
-enum class NtpServerState : uint8_t { NoAddress, NoAnswer, Answered, AnsweredBefore };
-
-inline NtpServerState ntpServerState(bool hasAddress, uint8_t reach) {
-  if ((reach & 1) != 0) return NtpServerState::Answered;
-  if (reach != 0) return NtpServerState::AnsweredBefore;
-  return hasAddress ? NtpServerState::NoAnswer : NtpServerState::NoAddress;
-}
-
-inline const char* ntpServerStateText(NtpServerState s) {
-  switch (s) {
-    case NtpServerState::Answered:
-      return "answered";
-    case NtpServerState::AnsweredBefore:
-      return "answered before, not the last request";
-    case NtpServerState::NoAnswer:
-      return "asked, no answer";
-    case NtpServerState::NoAddress:
-      break;
-  }
-  return "no address (not asked yet, or no DNS answer)";
-}
 
 // ------------------------------------------------------- the USB log kick --
 // The USB log (HWCDC, arduino-esp32 2.0.17 cores/esp32/HWCDC.cpp) can leave
 // a line in its TX ring with nothing to send it until the next write (bench
-// round 2: lines up to 89 s late). Nothing sends ring data but the ISR, on
+// bench, 2026-12-13: lines up to 89 s late). Nothing sends ring data but the ISR, on
 // "IN empty"; the ISR disables that interrupt when it finds the ring empty
 // (:129), and every ISR path that moves data or sees "unplugged" clears its
 // status (:121, :135, :146), so enabling the mask alone fires nothing.

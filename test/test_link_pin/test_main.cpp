@@ -199,9 +199,9 @@ struct Esp {
     bool newline = true;        // the lone LF + settle after a switch (control runs turn it off)
     uint32_t seed = 7;
     // The NMEA task can't run in [stallAt, stallAt + stallLen) (higher-priority
-    // Wi-Fi work at a join's start, bench round 3); 0 = never.
+    // Wi-Fi work at a join's start, bench, 2026-12-13); 0 = never.
     int64_t stallAt = 0, stallLen = 0;
-    bool dropLate = false;  // control: the firmware before round 4 dropped output after kLinkPinWaitMs
+    bool dropLate = false;  // control: the firmware before 2026-12-13 dropped output after kLinkPinWaitMs
   };
   Options opt;
   Lcg rnd;
@@ -990,7 +990,7 @@ static void test_hold_edges() {
 }
 
 // The NMEA task held off for longer than kLinkPinWaitMs right when the first
-// request comes (bench round 3: the hand-over took more than 300 ms
+// request comes (bench, 2026-12-13: the hand-over took more than 300 ms
 // during a join, and the reply was dropped): the reply is held, not dropped,
 // goes out once the pin is the link's (lone LF, settle, then TIME rebuilt from
 // the clock), within the client's 1 s timeout, and nothing more is read

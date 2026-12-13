@@ -12,11 +12,11 @@
 //     the first request past the portal check confirms it (UINFO boot NEW); none within --trial-s and it
 //     rolls back (another restart, UINFO boot RB, the old version).
 //   * the sync schedule's silences (docs/lua-link.md §5): a sync attempt (SYNC, and with --boot-sync at every
-//     boot when a network is saved) blocks the loop for --scan-ms (7000: round 3 measured 6.8-7.8 s) plus the
+//     boot when a network is saved) blocks the loop for --scan-ms (7000: the bench measured 6.8-7.8 s, 2026-12-13) plus the
 //     join's start (--join-hold-ms, 350); bytes queue meanwhile (the 2048-byte RX buffer: the UART driver keeps
 //     receiving) and the handler is told (StallWatch, resumed()), as src/main.cpp does; then CONNECT for
 //     --join-ms, NTP for --ntp-ms, DONE. A trial boot holds its attempt until the confirming request
-//     (TrialSyncHold, 2 s at most), as src/main.cpp does since round 4. SCAN runs --link-scan-ms in the
+//     (TrialSyncHold, 2 s at most), as src/main.cpp does since 2026-12-13. SCAN runs --link-scan-ms in the
 //     background (its start blocks ~0.3 s) and finds a fixed list of networks.
 // Not modelled: real Wi-Fi and NTP (the clock is this computer's, always "synced"), the portal, flash wear.
 //

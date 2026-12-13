@@ -5,6 +5,7 @@ refuses, in a throwaway git repository with fake images (no PlatformIO needed).
 """
 import hashlib
 import os
+import pathlib
 import shutil
 import subprocess
 import tempfile
@@ -92,11 +93,12 @@ class PackageRelease(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.repo = os.path.join(self.tmp, "repo")
-        self.put("tools/package_release.sh", open(SCRIPT, "rb").read(), mode=0o755)
-        self.put(".github/release-notes.md", open(NOTES, "rb").read())
+        self.put("tools/package_release.sh", pathlib.Path(SCRIPT).read_bytes(), mode=0o755)
+        self.put(".github/release-notes.md", pathlib.Path(NOTES).read_bytes())
         self.put("src/config.h", b'#ifndef TSYNC_FW_VERSION\n#define TSYNC_FW_VERSION "%s"\n#endif\n'
                  % VERSION.encode())
         self.put(".gitignore", b"*.bin\ndist/\n")
+        self.put("CHANGELOG.md", b"# Changelog\n\n## %s (2026-12-14)\n\n- things\n" % VERSION.encode())
         for name, data in LUA.items():
             self.put("radio/SCRIPTS/TOOLS/TimeSync/" + name, data)
         self.put(TSYNC_PATH, TSYNC)
@@ -292,7 +294,7 @@ class PackageRelease(unittest.TestCase):
         os.makedirs(self.out)
         # Someone else's files, even with an asset's name, are left alone.
         for name in ("old.bin", "merged-xiao_esp32c3.bin", "SHA256SUMS"):
-            open(os.path.join(self.out, name), "w").close()
+            pathlib.Path(os.path.join(self.out, name)).write_bytes(b"")
         self.refused("isn't empty", keep=("old.bin", "merged-xiao_esp32c3.bin", "SHA256SUMS"))
 
     def test_refuses_a_missing_image(self):
@@ -310,9 +312,9 @@ class PackageRelease(unittest.TestCase):
 
     def test_refuses_the_marker_in_a_merged_image_only(self):
         path = os.path.join(self.images, "merged-supermini_esp32c3.bin")
-        data = bytearray(open(path, "rb").read())
+        data = bytearray(pathlib.Path(path).read_bytes())
         data[0x100:0x100 + len(MARKER)] = MARKER  # in the bootloader part
-        open(path, "wb").write(bytes(data))
+        pathlib.Path(path).write_bytes(bytes(data))
         self.refused("merged-supermini_esp32c3.bin contains TSYNC-PRIVATE-BUILD")
 
     def test_refuses_the_marker_in_the_lua_zip(self):
@@ -427,7 +429,7 @@ class PackageRelease(unittest.TestCase):
         os.makedirs(self.out)
         write_images(self.images, self.expected,
                      {"supermini_esp32c3": make_app("supermini_esp32c3", self.expected, extra=b"/Users/x/")})
-        self.put(".github/release-notes.md", open(NOTES, "rb").read())
+        self.put(".github/release-notes.md", pathlib.Path(NOTES).read_bytes())
         r = self.run_script()
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(os.listdir(self.out), [])  # SHA256SUMS never written, the rest removed
@@ -451,9 +453,9 @@ class PackageRelease(unittest.TestCase):
 
     def test_refuses_a_local_path_in_the_bootloader_part(self):
         path = os.path.join(self.images, "merged-xiao_esp32c3.bin")
-        data = bytearray(open(path, "rb").read())
+        data = bytearray(pathlib.Path(path).read_bytes())
         data[0x200:0x200 + 9] = b"/Users/x/"
-        open(path, "wb").write(bytes(data))
+        pathlib.Path(path).write_bytes(bytes(data))
         self.refused("merged-xiao_esp32c3.bin contains a local path (/Users/x/")
 
     def test_refuses_a_local_path_in_the_lua_zip(self):
@@ -506,14 +508,14 @@ class PackageRelease(unittest.TestCase):
         self.ok()
 
     def test_refuses_notes_that_dont_name_an_asset(self):
-        notes = open(NOTES, "rb").read()
+        notes = pathlib.Path(NOTES).read_bytes()
         for name in (b"`firmware-supermini_esp32c3.bin`", b"`merged-xiao_esp32c3_crsf.bin`", b"SHA256SUMS",
                      b"update-supermini_esp32c3.bin", b"update-xiao_esp32c3_crsf.bin"):
             self.put(".github/release-notes.md", notes.replace(name, b"x"))
             self.refused("doesn't name the asset %s" % name.decode().strip("`"))
 
     def test_refuses_notes_that_name_a_crsf_app_image(self):
-        notes = open(NOTES, "rb").read()
+        notes = pathlib.Path(NOTES).read_bytes()
         for env in ENVS:
             if env not in APP_ENVS:
                 self.put(".github/release-notes.md", notes + b"\n`firmware-%s.bin`\n" % env.encode())
@@ -521,9 +523,34 @@ class PackageRelease(unittest.TestCase):
 
     def test_refuses_a_short_merged_image(self):
         path = os.path.join(self.images, "merged-xiao_esp32c3.bin")
-        data = open(path, "rb").read()
-        open(path, "wb").write(data[:-1])
+        data = pathlib.Path(path).read_bytes()
+        pathlib.Path(path).write_bytes(data[:-1])
         self.refused("too short or doesn't start with a bootloader")
+
+    def test_refuses_a_changelog_without_the_version(self):
+        self.put("CHANGELOG.md", b"# Changelog\n\n## 0.1.1\n\n## 0.1.00\n\n### 0.1.0\n")
+        self.commit()
+        write_images(self.images, self.expected)
+        self.refused("CHANGELOG.md has no '## %s' section" % VERSION)
+        os.remove(os.path.join(self.repo, "CHANGELOG.md"))
+        self.commit()
+        write_images(self.images, self.expected)
+        self.refused("CHANGELOG.md has no '## %s' section" % VERSION)
+
+    def test_changelog_heading_forms(self):
+        for head in (b"## 0.1.0", b"## 0.1.0 (2026-12-14)", b"## 0.1.0 - 2026-12-14"):
+            self.put("CHANGELOG.md", b"# Changelog\n\n" + head + b"\n")
+            self.commit()
+            write_images(self.images, self.expected)
+            shutil.rmtree(self.out, ignore_errors=True)
+            self.ok()
+
+    def test_notes_point_at_the_changelog(self):
+        self.ok()
+        with open(os.path.join(self.out, "release-notes.md"), encoding="utf-8") as f:
+            notes = f.read()
+        self.assertIn("## Changes since the last release", notes)
+        self.assertIn("%s/blob/v%s/CHANGELOG.md" % (URL, VERSION), notes)
 
     def test_refuses_a_version_that_isnt_config_h(self):
         self.refused("isn't TSYNC_FW_VERSION in src/config.h", version="0.1.1")

@@ -5,7 +5,7 @@
 // (~79 bytes, ~82 ms at 9600) is queued every 100 ms, so the line idles ~18
 // ms a period; pairs queued G ms apart leave it idle for about G - 82 ms. A
 // gap of more than kNmeaQuietGapMs therefore means the radio's GPS port saw
-// ~200 ms of silence. Nobody could capture GPIO21 on the bench (round 3), so
+// ~200 ms of silence. Nobody could capture GPIO21 on the bench (bench, 2026-12-13), so
 // the firmware measures its own side: the NMEA task calls pair() each time it
 // has queued one, and loop() logs every gap over kNmeaQuietGapMs and the
 // longest one of each sync attempt.

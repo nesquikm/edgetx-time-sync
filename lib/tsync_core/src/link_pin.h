@@ -52,10 +52,10 @@ constexpr uint32_t kLinkPinWaitMs = 300;
 constexpr uint32_t kLinkHeldMaxMs = 15000;
 
 // Output (a reply, or a piece of one: Handler::reply()) that waits for the
-// pin. Until bench round 3 linkSend() dropped it after kLinkPinWaitMs: on a
+// pin. Until 2026-12-13 linkSend() dropped it after kLinkPinWaitMs: on a
 // trial boot whose confirmation (an otadata write) came during the join, the
 // NMEA task was held off for longer than that, and the reply to the radio's
-// HELLO was lost (2026-12-13; the tool re-sent and recovered after
+// HELLO was lost (bench, 2026-12-13; the tool re-sent and recovered after
 // ~1 s). Now the loop keeps it and reads nothing more meanwhile (so
 // Handler::reply() stays what it is), runs on (the sync schedule waits too),
 // and sends it at the first poll that finds the pin ready (the lone LF and

@@ -12,16 +12,19 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
-#include <esp_sntp.h>
 #include <esp_event.h>
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <initializer_list>
+#include <fcntl.h>
+#include <lwip/dns.h>
+#include <lwip/sockets.h>
 #include <lwip/tcpip.h>
 #include <string.h>
 #include <sys/time.h>
 #include <type_traits>
+#include <unistd.h>
 
 #include "boot_gesture.h"
 #include "config.h"
@@ -36,6 +39,7 @@
 #include "network_priority.h"
 #include "nmea.h"
 #include "nmea_gap.h"
+#include "ntp_client.h"
 #include "portal_guard.h"
 #include "portal_html.h"
 #include "power_cycle_trigger.h"
@@ -93,7 +97,7 @@ using tsync::UtcTime;
 static_assert(sizeof(TSYNC_FW_VERSION_FULL) - 1 >= 1 && sizeof(TSYNC_FW_VERSION_FULL) - 1 <= tsync::image::kMaxVersion,
               "TSYNC_FW_VERSION (with TSYNC_FW_REV): 1..32 characters");
 // Each character a link field may carry (0x21..0x7E except '*'), so HELLO
-// and UINFO can send it as it is (e.g. "0.1.0+1a2b3c4-dirty").
+// and UINFO can send it as it is (e.g. "0.2.0+1a2b3c4-dirty").
 constexpr bool versionCharsOk(const char* s) {
   return *s == 0 || (*s >= 0x21 && *s <= 0x7E && *s != '*' && versionCharsOk(s + 1));
 }
@@ -112,11 +116,11 @@ const char kPrivateBuildMarker[] = "TSYNC-PRIVATE-BUILD: Wi-Fi credentials compi
 #endif
 
 // ------------------------------------------------------------------ state --
-volatile bool g_clockSynced = false;   // set once SNTP has set the clock
-volatile uint32_t g_syncCount = 0;     // incremented on every SNTP sync
+volatile bool g_clockSynced = false;   // set once NTP has set the clock
+volatile uint32_t g_syncCount = 0;     // incremented on every NTP sync
 volatile bool g_portalRunning = false;
 volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
-volatile int32_t g_lastSyncUnix = 0;   // when SNTP last set the clock
+volatile int32_t g_lastSyncUnix = 0;   // when NTP last set the clock
 volatile uint8_t g_ntpServer = 0;      // 1..3: the server that answered last; 0 = none
 volatile uint32_t g_nmeaPairs = 0;     // sentence pairs queued so far (NMEA task)
 tsync::NmeaGapMeter g_nmeaGap;         // how far apart the NMEA task queues them (nmea_gap.h)
@@ -463,7 +467,7 @@ void crsfTask(void*) {
 // `connected` is true, returns before touching anything at all (:201-203).
 // So a line can sit in the ring until the next write's flush + enable sends
 // it: the bench saw lines arrive up to 89 s late, 1 ms before the next one
-// (round 2, 2026-12-13). Calling HWCDC::isConnected() here, as before, did
+// (bench, 2026-12-13). Calling HWCDC::isConnected() here, as before, did
 // not help (it re-arms nothing while `connected` is true).
 // kickUsbLog() does what releases them, write()'s flush of the TX FIFO and
 // then the enable (:436-437), when the ring has held bytes at two checks in a
@@ -508,7 +512,7 @@ void kickUsbLog() {
 }
 
 // Before a deliberate restart: gets the USB log's last lines out. A bare
-// delay(100) lost the rollback's line in round 4 (it sat in the TX ring, like
+// delay(100) lost the rollback's line on the bench (it sat in the TX ring, like
 // the stuck lines kickUsbLog() releases). This kicks the same way and waits
 // until the ring is empty, 300 ms at most, then a moment for the last packet.
 // Not HWCDC::flush(): with the TX timeout at 0 (setup()) it empties the ring
@@ -532,132 +536,177 @@ void flushUsbLog() {
 }
 #endif
 
-// -------------------------------------------------------------- SNTP glue --
-// Which server answered (STATUS ntp). Runs in lwIP's thread only, so it may
-// read SNTP's state. Not from onTimeSync() itself: esp-lwip's sntp_recv()
-// calls it (via sntp_process(), sntp.c:504) before it marks the server as
-// answered (:508), so every server still read 0 there (the bench: 799 of 799
-// STATUS replies said '-'). Read it from a callback queued from onTimeSync()
-// (lwIP's thread runs it after sntp_recv() has returned) and, in case that
-// queueing failed, right before every sntp_stop(), which zeroes the
-// registers (:688-695).
-void noteNtpServer() {
-  uint8_t reach[3];
-  for (uint8_t i = 0; i < 3; ++i) reach[i] = sntp_getreachability(i);
-  g_ntpServer = tsync::keepNtpServer(g_ntpServer, tsync::answeredServer(reach, 3));
-}
+// ------------------------------------------------------------- NTP client --
+// Our own NTP client (lib/tsync_core/ntp_client.h has the why, the schedule
+// and the reply check). The I/O here:
+//   - DNS: lwIP's dns_gethostbyname_addrtype() (IPv4), queued to lwIP's own
+//     thread (its raw API is not thread-safe in this build); the result comes
+//     back in that thread and is handed to loop() through g_ntpDns;
+//   - UDP: one lwIP socket per attempt (the socket API is thread-safe),
+//     non-blocking, polled from loop(), which runs every 2 ms while an
+//     attempt waits for NTP, so a reply is read within ~2 ms of its arrival
+//     (that wait counts as round trip, half of it as error at most).
+// Everything else runs in loop() only.
+const char* const kNtpServers[tsync::ntp::kServers] = {TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3};
 
-// The configured names, by lwIP's server index (STATUS ntp, the [ntp] lines).
-const char* const kNtpServers[3] = {TSYNC_NTP_SERVER_1, TSYNC_NTP_SERVER_2, TSYNC_NTP_SERVER_3};
+tsync::ntp::Session g_ntp;
+int g_ntpSock = -1;
 
-// Each server's state in the current attempt, for the USB log (esp_glue.h,
-// "an attempt's servers"). Written in lwIP's thread, read in loop() once
-// g_ntpSnapDone shows the request it asked for.
-struct NtpServerSnap {
-  uint8_t reach;
-  bool hasAddress;
-  char address[48];  // IPv6 needs up to 45 characters
+// A lookup's tag: (lookup number << 2) | server. Results of an earlier
+// attempt's lookups (number below g_ntpDnsFirst) are dropped.
+uint32_t g_ntpDnsNext = 1;
+uint32_t g_ntpDnsFirst = 1;
+struct NtpDnsResult {
+  uintptr_t tag;  // 0 = none yet
+  bool ok;
+  uint32_t addr;  // network order
 };
-NtpServerSnap g_ntpSnap[3];
-volatile uint32_t g_ntpSnapWanted = 0;
-volatile uint32_t g_ntpSnapDone = 0;
+NtpDnsResult g_ntpDns[tsync::ntp::kServers];  // written in lwIP's thread, under g_ntpDnsMux
+uintptr_t g_ntpDnsSeen[tsync::ntp::kServers];  // loop(): the last tag taken
+portMUX_TYPE g_ntpDnsMux = portMUX_INITIALIZER_UNLOCKED;
 
-void ntpSnapshotInLwip(void*) {
-  noteNtpServer();
-  for (uint8_t i = 0; i < 3; ++i) {
-    NtpServerSnap& n = g_ntpSnap[i];
-    n.reach = sntp_getreachability(i);
-    const ip_addr_t* a = sntp_getserver(i);
-    n.hasAddress = a != nullptr && !ip_addr_isany(a);
-    n.address[0] = 0;
-    if (n.hasAddress && ipaddr_ntoa_r(a, n.address, sizeof n.address) == nullptr) n.address[0] = 0;
-  }
-  g_ntpSnapDone = g_ntpSnapWanted;
+void ntpDnsPublish(uintptr_t tag, const ip_addr_t* a) {
+  const bool ok = a != nullptr && IP_IS_V4(a) && !ip_addr_isany(a);
+  NtpDnsResult& r = g_ntpDns[tag & 3];
+  portENTER_CRITICAL(&g_ntpDnsMux);
+  r.tag = tag;
+  r.ok = ok;
+  r.addr = ok ? ip_2_ip4(a)->addr : 0;
+  portEXIT_CRITICAL(&g_ntpDnsMux);
 }
 
-// Reads the servers' states in lwIP's thread and waits for them, 100 ms at
-// most (it only queues behind whatever lwIP is doing). Called from loop()
-// before an [ntp] line, while SNTP still runs (the machine stops it after
-// the event). False: not read (log without them).
-bool readNtpServers() {
-  const uint32_t want = g_ntpSnapWanted + 1;
-  g_ntpSnapWanted = want;
-  if (tcpip_callback(ntpSnapshotInLwip, nullptr) != ERR_OK) return false;
-  const uint32_t t0 = millis();
-  while (g_ntpSnapDone != want) {
-    if (millis() - t0 >= 100) return false;
-    delay(1);
+void ntpDnsFound(const char*, const ip_addr_t* a, void* arg) { ntpDnsPublish(reinterpret_cast<uintptr_t>(arg), a); }
+
+void ntpDnsStartInLwip(void* arg) {
+  const uintptr_t tag = reinterpret_cast<uintptr_t>(arg);
+  ip_addr_t a;
+  const err_t e = dns_gethostbyname_addrtype(kNtpServers[tag & 3], &a, ntpDnsFound, arg, LWIP_DNS_ADDRTYPE_IPV4);
+  if (e == ERR_OK) {
+    ntpDnsPublish(tag, &a);  // cached, or an address written as one
+  } else if (e != ERR_INPROGRESS) {
+    ntpDnsPublish(tag, nullptr);  // no DNS server, table full, bad name
   }
+}
+
+void ntpCloseSocket() {
+  if (g_ntpSock >= 0) close(g_ntpSock);
+  g_ntpSock = -1;
+}
+
+bool ntpOpenSocket() {
+  if (g_ntpSock >= 0) return true;
+  g_ntpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (g_ntpSock < 0) return false;
+  const int flags = fcntl(g_ntpSock, F_GETFL, 0);
+  fcntl(g_ntpSock, F_SETFL, (flags < 0 ? 0 : flags) | O_NONBLOCK);
   return true;
 }
 
-// "via <server>" for the [ntp] UTC line: the one whose latest request was
-// answered, from the snapshot just read.
-const char* ntpAnsweredName(bool read) {
-  if (!read) return "(server not read)";
-  uint8_t reach[3];
-  for (uint8_t i = 0; i < 3; ++i) reach[i] = g_ntpSnap[i].reach;
-  const uint8_t a = tsync::answeredServer(reach, 3);
-  return a != 0 ? kNtpServers[a - 1] : "(server unknown)";
+void ntpStart() {
+  ntpCloseSocket();  // a stop that didn't run
+  g_ntpDnsFirst = g_ntpDnsNext;
+  g_ntp.start(millis());
+  if (!ntpOpenSocket()) LOG("[ntp] no UDP socket yet (trying again)\n");
 }
 
-// The "[ntp] timeout" line's list: each server, its address if DNS gave one
-// in this attempt, and what it did. Built whole, so it is logged in one go.
-void ntpServersText(char* out, size_t size) {
-  size_t used = 0;
-  out[0] = 0;
-  for (uint8_t i = 0; i < 3 && used < size; ++i) {
-    const NtpServerSnap& n = g_ntpSnap[i];
-    const int w = snprintf(out + used, size - used, "%s%s%s%s: %s", i == 0 ? "" : "; ", kNtpServers[i],
-                           n.address[0] != 0 ? " " : "", n.address,
-                           tsync::ntpServerStateText(tsync::ntpServerState(n.hasAddress, n.reach)));
-    if (w < 0) break;
-    used += static_cast<size_t>(w);
-  }
+void ntpStop() {
+  g_ntp.stop();
+  ntpCloseSocket();
 }
 
-void noteNtpServerInLwip(void*) { noteNtpServer(); }
-
-// Runs in lwIP's thread (sntp_recv()), so it may queue to it.
-void onTimeSync(struct timeval* tv) {
-  // Non-blocking (tcpip_try_callback never waits); if it fails, the read
-  // before sntp_stop() still catches the server.
-  tcpip_try_callback(noteNtpServerInLwip, nullptr);
-  if (tv != nullptr) g_lastSyncUnix = static_cast<int32_t>(tv->tv_sec);
+// Sets the system clock from a reply's time at t4 (esp_timer us), with
+// microseconds (the NMEA task and TIME read seconds and microseconds).
+void ntpSetClock(int64_t unixUsAtT4, int64_t t4) {
+  int64_t sec;
+  uint32_t usec;
+  tsync::ntp::splitUnixUs(unixUsAtT4 + (esp_timer_get_time() - t4), &sec, &usec);
+  struct timeval tv;
+  tv.tv_sec = static_cast<time_t>(sec);
+  tv.tv_usec = static_cast<suseconds_t>(usec);
+  settimeofday(&tv, nullptr);
+  g_lastSyncUnix = static_cast<int32_t>(sec);
+  g_ntpServer = tsync::keepNtpServer(g_ntpServer, g_ntp.answeredBy());
   g_clockSynced = true;
   g_syncCount = g_syncCount + 1;
 }
 
-// lwIP is not thread-safe here (no core locking in this build), so SNTP is
-// started and stopped from lwIP's own thread.
-// No restart with the names rotated when the first server is slow (audit of
-// bench round 4, fix P1 option 3; decided against in round 5): the firmware
-// can't see whether lwIP has sent its first request yet (sntp_init() waits a
-// random 0-5 s first, and there is no getter for it or for the server index),
-// so a restart after ~4 s would hit ~20% of attempts whose first server was
-// fine, and each restart draws a new 0-5 s delay. It would only pay off when
-// the first server is down, which the anycast-first order makes rare and the
-// [ntp] timeout line now shows. test/test_esp_glue models both.
-void sntpStartInLwip(void*) {
-  if (sntp_enabled()) {
-    noteNtpServer();  // a stop that never ran (its callback couldn't be queued)
-    sntp_stop();
+// One pass (loop()): lookup results in, due lookups and requests out,
+// replies read. Sets the clock from the first reply that checks out.
+void ntpPoll() {
+  if (!g_ntp.running()) return;
+  if (g_sync.state() != SyncState::WaitNtp) {  // the attempt ended some other way
+    ntpStop();
+    return;
   }
-  sntp_setoperatingmode(SNTP_OPMODE_POLL);
-  for (uint8_t i = 0; i < 3; ++i) {
-    // Forget the last attempt's DNS answers (sntp_stop() keeps them), so the
-    // timeout line shows this attempt's; this clears the name too, so set it
-    // after. lwIP's index of the server to ask stays where it was.
-    sntp_setserver(i, nullptr);
-    sntp_setservername(i, kNtpServers[i]);
+  const uint32_t now = millis();
+  for (uint8_t i = 0; i < tsync::ntp::kServers; ++i) {
+    portENTER_CRITICAL(&g_ntpDnsMux);
+    const NtpDnsResult r = g_ntpDns[i];
+    portEXIT_CRITICAL(&g_ntpDnsMux);
+    if (r.tag == g_ntpDnsSeen[i]) continue;
+    g_ntpDnsSeen[i] = r.tag;
+    if ((r.tag >> 2) >= g_ntpDnsFirst) g_ntp.onDns(i, r.ok, r.addr, now);
   }
-  sntp_init();
+  if (!ntpOpenSocket()) return;
+  for (int guard = 0; guard < 8; ++guard) {
+    const tsync::ntp::Session::Action a = g_ntp.poll(now);
+    if (a.kind == tsync::ntp::Session::Action::Kind::None) break;
+    if (a.kind == tsync::ntp::Session::Action::Kind::Resolve) {
+      const uintptr_t tag = (static_cast<uintptr_t>(g_ntpDnsNext++) << 2) | a.server;
+      if (tcpip_callback(ntpDnsStartInLwip, reinterpret_cast<void*>(tag)) != ERR_OK) {
+        g_ntp.onDns(a.server, false, 0, now);
+      }
+      continue;
+    }
+    uint8_t pkt[tsync::ntp::kPacketLen];
+    uint64_t cookie = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    if (cookie == 0) cookie = 1;
+    tsync::ntp::buildRequest(pkt, cookie);
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(tsync::ntp::kPort);
+    to.sin_addr.s_addr = g_ntp.address(a.server);
+    const int64_t t1 = esp_timer_get_time();
+    const bool sent = sendto(g_ntpSock, pkt, sizeof pkt, 0, reinterpret_cast<struct sockaddr*>(&to), sizeof to) ==
+                      static_cast<int>(sizeof pkt);
+    g_ntp.onSent(a.server, cookie, static_cast<uint64_t>(t1), sent);
+  }
+  for (int guard = 0; guard < 8 && g_ntp.running(); ++guard) {
+    uint8_t buf[96];  // a header, room for a MAC; longer is cut (and still checked)
+    struct sockaddr_in from;
+    socklen_t fromLen = sizeof from;
+    const int n = recvfrom(g_ntpSock, buf, sizeof buf, MSG_DONTWAIT, reinterpret_cast<struct sockaddr*>(&from),
+                           &fromLen);
+    const int64_t t4 = esp_timer_get_time();
+    if (n < 0) break;
+    int64_t unixUs = 0;
+    if (g_ntp.onReply(from.sin_addr.s_addr, ntohs(from.sin_port), buf, static_cast<size_t>(n),
+                      static_cast<uint64_t>(t4), millis(), &unixUs) == tsync::ntp::Check::Ok) {
+      ntpSetClock(unixUs, t4);
+    }
+  }
 }
 
-void sntpStopInLwip(void*) {
-  if (!sntp_enabled()) return;
-  noteNtpServer();  // before sntp_stop() zeroes the reachability registers
-  sntp_stop();
+// The servers' list for the [ntp] lines: each name, its address if DNS gave
+// one in this attempt, and what it did. Built whole, so it is logged in one go.
+void ntpServersText(char* out, size_t size) {
+  size_t used = 0;
+  out[0] = 0;
+  for (uint8_t i = 0; i < tsync::ntp::kServers && used + 1 < size; ++i) {
+    char addr[16] = "";
+    if (g_ntp.hasAddress(i)) {
+      ip4_addr_t a;
+      a.addr = g_ntp.address(i);
+      ip4addr_ntoa_r(&a, addr, sizeof addr);
+    }
+    char what[112];
+    g_ntp.describe(i, what, sizeof what);
+    const int w = snprintf(out + used, size - used, "%s%s%s%s: %s", i == 0 ? "" : "; ", kNtpServers[i],
+                           addr[0] != 0 ? " " : "", addr, what);
+    if (w < 0) break;
+    used += static_cast<size_t>(w);
+  }
 }
 
 // ------------------------------------------------------------------ Wi-Fi --
@@ -835,7 +884,7 @@ void clearStaleScanMark(const char* who) {
 // The driver's own scan-done event (WIFI_EVENT_SCAN_DONE), for the log only:
 // set in the default event loop's task, read by loop(). It times every scan
 // on the device, the sync attempt's blocking one and the link's async one
-// (the bench found both bimodal: 3.0-7.3 s and 6.2-7.2 s, round 2), and tells
+// (the bench found both bimodal: 3.0-7.3 s and 6.2-7.2 s, 2026-12-13), and tells
 // a slow scan (late event) from a slow hand-over to the core's
 // "arduino_events" task.
 volatile bool g_scanEvtSeen = false;
@@ -961,13 +1010,12 @@ bool EspSyncHal::startNtp() {
   capTxPower(STA_STARTED_BIT);  // again, in case the join changed it; just logged if it fails
   if (!txPowerWithinCap()) return false;
   LOG("[wifi] connected to %s, asking NTP\n", WiFi.SSID().c_str());
-  if (tcpip_callback(sntpStartInLwip, nullptr) != ERR_OK) LOG("[ntp] could not start SNTP\n");
+  ntpStart();
   return true;
 }
 
 void EspSyncHal::radioOff() {
-  // Queued before the netif goes down.
-  if (tcpip_callback(sntpStopInLwip, nullptr) != ERR_OK) LOG("[ntp] could not stop SNTP\n");
+  ntpStop();  // before the netif goes down
   wifiOff();
 }
 
@@ -1026,21 +1074,24 @@ void EspSyncHal::onEvent(SyncEvent e) {
       break;
     case SyncEvent::NtpSynced: {
       g_syncNet = g_joinNet;
-      const bool read = readNtpServers();
       const UtcTime t = nowUtc();
+      const uint8_t by = g_ntp.answeredBy();
       LOG("[ntp] UTC %04ld-%02u-%02u %02u:%02u:%02u via %s, Wi-Fi off\n", static_cast<long>(t.year), t.month,
-          t.day, t.hour, t.minute, t.second, ntpAnsweredName(read));
-      break;
-    }
-    case SyncEvent::NtpTimeout:
-      if (readNtpServers()) {
+          t.day, t.hour, t.minute, t.second, by != 0 ? kNtpServers[by - 1] : "(server unknown)");
+      // Not the first request's quick answer: how long it took, and every server.
+      if (g_ntp.requestsSent() > 1 || g_ntp.answeredAfterMs() > tsync::ntp::kStaggerMs) {
         char servers[400];
         ntpServersText(servers, sizeof servers);
-        LOG("[ntp] timeout after %u s: %s\n", TSYNC_NTP_TIMEOUT_S, servers);
-      } else {
-        LOG("[ntp] timeout after %u s (the servers' state could not be read)\n", TSYNC_NTP_TIMEOUT_S);
+        LOG("[ntp] answered after %lu ms: %s\n", static_cast<unsigned long>(g_ntp.answeredAfterMs()), servers);
       }
       break;
+    }
+    case SyncEvent::NtpTimeout: {
+      char servers[400];
+      ntpServersText(servers, sizeof servers);
+      LOG("[ntp] timeout after %u s: %s\n", TSYNC_NTP_TIMEOUT_S, servers);
+      break;
+    }
     case SyncEvent::RetryScheduled:
       LOG("[wifi] failed, retry in %u s\n", TSYNC_RETRY_INTERVAL_S);
       break;
@@ -1248,7 +1299,7 @@ void trialPoll() {
   LOG("[ota] no link request within %u s of the update\n", static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S));
   if (esp_ota_check_rollback_is_possible()) {
     LOG("[ota] rolling back to the previous firmware\n");
-    flushUsbLog();  // the restart would lose the line (round 4: it never came out)
+    flushUsbLog();  // the restart would lose the line (bench, 2026-12-13: it never came out)
     // Marks this slot invalid and restarts; returns only if that failed.
     const esp_err_t e = esp_ota_mark_app_invalid_rollback_and_reboot();
     LOG("[ota] rollback failed (%s): the previous firmware comes back at the next reset; a link request "
@@ -1292,7 +1343,7 @@ void applyNetworks() {
 //     started past the core would have two owners of that state. The
 //     config's unset fields (scan_time.passive, home_chan_dwell_time, :70)
 //     are the same in the blocking sync scan, which took 3.0-7.3 s on the
-//     bench (round 2): both kinds are slow at times, so the config is not
+//     bench (bench, 2026-12-13): both kinds are slow at times, so the config is not
 //     the cause; the log says whether the driver itself is slow (its own
 //     event time, for every scan) before a change is worth the risk.
 using tsync::kLinkScanMaxMs;  // 12 s (esp_glue.h: the bench's 6.2-7.2 s, and the clients' 15 s)
@@ -1653,8 +1704,8 @@ bool flushHeldOutput() {
 // mode can never move the pin. The first output after a switch is a lone LF
 // (it ends whatever NMEA fragment the radio holds), then, at least
 // kLinkSettleMs later, one more LF and the reply. A hand-over that doesn't
-// come within kLinkPinWaitMs leaves the output held, not dropped (round 3
-// dropped one): linkPoll() sends it once the pin is ready.
+// come within kLinkPinWaitMs leaves the output held, not dropped (until
+// 2026-12-13 it was dropped, once on the bench): linkPoll() sends it once the pin is ready.
 void linkSend(size_t n) {
 #if TSYNC_LINK_AUTO_NMEA
   if (!g_autoPin.admit(g_link->lastLine() == tsync::link::LineKind::Request, millis())) return;
@@ -1678,7 +1729,7 @@ void linkSend(size_t n) {
 
 // Reads what has arrived and answers complete requests (bounded per call).
 // A poll that comes more than kStallMs after the previous one was held up
-// (a sync attempt's blocking scan: 3-7.3 s on the bench, round 2): the
+// (a sync attempt's blocking scan: 3-7.3 s on the bench, 2026-12-13): the
 // handler is told before it reads what queued up meanwhile, so a paced
 // reply's next piece, a half-read line and the replay cache survive the
 // stall, and a client's re-sends queued behind one request get one answer.
@@ -2397,7 +2448,7 @@ void setup() {
 #endif
   // Above the Wi-Fi task (docs/lua-link.md §5, "Wi-Fi and the NMEA task"):
   // its CPU-bound work at a join's start held a priority-3 NMEA task off for
-  // 300+ ms (bench round 3), longer than EdgeTX waits before it switches its
+  // 300+ ms (bench, 2026-12-13), longer than EdgeTX waits before it switches its
   // GPS baud rate. The task runs ~1 ms per 100 ms period.
   static_assert(TSYNC_NMEA_TASK_PRIORITY >= 1 && TSYNC_NMEA_TASK_PRIORITY < configMAX_PRIORITIES,
                 "TSYNC_NMEA_TASK_PRIORITY: 1..configMAX_PRIORITIES-1");
@@ -2407,7 +2458,6 @@ void setup() {
 #if TSYNC_LED_PIN >= 0
   xTaskCreate(ledTask, "led", 2048, nullptr, 1, nullptr);
 #endif
-  sntp_set_time_sync_notification_cb(onTimeSync);
   hookTxPowerCap();  // before anything starts the radio
   WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   // The Wi-Fi driver keeps no network in flash: the list is ours (NVS).
@@ -2483,8 +2533,8 @@ void setup() {
 #if TSYNC_LUA_LINK
   // A trial boot holds its sync attempt until the link confirms the image
   // (trial_hold.h): Wi-Fi off now, so the confirmation's flash write runs
-  // with the driver stopped. Left in station mode by loadNetworks() (bench
-  // round 4), it was started but idle at 5 of 6 confirmations, and
+  // with the driver stopped. Left in station mode by loadNetworks() (bench,
+  // 2026-12-13), it was started but idle at 5 of 6 confirmations, and
   // radioGuard() switched it off only after them ("radio on outside an
   // attempt" on every trial boot); the attempt starts it again either way.
   if (g_trial && WiFi.getMode() != WIFI_OFF) wifiOff();
@@ -2520,20 +2570,25 @@ void loop() {
   // window opens until the session ends).
   // On a trial boot it also waits for the confirmation, and while a reply is
   // held for the link's pin (syncHeld()).
-  if (!g_linkScanning && !updating() && !syncHeld()) g_sync.step();
+  if (!g_linkScanning && !updating() && !syncHeld()) {
+    ntpPoll();
+    g_sync.step();
+  }
   // An attempt that just ended applies a waiting list change now, before
   // the next pass's linkPoll() could answer STATUS with DONE and pend = 1.
   applyNetworks();
   radioGuard();
   logNmeaGaps();
   kickUsbLog();
-  // An update streams ~40 lines a second: answer them quickly.
-  delay(updating() ? 2 : 20);
+  // An update streams ~40 lines a second: answer them quickly. While NTP
+  // is asked, a reply is read within ~2 ms (its time is corrected for that).
+  delay(updating() || g_ntp.running() ? 2 : 20);
 #else
+  ntpPoll();
   g_sync.step();
   radioGuard();
   logNmeaGaps();
   kickUsbLog();
-  delay(20);
+  delay(g_ntp.running() ? 2 : 20);
 #endif
 }

@@ -1180,7 +1180,7 @@ static void test_short_replies_never_paced() {
 // A paced reply in flight when loop() stalls (the 30 s retry's scan, 7 s):
 // the client's one "+24", queued during the stall, still gets its piece once
 // the poll resumes (resumed() moves the 1 s on by the stall). Without it the
-// reply was gone (round 2, B3).
+// reply was gone (bench, 2026-12-13).
 static void test_stall_keeps_a_paced_reply() {
   const std::string full = statusReply();
   for (bool told : {true, false}) {
@@ -1434,7 +1434,7 @@ static void test_stall_add_to_empty_list_resent() {
 // HeldOutput): the reply is held over several polls, nothing is read
 // meanwhile. The hold must reach the handler as ONE stall, told once the held
 // reply is out (resumed() moves the stamps taken before it on by the hold).
-// Round 4 as first written returned early without StallWatch::end(): every
+// The first version of this (2026-12-13) returned early without StallWatch::end(): every
 // poll more than kStallMs after the last end() called resumed() again with
 // the whole gap so far, so the replay cache and a paced reply's piece stamp
 // ended up seconds in the future (now - stamp wraps): the client's re-send
@@ -1894,7 +1894,7 @@ static void test_portal_answers_portal_only() {
 // The password is write-only: not in any reply, not left in the handler.
 // docs/lua-link.md section 4, ADD: a 64-character key is accepted in lowercase
 // hex as in uppercase (as WPA takes it); a 64-character password with a
-// non-hex character is refused (ER PASS). Bench round 1 saw the lowercase one
+// non-hex character is refused (ER PASS). Bench, 2026-12-13 saw the lowercase one
 // accepted; the spec now says so.
 static void test_add_64_hex_key_any_case() {
   Rig rig;

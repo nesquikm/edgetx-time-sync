@@ -195,7 +195,7 @@ The firmware keeps the power demand low on purpose:
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
   power-up, so with the defaults **all Wi-Fi activity ends within about 3 minutes of the ESP32 powering up**
-  (3 s + 150 s, plus up to ~8 s for a blocking scan to return: 6.8–7.8 s measured, bench round 3). The setup portal, which only opens on request, is
+  (3 s + 150 s, plus up to ~8 s for a blocking scan to return: 6.8–7.8 s measured on the bench, 2026-12-13). The setup portal, which only opens on request, is
   separate.
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
@@ -278,7 +278,6 @@ engineering precautions (🟡), not measured results:
 | **GPIO20** | D7 / 20 (often "RX") | RX of the one-connector cable: Lua-link requests at 115200 |
 | **GPIO21** | D6 / 21 (often "TX") | NMEA output for the **two-connector** install, and the CRSF builds' bay pin |
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 **Auto mode.** From power-up, and whenever no valid Lua-link request has arrived for about 90 s, the firmware also
 sends the NMEA stream on GPIO6 at 9600 baud. The first valid request switches GPIO6 back to link replies at 115200.
 So one cable works whether the radio's port is set to **GPS** or to **LUA**. GPIO21 keeps sending NMEA all the time,
@@ -316,7 +315,6 @@ Nothing detects an overrun: the DMA write position laps the read position, and t
 bytes. A Lua script drains it at best every ~50 ms, as the lowest-priority task. So on a monochrome radio any reply
 longer than 31 bytes is silently corrupted.
 
-<!-- PENDING: firmware TIME command and RXWIN reply chunking -->
 The firmware therefore keeps replies for monochrome radios short: a dedicated time request whose reply is at most
 30 bytes, and longer replies sent in short chunks that the radio paces. The client empties the ring before every
 request. Details: [lua-link.md](lua-link.md).

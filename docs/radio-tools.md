@@ -31,7 +31,6 @@ each size and check that nothing overflows, ✅ simulated), and it reads from th
 in GPS mode and which in LUA mode, so its checks and hints name your ports. With a LUA port and **no** GPS port it
 takes you for the [LUA-only route](lua-only-route.md) and checks that route's settings instead (below).
 
-<!-- PENDING: firmware auto mode (one-connector installs: the Test bullet below) -->
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
 - **Sync now**: opens a sync window at once, as at power-up. The ESP32 can't answer while the attempt starts (about
@@ -132,7 +131,6 @@ the menu. On the host (Lua 5.3 with EdgeTX's 32-bit numbers, but 64-bit pointers
 launcher, the core and one page keep 34-38 KB from source (26-28 KB from stripped bytecode); compiling a page peaks at
 up to 47 KB. ❓ Not measured on a radio.
 
-<!-- PENDING: firmware TIME command and RXWIN reply chunking -->
 Monochrome radios read the port through a 32-byte buffer, so the firmware sends them short replies
 ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)). While any tool is open, the
 LUA-only route's background script pauses.
@@ -144,7 +142,7 @@ silence is a hold-up, not a lost line: it sends the request once more (never `SY
 piece, and says *No answer* only after 15 s without any reply (a piece still missing 12 s after its `+` won't come:
 then `RXWIN 24` and the request again). Replies that keep arriving damaged (a reply's start, never a whole one,
 after 3 tries; the copy sent into a silence doesn't count) end in *Garbled reply*, not *No answer*: the ESP32 does
-answer (since 2026-12-13, round 5). After 80 s without a request it sends `RXWIN 24` again first (the ESP32
+answer (since 2026-12-13). After 80 s without a request it sends `RXWIN 24` again first (the ESP32
 resets the window when its pin goes back to NMEA after 90 s). It empties the port before each request. A firmware without `RXWIN` answers
 `ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
 so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.

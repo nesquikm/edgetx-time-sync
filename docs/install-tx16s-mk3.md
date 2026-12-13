@@ -14,7 +14,6 @@ details. The sourced electrical facts are in [electrical.md §3](electrical.md#3
 **Recommended: one connector on UART5 (AUX1).** One 4-wire JST-GH pigtail from the UART5 header to the ESP32 carries
 power and both signals. Each signal wire has a 1 kΩ resistor at the ESP32 end. No diode.
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 - Set AUX1 to **GPS** normally: the clock syncs in every model, and there is nothing else to set up.
 - Set AUX1 to **LUA** for a while when you want the radio tool (status, test, networks, firmware update), then back
   to GPS. The ESP32 answers the tool on the same wires, and goes back to sending NMEA about 90 s after the tool's
@@ -53,7 +52,6 @@ the radio's: the ESP32's TX goes to the header's RX.
 
 ## Wiring
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 ![One connector on the TX16S MK3's UART5 header](wiring-tx16s-mk3-uart5.svg)
 
 ```

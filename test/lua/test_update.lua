@@ -753,7 +753,7 @@ do -- UAPPLY's reply never comes (the ESP32 restarted slowly): the outcome comes
   count("transfer: apply")
 end
 
-do -- a ~0.5 s boot (bench round 3: the first reply 0.59 s after UAPPLY's OK): the HELLO at 0.2 s finds the
+do -- a ~0.5 s boot (bench, 2026-12-13: the first reply 0.59 s after UAPPLY's OK): the HELLO at 0.2 s finds the
   -- ESP32 still booting, the next goes 1 s later (its timeout), well inside the 2 s that a trial boot holds its
   -- first sync attempt for the confirmation (spec §7.4, src trial_hold.h)
   local r = ok_with({ boot_ms = 500 }, "fast boot")
@@ -1084,7 +1084,7 @@ do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply t
   check(not has(r.text, "CRC"), "UINFO: ER CRC, then silence: the stale ER isn't named")
   check(took >= U.REBOOT_WAIT, "UINFO: ER CRC, then silence: waited the whole 30 s (" .. took .. ")")
   -- the confirming HELLO at ~28 s, then the confirmed firmware's sync attempt silences it for ~6 s: past
-  -- the 30 s, but a reply came less than 15 s ago, so it keeps asking (round-lua observation 1)
+  -- the 30 s, but a reply came less than 15 s ago, so it keeps asking (bench, 2026-12-13)
   r, conf, took, n = run(function(w, k)
     if w == "HELLO" and k <= 27 then return "silent" end
     if w == "UINFO" and k <= 6 then return "silent" end

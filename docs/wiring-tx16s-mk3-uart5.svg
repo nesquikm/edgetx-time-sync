@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="540" viewBox="0 0 940 540" font-family="Helvetica, Arial, sans-serif" font-size="14">
   <title>edgetx-time-sync wiring: ESP32-C3 to the TX16S MK3 UART5 (AUX1) header, one connector</title>
-  <!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
   <rect x="0" y="0" width="940" height="540" fill="#ffffff"/>
   <text x="470" y="34" text-anchor="middle" font-size="20" font-weight="bold">ESP32-C3 → TX16S MK3 UART5 / AUX1 header (one connector)</text>
   <text x="470" y="56" text-anchor="middle" font-size="13" fill="#a00">Silkscreen order on a reported board: GND, 5V, RX, TX. MEASURE YOURS FIRST (docs/electrical.md §2)</text>

@@ -119,12 +119,12 @@ static_assert(TSYNC_LINK_AUTO_HOLD_S >= 66 && TSYNC_LINK_AUTO_HOLD_S <= 3600, "T
 // Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
 // descriptor (docs/lua-link.md §7.1). Bump on a release.
 #ifndef TSYNC_FW_VERSION
-#define TSYNC_FW_VERSION "0.1.0"
+#define TSYNC_FW_VERSION "0.2.0"
 #endif
 // The full version: plus "+<commit>" when the build defines TSYNC_FW_REV
 // (set by tools/fw_version.py from git: the 7-digit short hash, followed by
 // "-dirty" when the work tree had uncommitted changes, e.g.
-// "0.1.0+1a2b3c4-dirty"; a build without git just has the semver). At most
+// "0.2.0+1a2b3c4-dirty"; a build without git just has the semver). At most
 // 32 characters of 0x21..0x7E except '*' (a link field and the image
 // descriptor's version; main.cpp checks the length).
 #ifdef TSYNC_FW_REV
@@ -182,7 +182,7 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 // The NMEA task's FreeRTOS priority: above the Wi-Fi task (23 in ESP-IDF
 // 4.4), so the Wi-Fi driver's CPU-bound work at a join's start (it held the
 // loop 0.32-0.38 s on the bench, and a task of priority 3 more than 300 ms
-// once: round 3, 2026-12-13) can't hold the stream off past EdgeTX's ~200 ms.
+// once: bench, 2026-12-13) can't hold the stream off past EdgeTX's ~200 ms.
 // The task runs ~1 ms per period. A flash write still stops it (cache off):
 // see docs/lua-link.md §5. 3 = the priority before 2026-12-13.
 #ifndef TSYNC_NMEA_TASK_PRIORITY
@@ -193,9 +193,9 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 // The UART must match the model's external module baud rate. The firmware
 // starts at TSYNC_CRSF_BAUD and, while no valid frame arrives for
 // TSYNC_CRSF_BAUD_SWITCH_MS, alternates with TSYNC_CRSF_BAUD_ALT (0 = don't).
-// EdgeTX's default is 115200 where SPORT_MAX_BAUDRATE is undefined or below
-// 400000 (every STM32H7 radio, the TX16S MK3 among them) and 400000 elsewhere
-// (docs/crsf-bay.md, which recommends 400k).
+// EdgeTX's default baud rate: 115200 where SPORT_MAX_BAUDRATE is undefined or
+// below 400000 (every STM32H7 radio, the TX16S MK3 among them); 400000 on
+// every other radio. docs/crsf-bay.md recommends 400k.
 #ifndef TSYNC_CRSF_BAUD
 #define TSYNC_CRSF_BAUD 400000
 #endif
@@ -242,14 +242,16 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #ifndef TSYNC_WIFI_MIN_RSSI
 #define TSYNC_WIFI_MIN_RSSI -85
 #endif
-// lwIP SNTP waits 15 s (plus a random 0-5 s start delay) before moving on to
-// the next server, so 30 s gives the second server a chance. The start delay
-// (esp_random() % 5000 ms in sntp_init(), compiled into the precompiled
-// liblwip: no define changes it) is most of a fast sync's NTP time: 0.2-5.1 s,
-// spread evenly, on the bench (round 4).
+// How long a connected attempt waits for an NTP answer. The firmware's own
+// client (lib/tsync_core/ntp_client.h) asks server 1 at once, server 2 after
+// 1.5 s and server 3 after 3 s, and each again every 2 s, so a lost exchange
+// costs ~2 s; a normal sync answers within a round trip of the join. 30 s
+// also covers DNS lookups that fail and are retried (lwIP gives up on one
+// after ~7 s). 10..120.
 #ifndef TSYNC_NTP_TIMEOUT_S
 #define TSYNC_NTP_TIMEOUT_S 30
 #endif
+static_assert(TSYNC_NTP_TIMEOUT_S >= 10 && TSYNC_NTP_TIMEOUT_S <= 120, "TSYNC_NTP_TIMEOUT_S: 10..120");
 // If a sync attempt fails, try again this much later, at most this often.
 #ifndef TSYNC_RETRY_INTERVAL_S
 #define TSYNC_RETRY_INTERVAL_S 30
@@ -274,16 +276,11 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #endif
 static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYNC_HOURS: 0..500");
 
-// Anycast services first (one address, answered by a nearby site), the pool last.
-// lwIP SNTP asks one server at a time, starting each attempt at the server
-// where the boot's previous attempt ended (its index survives sntp_stop();
-// a restart resets it to server 1), and moves on only after 15 s without an
-// answer. With pool.ntp.org first, a pool member that didn't answer cost the
-// first attempt after a boot 20-23 s, or a full 30 s timeout (bench round 4,
-// 2026-12-13: 4 of 15 boots), while every attempt that started on a server
-// that had answered took 0.2-5.1 s (time.google.com after a failover, else
-// pool.ntp.org). Before 2026-12-13 (round 5)
-// the order was pool.ntp.org, time.google.com, time.cloudflare.com.
+// The NTP servers, in the order they are first asked (1.5 s apart; all
+// three are looked up at once). Anycast services first (one address,
+// answered by a nearby site), the pool last. IPv4; a name or an address.
+// Before 2026-12-13 the order was pool.ntp.org, time.google.com,
+// time.cloudflare.com, asked one at a time by lwIP's SNTP client.
 #ifndef TSYNC_NTP_SERVER_1
 #define TSYNC_NTP_SERVER_1 "time.cloudflare.com"
 #endif

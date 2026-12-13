@@ -1,9 +1,9 @@
 # PlatformIO extra script (the ESP32-C3 environments only): stamps the git
 # commit into the firmware version, TSYNC_FW_REV = the 7-digit short hash of
-# HEAD, so the image's descriptor reads e.g. "0.1.0+1a2b3c4" (src/config.h,
+# HEAD, so the image's descriptor reads e.g. "0.2.0+1a2b3c4" (src/config.h,
 # docs/lua-link.md §7.1). A work tree with changes (`git status --porcelain`
 # lists anything: modified, staged, deleted or untracked files that aren't
-# ignored) gives "<hash>-dirty", e.g. "0.1.0+1a2b3c4-dirty": such a build is
+# ignored) gives "<hash>-dirty", e.g. "0.2.0+1a2b3c4-dirty": such a build is
 # not that commit. Without git, outside a work tree, or with any other
 # answer, nothing is defined and the version stays the plain semver.
 # Only the commit goes in: no paths, no user or host names.

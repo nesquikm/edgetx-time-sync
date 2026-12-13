@@ -6,6 +6,10 @@
 TimeSync **{{VERSION}}**: CI build of commit `{{COMMIT}}` (the tag `{{TAG}}`). The TimeSync tool and the USB log
 show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
+## Changes since the last release
+
+What changed in {{VERSION}}, and in every release before it: [CHANGELOG.md]({{REPO_URL}}/blob/{{TAG}}/CHANGELOG.md).
+
 Coming from **v0.1.0**: that firmware's Wi-Fi setup network is still called **`TX16S-TimeSync`** until you update
 it; this release's is **`TimeSync-Setup`**.
 

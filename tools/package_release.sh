@@ -25,7 +25,8 @@
 #
 # Refuses (nothing is released unless it ends with "release set ready"; after a refusal the files it
 # wrote into <outdir> are removed again):
-#   - a version that isn't X.Y.Z or isn't config.h's, a HEAD without a 7-hex short hash;
+#   - a version that isn't X.Y.Z or isn't config.h's, a HEAD without a 7-hex short hash, a
+#     CHANGELOG.md without a "## <version>" section;
 #   - a secrets.h (any case) anywhere in the tree outside .git and .pio, with or without --no-build;
 #   - an <outdir> in the repo that git doesn't ignore, or one that isn't empty;
 #   - a missing image; an app image without a valid head, appended SHA-256 or descriptor
@@ -101,6 +102,10 @@ repo_url="${repo_url%/}"
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "version '$version' isn't X.Y.Z"
 cfg_version="$(sed -n 's/^#define TSYNC_FW_VERSION "\([^"]*\)"[[:space:]]*$/\1/p' "$root/src/config.h")"
 [ "$version" = "$cfg_version" ] || die "version $version isn't TSYNC_FW_VERSION in src/config.h ('$cfg_version')"
+# The notes point at CHANGELOG.md for what changed: it must have this version's section.
+version_re="$(printf '%s' "$version" | sed 's/\./\\./g')"
+[ -f "$root/CHANGELOG.md" ] && grep -Eq "^## $version_re( |\$)" "$root/CHANGELOG.md" ||
+  die "CHANGELOG.md has no '## $version' section (what changed since the last release)"
 rev="$(git -C "$root" rev-parse --short=7 HEAD)" || die "git rev-parse HEAD failed"
 [[ "$rev" =~ ^[0-9a-f]{7}$ ]] || die "HEAD's short hash '$rev' isn't 7 hex digits"
 expected="$version+$rev"

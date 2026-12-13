@@ -45,7 +45,7 @@ DiagWhy classifyJoinFailure(uint16_t reason);
 
 // True for the two reasons that say the handshake timed out (15, 204): the
 // access point's key exchange got no (right) answer in time. A wrong password
-// ends that way, but so does a weak signal (round-lua bench: reason 15 at
+// ends that way, but so does a weak signal (bench: reason 15 at
 // -66 dBm with the right password). Still DiagWhy::Pass (DIAG's why stays
 // PASS for old clients; they tell it apart by DIAG's code).
 bool handshakeTimedOut(uint16_t reason);
