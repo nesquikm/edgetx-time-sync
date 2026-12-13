@@ -1,7 +1,7 @@
 {
   "name": "DNSServer",
   "version": "1.0.0",
-  "description": "Bounds-checked captive-portal DNS server for tx16s-mk3-time-sync. Replaces the arduino-esp32 DNSServer that WiFiManager uses (same class name and API subset).",
+  "description": "Bounds-checked captive-portal DNS server for edgetx-time-sync. Replaces the arduino-esp32 DNSServer that WiFiManager uses (same class name and API subset).",
   "license": "MIT",
   "frameworks": "arduino",
   "platforms": "espressif32",

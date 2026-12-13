@@ -260,7 +260,7 @@ local build time. The release procedure, and how to recover from a failed releas
 Pick either option, or both (and with the [Lua link](#optional-manage-it-from-the-radio-lua-link) wired, the
 radio's TimeSync tool edits the same portal list):
 
-**A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TX16S-TimeSync`**, which closes after
+**A. Setup portal (no recompiling).** The ESP32 opens a Wi-Fi access point **`TimeSync-Setup`**, which closes after
 5 minutes without use, and after 10 minutes in any case (a client that stalls a request can delay that by at most 30 s more: a watchdog then
 switches Wi-Fi off and restarts). Connect to it with a phone, choose *Configure WiFi*, pick
 your network and enter its password. The portal keeps **up to 5 networks** in the ESP32's flash. When the portal
@@ -533,7 +533,7 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 forget "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 test --compare-clock   # sync now, narrated; Δ to this computer
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 diag                   # why the last attempt failed
-python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TX16S-TimeSync; close it
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TimeSync-Setup; close it
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # about 3 minutes; see below
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
 ```
@@ -575,7 +575,7 @@ against `check_nmea.py`.)
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash
       write` under ~100 ms; `sync --wait` ends in `DONE`; `test --compare-clock` ends in `synced` with a clock
       difference of a second or two; `diag` after a wrong password (add a network with a wrong one) says
-      `wrong password?`; `portal --yes` opens `TX16S-TimeSync` and the ESP32
+      `wrong password?`; `portal --yes` opens `TimeSync-Setup` and the ESP32
       restarts when it closes.
 - [ ] (c) `update` with the image of the running version (it asks "reinstall?") ends in `updated` with the USB log
       showing `[ota] the link works: new firmware … confirmed`; then once more with the link wires pulled right

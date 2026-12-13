@@ -1222,7 +1222,7 @@ def cmd_portal(link, a, out):
     # ER PORTAL to a re-send is the success asked for (Link.call); to the first send it means
     # the portal was open already: an error, like any other request then.
     link.call(["PORTAL", "OPEN"])
-    out("setup portal opening: join the ESP32's access point (TX16S-TimeSync) and browse to 192.168.4.1; "
+    out("setup portal opening: join the ESP32's access point (TimeSync-Setup) and browse to 192.168.4.1; "
         "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
 
 

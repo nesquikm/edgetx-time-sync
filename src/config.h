@@ -242,7 +242,7 @@ static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYN
 
 // --------------------------------------------------------- setup portal ----
 #ifndef TSYNC_PORTAL_SSID
-#define TSYNC_PORTAL_SSID "TX16S-TimeSync"
+#define TSYNC_PORTAL_SSID "TimeSync-Setup"
 #endif
 // The setup access point always gets a WPA2 password after first setup:
 //   - TSYNC_PORTAL_PASSWORD (8-63 characters, normally in include/secrets.h;

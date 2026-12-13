@@ -1,5 +1,5 @@
-// tx16s-mk3-time-sync: get UTC from NTP over Wi-Fi and feed it to an EdgeTX
-// radio (RadioMaster TX16S MK3) so the radio sets its own clock.
+// edgetx-time-sync: get UTC from NTP over Wi-Fi and feed it to an EdgeTX
+// radio so the radio sets its own clock.
 //
 // Default route: pose as an NMEA GPS on the radio's internal AUX serial
 // header (AUX port mode = GPS, "Adjust RTC" = ON).
@@ -1673,7 +1673,7 @@ void runPortal() {
   forgetPending();
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
   wm.setConfigPortalBlocking(false);
-  wm.setTitle("TX16S Time Sync");
+  wm.setTitle("TimeSync setup");
   // Wi-Fi setup, our saved-networks page, Exit; no upload/erase buttons on
   // the info page. Hiding is cosmetic: blockPortalRoutes() makes those pages
   // unreachable.
