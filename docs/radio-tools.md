@@ -9,24 +9,27 @@ and an NMEA build of the firmware (the CRSF builds have no link).
 Unzip a release's `TimeSync-lua-<version>.zip` onto the **root** of the SD card, or copy `radio/SCRIPTS/` from the
 repository there. Replace older files when asked.
 
-<!-- PENDING: monochrome tool; LUA-only route (background Lua script) -->
 | On the SD card | What it is |
 |---|---|
-| `/SCRIPTS/TOOLS/TimeSync/` (`main.lua`, `link.lua`, `selftest.lua`, `update.lua`, and an empty `update/` folder) | The colour-screen tool |
-| the monochrome tool, also under `/SCRIPTS/TOOLS/` | The monochrome-screen tool |
-| `/SCRIPTS/FUNCTIONS/<script>.lua` | The background script of the [LUA-only route](lua-only-route.md) |
+| `/SCRIPTS/TOOLS/TimeSync/main.lua` | The tool's entry (*TimeSync* in the tools list): it loads `color.lua` on a colour radio (where the `lvgl` module exists), `mono.lua` on a monochrome one |
+| `/SCRIPTS/TOOLS/TimeSync/` `color.lua`, `link.lua`, `selftest.lua`, `update.lua`, and an empty `update/` folder | The colour-screen tool |
+| `/SCRIPTS/TOOLS/TimeSync/` `mono.lua`, `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua` | The monochrome-screen tool (one page file loaded at a time) |
+| `/SCRIPTS/FUNCTIONS/tsync.lua` | The background clock of the [LUA-only route](lua-only-route.md) (a Global Function) |
 
-Open a tool from **SYS → Apps** (EdgeTX 2.12; **Tools** in 3.x), or the tools page of a monochrome radio. Set the
-port the ESP32 is wired to to **LUA** first. On a one-connector install that port is normally in **GPS** mode: switch
-it to LUA, use the tool, and switch it back. Only one port can be in LUA mode.
+Both tools are one folder, so one zip serves every radio; a radio ignores the other tool's files. Open the tool from
+**SYS → Apps** (EdgeTX 2.12 colour; **Tools** in 3.x), or the *Tools* page of a monochrome radio (SYS, then page to
+*Tools*). Set the port the ESP32 is wired to to **LUA** first. On a one-connector install using the GPS port route
+that port is normally in **GPS** mode: switch it to LUA, use the tool, and switch it back. On the LUA-only route it
+stays in LUA mode. Only one port can be in LUA mode.
 
 ## The colour tool
 
 For colour radios with EdgeTX 2.12.6 or later (it uses the LVGL tool API).
 
-<!-- PENDING: monochrome tool and colour-tool layout for every colour screen -->
-It fits every colour screen size, and it reads from the radio's saved settings which port is in GPS mode and which in
-LUA mode, so its checks and hints name your ports.
+It fits every colour screen size (800×480, 480×272, 480×320, 320×480 and 320×240: the Lua tests build every page at
+each size and check that nothing overflows, ✅ simulated), and it reads from the radio's saved settings which port is
+in GPS mode and which in LUA mode, so its checks and hints name your ports. With a LUA port and **no** GPS port it
+takes you for the [LUA-only route](lua-only-route.md) and checks that route's settings instead (below).
 
 <!-- PENDING: firmware auto mode (one-connector installs: the Test bullet below) -->
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
@@ -45,6 +48,20 @@ LUA mode, so its checks and hints name your ports.
   port modes, *Port power*, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. Settings a script can see
   are marked (from the saved settings; on EdgeTX 3.0 also which port is in LUA mode). The tool keeps asking meanwhile
   and says when it finds the ESP32.
+- **The LUA-only route** (a port in LUA mode, none in GPS mode): the Test page reads the ESP32's time with `TIME` and
+  says whether EdgeTX will correct the radio's clock (more than 20 s off) when `tsync` next sends it; it doesn't
+  watch a GPS port. If the clock is off, **Set the clock now** asks `TIME` again and hands that fresh value to EdgeTX
+  exactly as `tsync.lua` would (the same *Date* sensor, date then time), then reads the clock 1.5 s later and says
+  whether EdgeTX took it. That is safe while the tool is open: `tsync.lua` is paused then, and EdgeTX applies its
+  own rules either way (more than 20 s off, once a minute, never in its first minute, not at 00:00 or 23:59 UTC); if
+  its once-a-minute window is used up the tool says so: try again a minute later. The Test page warns, and *What to
+  check* marks: *Adjust RTC*, a Global Function running `tsync` (from the saved settings' `customFn`: switch ON,
+  enabled), and the *Date* sensor in the current model (`model.getSensor`). On EdgeTX 3.0 (`model.setSensor`) *What
+  to check* has a **Create the Date sensor** button; on 2.12 it says how to discover or add it. `tsync` asks with
+  `TIME`, which v0.1.0 lacks: with such a firmware the Test page says to update it instead of promising a
+  correction. On a radio that also has GPS mode (`getTxGPS()` is not nil there), a LUA port without a GPS port may
+  just be a one-connector GPS port route switched to LUA for the tool: both pages then add that on that route you
+  switch the port back to GPS afterwards and need neither `tsync` nor the sensor.
 - **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have *Up*,
   *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
   Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
@@ -63,18 +80,45 @@ in flight. While the setup portal runs, the tool says the portal is open until t
 
 ## The monochrome tool
 
-<!-- PENDING: monochrome tool -->
-For monochrome radios. It shows the **status**, runs the **test** and the clock
-comparison, starts **Sync now**, lists the **networks** and moves them **up**, **down** or **forgets** them, and
-opens the **setup portal**. It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out:
-`ENABLE_LUA_POPUP_INPUT` is never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone
-[setup portal](wifi-setup.md). It has no firmware update either: on a monochrome radio, update the ESP32 over USB
+For monochrome radios (128×64 and 212×64 screens), EdgeTX 2.12. 🟡 Simulated only (test/lua/test_mono.lua: both screen
+widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet run on a radio. A menu (*ENTER* opens,
+*RTN/EXIT* goes back, the wheel or +/- keys move) with:
+- **Status**: firmware, synced or not, the ESP32's UTC, the last sync, the sync state, the network with its signal,
+  the NTP server, Wi-Fi on/off. Read again every 2 s.
+- **Test clock**: the ESP32's UTC (`TIME`) against the radio's clock (local time minus your *Time zone*, read from
+  `/RADIO/radio.yml`), the difference, and whether EdgeTX will correct it (more than 20 s). *ENTER* sets the clock
+  now, as on the colour tool, and says whether EdgeTX took it.
+- **Sync now**: starts a sync and follows it (joining Wi-Fi, NTP, synced or failed). The ESP32 doesn't answer for
+  2-4 s while it scans; the page says so and keeps waiting.
+- **Networks**: the priority list (`*` = from `secrets.h`, fixed). *ENTER* on a portal entry: **Up**, **Down**,
+  **Forget** (asks first), **Back**.
+- **Setup portal**: opens the phone setup portal (asks first).
+- **Setup check**: what the [LUA-only route](lua-only-route.md) needs: a port in LUA mode, *Adjust RTC*, the Global
+  Function running `tsync` (and the radio's Global Functions not turned off), the *Date* sensor in this model
+  (*ENTER* creates it on EdgeTX 3.0).
+
+It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out: `ENABLE_LUA_POPUP_INPUT` is
+never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone [setup portal](wifi-setup.md). It has
+no firmware update either: an update is a 1.2 MB transfer of 192-byte chunks with hex encoding, a lot of code for a
+radio whose Lua heap is tens of KB. On a monochrome radio, update the ESP32 over USB
 ([firmware.md](firmware.md#download-a-release)), unplugged from the radio first.
+
+**Memory.** A monochrome radio compiles each `.lua` itself into a small Lua heap, so the tool is a core (`mono.lua`:
+the link, the menu, drawing) plus one page file at a time, loaded when a page opens and dropped when you go back to
+the menu. On the host (Lua 5.3 with EdgeTX's 32-bit numbers, but 64-bit pointers, so above the radio's real need) the
+launcher, the core and one page keep 34-38 KB from source (26-28 KB from stripped bytecode); compiling a page peaks at
+up to 47 KB. ❓ Not measured on a radio.
 
 <!-- PENDING: firmware TIME command and RXWIN reply chunking -->
 Monochrome radios read the port through a 32-byte buffer, so the firmware sends them short replies
 ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)). While any tool is open, the
 LUA-only route's background script pauses.
+
+The monochrome tool asks for them: `RXWIN 24` before its first request and again after any timeout (the ESP32 may
+have restarted meanwhile), then it puts each longer reply together from 24-byte pieces with `+<offset>`
+([lua-link.md §3.1](lua-link.md)). It empties the port before each request. A firmware without `RXWIN` answers
+`ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
+so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.
 
 ## Updating the firmware from the radio
 

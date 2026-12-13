@@ -26,14 +26,14 @@ if ! "$lua" -e 'if math.maxinteger ~= 2147483647 then os.exit(1) end'; then
   exit 2
 fi
 
-# test_main.lua builds the tool's pages: it runs once per colour screen size (logical LCD_W x LCD_H):
+# test_color.lua builds the colour tool's pages: it runs once per colour screen size (logical LCD_W x LCD_H):
 # TX16S MK3; TX16S MK1/MK2, T16, T18, X10, H17...; TX15, GX15, T15, PL18...; NV14, EL18, NB4+ (portrait);
 # GX10, V12, PA01.
 SCREENS="800x480 480x272 480x320 320x480 320x240"
 
 status=0
 for t in "$here"/test_*.lua; do
-  if [ "$(basename "$t")" = test_main.lua ]; then
+  if [ "$(basename "$t")" = test_color.lua ]; then
     for lcd in $SCREENS; do
       echo "== $(basename "$t") ($lcd)"
       if ! TSYNC_LCD="$lcd" TSYNC_ROOT="$root" "$lua" "$t"; then status=1; fi

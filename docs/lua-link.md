@@ -19,7 +19,7 @@ record kind it doesn't know:
 | Side | Code | Tests |
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), `link_pin.h` (auto mode, §1.1), glue in `src/main.cpp` | `test/test_lua_link`, `test/test_link_pin` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua`, a launcher: the colour tool `color.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) or the monochrome tool `mono.lua` (+ `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`); the LUA-only route's background clock `radio/SCRIPTS/FUNCTIONS/tsync.lua` (`TIME` only); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API); `tsync.lua` also inside EdgeTX 2.12.6's own test build (`test/edgetx/run.sh`, §6.3) |
 | Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero), a client like the radio's tool: it needs a real ESP32 | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
@@ -452,14 +452,19 @@ replay cache.
 
 ## 6. The radio tool
 
-`radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* as
-**TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), any colour screen: the layout follows
-`LCD_W` (800×480, 480×272, 480×320, 320×480 and 320×240 are tested; narrow screens wrap rows and stack fields). On a
-B&W radio it only says that it needs a colour screen, if the radio has the memory to compile the tool at all (not
-tried on one: compiling `main.lua` takes about 200 KB on a host Lua, so EdgeTX may report "not enough memory"
-instead). In *SYS → Hardware*, set the AUX port wired to the link to **LUA** and the one wired to the NMEA output to
-**GPS** (only one port per mode). The tool reads which port has which role from the radio's settings (below) and
-names the real ports; it assumes neither AUX1 nor AUX2. Screens:
+`radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* (colour)
+or *Tools* (monochrome) as **TimeSync**. `main.lua` holds only the `-- TNS|TimeSync|TNE` header (EdgeTX lists a tool
+by it) and a launcher: where the `lvgl` module exists (colour radios, `lua/CMakeLists.txt:45-49` @v2.12.6 ✅) it
+loads `color.lua`, otherwise `mono.lua` (§6.2), with `loadScript`, and returns that tool's table. If the file is
+missing it shows which one and waits for *RTN/EXIT*. Neither tool is compiled on the other kind of radio.
+
+### 6.1 The colour tool
+
+EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), any colour screen: the layout follows `LCD_W` (800×480,
+480×272, 480×320, 320×480 and 320×240 are tested; narrow screens wrap rows and stack fields). In *SYS → Hardware*,
+set the AUX port wired to the link to **LUA** and the one wired to the NMEA output to **GPS** (only one port per
+mode), or, for the [LUA-only route](lua-only-route.md), only a port to **LUA**. The tool reads which port has which
+role from the radio's settings (below) and names the real ports; it assumes neither AUX1 nor AUX2. Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
@@ -477,6 +482,21 @@ names the real ports; it assumes neither AUX1 nor AUX2. Screens:
   the NMEA stream on the GPS port are separate wires: the ESP32 keeps sending NMEA during the test. It warns when no
   port is in GPS mode (whichever port that is). With a firmware that predates
   `DIAG` the test still runs, with the phases `STATUS` can tell.
+- **Test in the LUA-only route** (a LUA port, no GPS port, and `radio.yml` read: with the settings unread, or lagging
+  a port change, the tool keeps asking for a GPS port): after the sync it reads `TIME` (`STATUS` on a firmware
+  without it) and shows the difference with what `tsync.lua` will do: more than 20 s and EdgeTX corrects it when
+  the Global Function next sends the time (it is paused while the tool is open). No GPS watch. **Set the clock
+  now** (shown when the clock is more than 20 s off and the firmware has `TIME`): a fresh `TIME`, then the two
+  values `tsync.lua` sends, on the same *Date* sensor (id `0x5453`, subId 0, instance 1; date then time,
+  `UNIT_DATETIME`), skipped in the minutes EdgeTX skips; 1.5 s later another `TIME` and the page says whether EdgeTX
+  took it (|Δ| ≤ 3 s). With a firmware without `TIME` (v0.1.0) it says that `tsync.lua` can't work until the
+  firmware is updated, instead of the verdict. On a radio that has GPS mode (`getTxGPS()` returns a table; nil
+  without `INTERNAL_GPS`, `lua/api_general.cpp:1464-1483` @v2.12.6 ✅) the page and *What to check* add that a
+  one-connector GPS port route user switches the port back to GPS and needs neither the script nor the sensor. Pushing from the tool is safe: the background script is paused, so nothing else uses
+  EdgeTX's once-a-minute window meanwhile, and EdgeTX's own rules still decide; a push that lands while the window is
+  closed is ignored and the page says to try again in a minute. The warnings: *Adjust RTC* off; no Global Function
+  running `tsync` (from `radio.yml`'s `customFn`: `func: PLAY_SCRIPT`, `def: "tsync,<enabled>,<repeat>"`, switch
+  `ON`; or `radioGFDisabled: 1`); no *Date* sensor in the current model (`model.getSensor`, slots 0-59).
 - **What to check** (opens by itself the first time `HELLO` gets no answer, and from the Status page while the ESP32
   doesn't answer): a short checklist (an AUX port = LUA, the other = GPS with *Port power* ON, the wiring, an NMEA
   firmware build, the bench test), naming the ports as set; when a role is missing it asks for it on the other AUX
@@ -485,7 +505,10 @@ names the real ports; it assumes neither AUX1 nor AUX2. Screens:
   assumed to take its power there) live from `serialGetPower` where it exists. Radios without a switchable AUX 5 V,
   and the simulator, have no `serialGetPower`: the mark then says "not switchable: check your wiring" (unless the
   saved setting says ON), never "OFF". EdgeTX writes a changed setting to `radio.yml` up to 15 s later, so after
-  changing a port, reopen the page; where the live LUA port clashes with the file, the GPS mark says so.
+  changing a port, reopen the page; where the live LUA port clashes with the file, the GPS mark says so. In the
+  LUA-only route the list is that route's: the LUA port, its *Port power* (the ESP32 takes its power there), *Adjust
+  RTC*, the Global Function, the *Date* sensor (with a **Create the Date sensor** button on EdgeTX 3.0, which has
+  `model.setSensor`; on 2.12 how to discover it or add it by hand), the one-connector wiring, the firmware.
 - **Networks**: the priority list; `secrets.h` entries greyed (read-only); portal entries with *Up*, *Down*,
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).
@@ -504,6 +527,52 @@ names the real ports; it assumes neither AUX1 nor AUX2. Screens:
 The tool drains the LUA port's receive buffer when it starts (bytes that arrived while no script read them), polls
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
 simulator; the ESP32 is powered from the GPS port anyway).
+
+### 6.2 The monochrome tool
+
+128×64 and 212×64 screens, EdgeTX 2.12: `lcd.*` drawing and `EVT_VIRTUAL_*` keys only, the standard 6×8 font (21 or
+35 characters a line, 7 lines under the title). A menu: *Status*, *Test clock*, *Sync now*, *Networks*, *Setup
+portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV* scroll or move the cursor.
+
+- **Memory.** `mono.lua` is the core (the link, the menu, drawing); each page group is its own file, loaded with
+  `loadScript` when a page opens and dropped (and the heap collected) when the menu shows: `monostat.lua` (Status,
+  Sync now), `monoclk.lua` (Test clock), `monochk.lua` (Setup check), `mononet.lua` (Networks, Setup portal). It
+  doesn't load `link.lua`: it checks a reply's CRC, id and field count, and the page reads the fields it shows. On
+  the host (LUA_32BITS, 64-bit pointers: an upper bound) the launcher, the core and the largest page keep 38 KB from
+  source and 28 KB from stripped bytecode; compiling a page peaks at 47 KB.
+- **The link.** One request at a time. Before its first request, and again after any timeout, it sends `RXWIN 24`
+  (§3.1), because the ESP32 may have restarted and forgotten it; `TIME` goes without (never paced). It drains the
+  port before each request, drops noise in front of `TS1 `, and puts a paced reply together: each 24-byte piece is
+  asked for with `+<bytes so far>` as soon as it is complete, or again after 0.2 s with nothing new; a reply that
+  keeps coming in pieces extends the 1 s timeout. A timeout re-sends (3 tries, each with `RXWIN` first); `ER CRC` and
+  `ER FORMAT` re-send; `ER RATE`/`ER WAIT` wait 1 s/0.5 s and re-send. `ER UNKNOWN` to `RXWIN` (a firmware without
+  it) is remembered and shown: update the firmware.
+- **Status**: `HELLO` once, then `STATUS` every 2 s. **Sync now**: `SYNC`, then `STATUS` every second until DONE,
+  GAVEUP or NONETS after the window ran (a timeout during the scan is the expected silence, tolerated for 15 s;
+  give-up after 190 s). **Networks**: `NET 0, 1, ...`; on a portal entry *Up*, *Down*, *Forget* (asks first).
+  **Setup portal**: `PORTAL OPEN` after a confirmation.
+- **Test clock**: `TIME` against the radio's clock (`getRtcTime`, or `getDateTime`; local) minus the *Time zone*
+  from `/RADIO/radio.yml`. *ENTER* with more than 20 s off: a fresh `TIME`, the two `tsync.lua` values (the *Date*
+  sensor must exist), and a check 1.5 s later, as on the colour tool.
+- **Setup check**: from `radio.yml` (a small reader of its own: top-level keys, `serialPort`'s modes and
+  `customFn`'s entries) and the model: a port in LUA mode, *Adjust RTC*, the Global Function running `tsync` (switch
+  `ON`, enabled; any enabled entry counts; not with `radioGFDisabled: 1`), the *Date* sensor (*ENTER* creates it with `model.setSensor` on EdgeTX 3.0). Nothing is sent.
+- **No text entry** (`popupInput` is compiled out) and **no firmware update** (USB only): add networks in the setup
+  portal.
+
+### 6.3 The background clock (`tsync.lua`)
+
+`radio/SCRIPTS/FUNCTIONS/tsync.lua`, run as a Global Function (*Lua Script* `tsync`) for the
+[LUA-only route](lua-only-route.md); it uses only `TIME`. It does nothing for the first 61 s after power-on (EdgeTX
+ignores clock updates then), then about every 65 s: drains the port, sends `TIME`, reads the reply for 1 s (one
+re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
+more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
+is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
+subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It sends nothing in the minutes EdgeTX
+skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0: asks again in 20 s. `ER`: 65 s. No answer: it
+backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits. EdgeTX 2.12.6's own test build runs it as a
+Global Function on an X10 and a Boxer target (`test/edgetx/run.sh`, `test/edgetx/tsync_real.cpp`). Host
+heap: 8 KB kept from source, 3 KB from stripped bytecode.
 
 ## 7. Firmware update over the link
 

@@ -6,7 +6,7 @@
 -- floats), so all arithmetic is integer ('//', '%', '&'), never '/'. No string metatable on the
 -- radio: string.sub(s, ...), never s:sub(...). No os/utf8/coroutine/debug.
 --
--- Loaded by main.lua: local link = loadScript("/SCRIPTS/TOOLS/TimeSync/link.lua")()
+-- Loaded by color.lua: local link = loadScript("/SCRIPTS/TOOLS/TimeSync/link.lua")()
 
 local M = {}
 

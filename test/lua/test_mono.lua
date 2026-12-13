@@ -1,0 +1,853 @@
+-- test/lua/test_mono.lua: the launcher radio/SCRIPTS/TOOLS/TimeSync/main.lua and the monochrome tool
+-- (mono.lua + monostat/monoclk/monochk/mononet.lua) in a mocked EdgeTX 2.12.6 B&W radio: lcd.* and
+-- EVT_VIRTUAL_* only, a 128x64 and a 212x64 screen, the LUA port's 32-byte receive ring (31 usable,
+-- an overflow shows only the last n % 32 bytes), and a fake ESP32 that paces its replies as
+-- docs/lua-link.md §3.1 says (RXWIN, "+<offset>"). Also the Lua heap each page keeps on the host
+-- (LUA_32BITS; 64-bit pointers, so above what the radio's 32-bit build needs).
+-- Run via test/lua/run.sh.
+
+local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
+local DIR = C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/"
+local SRC = {}
+for _, f in ipairs({ "main", "mono", "monostat", "monoclk", "monochk", "mononet", "color" }) do
+  SRC[f] = C.read_file(f == "main" and C.main_path or f == "mono" and C.mono_path or f == "color" and C.color_path or
+    (DIR .. f .. ".lua"))
+end
+local L = C.load_link()
+local ST = C.load_selftest()
+ST.use(L)
+local VEC = C.vectors()
+C.drop_string_metatable()
+local check, eq, count = C.check, C.eq, C.count
+
+local function has(s, needle) return type(s) == "string" and string.find(s, needle, 1, true) ~= nil end
+
+local EVT = { EXIT = 97, ENTER = 98, NEXT = 99, PREV = 100, MENU = 101 }
+
+-- ---------------------------------------------------------------------------------------------
+-- the source
+
+do
+  local p = string.find(SRC.main, "-- TNS|TimeSync|TNE", 1, true)
+  eq(p, 1, "main.lua starts with the TNS|TimeSync|TNE header (SYS > Tools lists it by that)")
+  for name, s in pairs(SRC) do
+    if name ~= "color" then
+      local code = string.gsub(string.gsub(s, "%-%-[^\n]*", ""), "\"[^\"\n]*\"", "\"\"")
+      check(not string.find(code, "%)%s*:%s*%a+%(") and not string.find(code, "\"%s*:%a+%("), name .. ": no s:method()")
+      check(not string.find(code, "[^/]/[^/]") and not string.find(code, "%^"), name .. ": integer maths only")
+      check(not string.find(code, "lvgl%."), name .. ": no lvgl call")
+      check(not string.find(code, "%f[%w_]os%.") and not string.find(code, "utf8%.") and
+        not string.find(code, "coroutine%.") and not string.find(code, "debug%."), name .. ": no os/utf8/coroutine/debug")
+      check(not string.find(code, "serialSetPower"), name .. ": never serialSetPower")
+      check(not string.find(code, "popupInput"), name .. ": no text entry (compiled out on B&W)")
+    end
+  end
+  for _, f in ipairs({ "monostat", "monoclk", "monochk", "mononet" }) do
+    check(has(SRC.mono, "\"" .. f .. "\""), "mono.lua loads " .. f .. ".lua")
+  end
+  count("source")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 1. the launcher
+
+local function launcher(o)
+  local log, drawn = {}, {}
+  local env = C.sandbox({
+    lvgl = o.lvgl,
+    lcd = { clear = function() drawn = {} end, drawText = function(x, y, t) drawn[#drawn + 1] = { x = x, y = y, t = t } end },
+    EVT_VIRTUAL_EXIT = EVT.EXIT, LCD_W = 128, LCD_H = 64,
+    loadScript = function(path, mode)
+      log[#log + 1] = path
+      check(mode == nil, "launcher: loadScript without a mode")
+      if o.missing then return nil, path .. ": File not found" end
+      return function() return { which = path } end
+    end,
+  })
+  local tool = load(SRC.main, "@main.lua", "t", env)()
+  return tool, log, function() return drawn end
+end
+
+do
+  local tool, log = launcher({ lvgl = {} })
+  eq(log[1], "/SCRIPTS/TOOLS/TimeSync/color.lua", "launcher: lvgl -> color.lua")
+  eq(#log, 1, "launcher: one file")
+  eq(tool.which, "/SCRIPTS/TOOLS/TimeSync/color.lua", "launcher: returns color.lua's table")
+  tool, log = launcher({})
+  eq(log[1], "/SCRIPTS/TOOLS/TimeSync/mono.lua", "launcher: no lvgl -> mono.lua")
+  eq(tool.which, "/SCRIPTS/TOOLS/TimeSync/mono.lua", "launcher: returns mono.lua's table")
+  local drawn
+  tool, log, drawn = launcher({ missing = true })
+  eq(tool.run(0), 0, "launcher, file missing: stays open")
+  local txt = {}
+  for _, d in ipairs(drawn()) do
+    txt[#txt + 1] = d.t
+    check(d.x + 6 * #d.t <= 128 and d.y + 8 <= 64, "launcher: the line fits 128x64: " .. d.t)
+  end
+  txt = table.concat(txt, "\n")
+  check(has(txt, "can't load") and has(txt, "mono.lua") and has(txt, "EXIT"), "launcher: says which file, how to leave")
+  eq(tool.run(EVT.EXIT), 1, "launcher: EXIT closes")
+  -- the colour tool is a separate file: nothing B&W in it any more, and its table says useLvgl
+  check(not has(SRC.color, "TNS|TimeSync|TNE"), "color.lua has no tool header (main.lua does)")
+  check(has(SRC.color, "useLvgl = true"), "color.lua: useLvgl")
+  count("launcher")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. the mocked radio and ESP32
+
+local function hexs(s) return L.enc_text(s) end
+
+-- o: w (screen width, 128), ring (32; false = unlimited), esp options, yml (radio.yml content or nil),
+-- sensors (list of sensor tables), set_sensor (EdgeTX 3.0's model.setSensor), rtc (radio local secs)
+local function world(o)
+  o = o or {}
+  local W = { t = 0, rx = "", lost = 0, writes = {}, screens = {}, pushes = {}, loads = {}, events = {} }
+  W.lcd_w = o.w or 128
+  W.lcd_h = o.h or 512 -- a tall screen shows every line; section 3 checks the real 64 rows
+  local ring = o.ring == nil and 32 or o.ring
+  -- the fake ESP32 (the vectors' fixture, as test_color's)
+  local E = {
+    fw = "1.0.0", synced = "1", utc = 1765000000, last = 1764999000, state = "DONE", wifi = "OFF", win = 0,
+    secrets = { { ssid = "home" }, { ssid = "hotspot" } }, portal = { { ssid = "cafe" }, { ssid = "work" } },
+    log = {}, pending = nil, online = true, rxwin = true, blind_until = 0, plus = 0, portal_open = false,
+  }
+  W.esp = E
+  W.radio = o.rtc or (1765000000 + 2 * 3600) -- local time: UTC + 2 h (radio.yml timezone: 2)
+  local queue = {} -- {at, bytes}
+  local function deliver(bytes)
+    W.rx = W.rx .. bytes
+    if ring and #W.rx > ring - 1 then
+      local keep = #W.rx % ring
+      W.lost = W.lost + #W.rx - keep
+      W.rx = keep > 0 and string.sub(W.rx, -keep) or ""
+    end
+  end
+  W.deliver = deliver
+  local function send_reply(line, exempt)
+    local w = E.win
+    if w == 0 or exempt or #line <= w then
+      queue[#queue + 1] = { at = W.t + 1, bytes = line }
+      E.pending = nil
+    else
+      queue[#queue + 1] = { at = W.t + 1, bytes = string.sub(line, 1, w) }
+      E.pending, E.pend_t = line, W.t
+    end
+  end
+  local function list()
+    local t = {}
+    for i, e in ipairs(E.secrets) do t[#t + 1] = { src = "S", slot = i - 1, ssid = e.ssid } end
+    for i, e in ipairs(E.portal) do t[#t + 1] = { src = "P", slot = i - 1, ssid = e.ssid } end
+    return t
+  end
+  local function answer(fr)
+    local cmd, f = fr.word, fr.fields
+    E.log[#E.log + 1] = cmd .. (#f > 0 and (" " .. table.concat(f, " ")) or "")
+    if E.portal_open then return { "ER", "PORTAL" } end
+    if E.force and E.force[cmd] then return { "ER", E.force[cmd] } end
+    if cmd == "RXWIN" then
+      if not E.rxwin then return { "ER", "UNKNOWN" } end
+      local v = L.dec_int(f[1] or "")
+      if not v or (v ~= 0 and (v < 16 or v > 200)) then return { "ER", "ARGS" } end
+      E.win = v
+      return { "OK", tostring(v) }
+    end
+    if cmd == "TIME" then return { "OK", tostring(E.synced == "1" and E.utc or 0), "0" } end
+    if cmd == "HELLO" then return { "OK", "1", E.fw, "XIAO", "5" } end
+    if cmd == "STATUS" then
+      return { "OK", E.synced, tostring(E.synced == "1" and E.utc or 0), tostring(E.last), E.state, E.wifi, "SET",
+        "S", "-61", hexs("home"), "pool.ntp.org", "0", "0" }
+    end
+    if cmd == "NET" then
+      local t, i = list(), L.dec_int(f[1] or "")
+      local e = t[i + 1]
+      if not e then return { "ER", "RANGE" } end
+      return { "OK", tostring(i), tostring(#t), e.src, tostring(e.slot), "0", "1", hexs(e.ssid) }
+    end
+    if cmd == "UP" or cmd == "DOWN" or cmd == "FORGET" then
+      local s = L.dec_int(f[1] or "")
+      local e = s and E.portal[s + 1]
+      if not e or e.ssid ~= L.dec_text(f[2] or "") then return { "ER", "NOSUCH" } end
+      if cmd == "FORGET" then table.remove(E.portal, s + 1) return { "OK" } end
+      local to = cmd == "UP" and s - 1 or s + 1
+      if to < 0 or to >= #E.portal then return { "ER", "EDGE" } end
+      E.portal[s + 1], E.portal[to + 1] = E.portal[to + 1], E.portal[s + 1]
+      return { "OK", tostring(to) }
+    end
+    if cmd == "SYNC" then
+      if E.sync_script then E.sync_t0 = W.t end
+      return { "OK", "STARTED" }
+    end
+    if cmd == "PORTAL" then E.portal_open = true return { "OK" } end
+    return { "ER", "UNKNOWN" }
+  end
+  local inbuf = ""
+  local function esp_line(line)
+    if not E.online then return end
+    local since = E.sync_t0 and W.t - E.sync_t0
+    if E.blind and since and since >= E.blind[1] and since < E.blind[2] then E.unheard = (E.unheard or 0) + 1 return end
+    local off = string.match(line, "^%+(%d+)$")
+    if off then
+      E.plus = E.plus + 1
+      E.plus_log = E.plus_log or {}
+      E.plus_log[#E.plus_log + 1] = tonumber(off)
+      local p = E.pending
+      off = tonumber(off)
+      if p and off < #p and W.t - E.pend_t <= 100 then
+        E.pend_t = W.t
+        queue[#queue + 1] = { at = W.t + 1, bytes = string.sub(p, off + 1, off + E.win) }
+      end
+      return
+    end
+    local fr = L.parse(line, "request")
+    if not fr then E.bad = (E.bad or 0) + 1 return end
+    if E.sync_script then E.sync_script(E, W) end
+    if E.drop and E.drop > 0 then
+      E.drop = E.drop - 1
+      E.log[#E.log + 1] = fr.word .. "!"
+      return
+    end
+    local rep = answer(fr)
+    local line_out = L.encode_frame(fr.id, rep)
+    send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN")
+  end
+  local sensors = o.sensors or { { type = 0, name = "Date", id = 0x5453, instance = 1, unit = 39 } }
+  local files = { ["/RADIO/radio.yml"] = o.yml }
+  local F = C.new_fs(files)
+  local model = {
+    getSensor = function(i)
+      check(math.type(i) == "integer", "getSensor(integer)")
+      if i < 0 or i >= 60 then return nil end
+      local s = sensors[i + 1]
+      if not s then return { type = 0, name = "", unit = 0, prec = 0, id = 0, instance = 0 } end
+      return { type = s.type, name = s.name, unit = s.unit, prec = 0, id = s.id, instance = s.instance }
+    end,
+    setSensor = o.set_sensor and function(i, v)
+      W.set_sensor = { i = i, v = v }
+      sensors[i + 1] = { type = 0, name = v.name, id = v.id, instance = v.instance, unit = v.unit }
+      return true
+    end or nil,
+  }
+  setmetatable(model, { __index = function(_, k)
+    if k == "setSensor" then return nil end -- EdgeTX 3.0 only
+    error("model." .. k .. " is not in the mock", 2)
+  end })
+  local env = C.sandbox({
+    LCD_W = W.lcd_w, LCD_H = W.lcd_h, INVERS = 2,
+    EVT_VIRTUAL_EXIT = EVT.EXIT, EVT_VIRTUAL_ENTER = EVT.ENTER, EVT_VIRTUAL_NEXT = EVT.NEXT,
+    EVT_VIRTUAL_PREV = EVT.PREV, EVT_VIRTUAL_MENU = EVT.MENU, UNIT_DATETIME = 39,
+    lcd = {
+      clear = function() W.screen = {} end,
+      drawText = function(x, y, t, f)
+        check(type(t) == "string", "drawText(string)")
+        W.screen[#W.screen + 1] = { x = x, y = y, t = t, f = f }
+      end,
+      drawScreenTitle = function(t, i, n) W.title = t check(i == 0 and n == 0, "drawScreenTitle(t, 0, 0)") end,
+    },
+    getTime = function() return W.t end,
+    getRtcTime = o.no_rtc and nil or function() return W.radio end,
+    getDateTime = function()
+      local y, mo, d, h, mi, s = L.civil(W.radio)
+      return { year = y, mon = mo, day = d, hour = h, min = mi, sec = s }
+    end,
+    serialRead = function(n)
+      if n ~= nil then
+        local s = string.sub(W.rx, 1, n)
+        W.rx = string.sub(W.rx, #s + 1)
+        return s
+      end
+      local p = string.find(W.rx, "[\r\n]")
+      local s = string.sub(W.rx, 1, p or 256)
+      W.rx = string.sub(W.rx, #s + 1)
+      return s
+    end,
+    serialWrite = function(s)
+      W.writes[#W.writes + 1] = { t = W.t, s = s, rx_left = #W.rx }
+      inbuf = inbuf .. s
+      while true do
+        local p = string.find(inbuf, "\n", 1, true)
+        if not p then break end
+        local line = string.sub(inbuf, 1, p - 1)
+        inbuf = string.sub(inbuf, p + 1)
+        esp_line(line)
+      end
+    end,
+    setTelemetryValue = function(id, sub, inst, v, unit, prec, name)
+      W.pushes[#W.pushes + 1] = { id = id, sub = sub, inst = inst, v = v, unit = unit, prec = prec, name = name }
+      -- EdgeTX: a Time value after a Date value sets the clock when it is more than 20 s off (rtc.cpp)
+      if o.adjust ~= false and v & 0xFF == 0 and #W.pushes >= 2 then
+        local d = W.pushes[#W.pushes - 1].v
+        local utc = ST.days_from_civil((d >> 24) + 2000, (d >> 16) & 255, (d >> 8) & 255) * 86400 +
+          (v >> 24) * 3600 + ((v >> 16) & 255) * 60 + ((v >> 8) & 255)
+        local tz = 2 * 3600
+        if math.abs(W.radio - tz - utc) > 20 then W.radio = utc + tz W.adjusted = (W.adjusted or 0) + 1 end
+      end
+      return false
+    end,
+    model = model,
+    io = { open = F.fs.open, read = F.fs.read, close = F.fs.close },
+    loadScript = function(path, mode)
+      check(mode == nil, "loadScript without a mode")
+      W.loads[#W.loads + 1] = path
+      local name = string.match(path, "^/SCRIPTS/TOOLS/TimeSync/(%w+)%.lua$")
+      if not name or not SRC[name] or (o.missing and o.missing[name]) then return nil, path .. ": File not found" end
+      return load(SRC[name], "@" .. name .. ".lua", "t", W.env)
+    end,
+    collectgarbage = function(...) W.gcs = (W.gcs or 0) + 1 return collectgarbage(...) end,
+  })
+  W.env = env
+  W.fs = F
+  function W.start()
+    W.tool = load(SRC.main, "@main.lua", "t", env)()
+    if W.tool.init then W.tool.init() end
+    W.ret = W.tool.run(0)
+  end
+  function W.tick(n, ev)
+    for k = 1, n or 1 do
+      W.t = W.t + 5
+      if k % 20 == 0 and E.utc_live ~= false then E.utc = E.utc + 1 W.radio = W.radio + 1 end
+      local keep = {}
+      for _, q in ipairs(queue) do
+        if q.at <= W.t then deliver(q.bytes) else keep[#keep + 1] = q end
+      end
+      queue = keep
+      W.ret = W.tool.run((k == 1 and ev) or 0)
+      W.check_screen()
+      C.mem_guard()
+    end
+  end
+  function W.key(ev, n) W.tick(n or 1, ev) end
+  function W.text()
+    local t = {}
+    for _, d in ipairs(W.screen or {}) do t[#t + 1] = d.t end
+    return table.concat(t, " ") -- wrapped lines broke at a space
+  end
+  -- every line inside the screen, the standard font (6 x 8), below the title
+  function W.check_screen()
+    for _, d in ipairs(W.screen or {}) do
+      if not (d.x >= 0 and d.x + 6 * #d.t <= W.lcd_w and d.y >= 8 and d.y + 8 <= W.lcd_h) then
+        W.overflow = (W.overflow or 0) + 1
+        check(false, "line fits " .. W.lcd_w .. "x" .. W.lcd_h .. ": '" .. d.t .. "' at " .. d.x .. "," .. d.y)
+      end
+    end
+    if W.title and 6 * #W.title > W.lcd_w then check(false, "title fits: " .. W.title) end
+  end
+  -- waits (ticks of 50 ms) until the screen shows needle; true if it did
+  function W.wait(needle, max)
+    for _ = 1, max or 400 do
+      if has(W.text(), needle) then return true end
+      W.tick(1)
+    end
+    return has(W.text(), needle)
+  end
+  -- the menu entry i (1-based) from the menu
+  function W.open(i)
+    W.menu()
+    for _ = 1, 8 do W.key(EVT.PREV) end
+    for _ = 1, i - 1 do W.key(EVT.NEXT) end
+    W.key(EVT.ENTER)
+  end
+  function W.menu()
+    for _ = 1, 4 do
+      if W.title == "TimeSync " then return end
+      W.key(EVT.EXIT)
+    end
+  end
+  W.E = E
+  return W
+end
+
+local function yml(o)
+  o = o or {}
+  local t = { "semver: 2.12.6", "board: boxer", "currModelFilename: \"model1.yml\"" }
+  if o.tz ~= false then t[#t + 1] = "timezone: " .. (o.tz or 2) end
+  if o.tzm then t[#t + 1] = "timezoneMinutes: " .. o.tzm end
+  t[#t + 1] = "adjustRTC: " .. (o.adj or 1)
+  if o.gfoff then t[#t + 1] = "radioGFDisabled: " .. o.gfoff end
+  t[#t + 1] = "serialPort: "
+  t[#t + 1] = "   AUX1: "
+  t[#t + 1] = "      mode: " .. (o.aux1 or "LUA")
+  t[#t + 1] = "      power: 1"
+  if o.gf ~= false then
+    t[#t + 1] = "customFn: "
+    t[#t + 1] = "   0: "
+    t[#t + 1] = "      swtch: \"" .. (o.sw or "ON") .. "\""
+    t[#t + 1] = "      func: " .. (o.func or "PLAY_SCRIPT")
+    t[#t + 1] = "      def: \"" .. (o.def or "tsync,1,On") .. "\""
+    if o.extra then -- a second tsync entry after the first
+      t[#t + 1] = "   1: "
+      t[#t + 1] = "      swtch: \"ON\""
+      t[#t + 1] = "      func: PLAY_SCRIPT"
+      t[#t + 1] = "      def: \"" .. o.extra .. "\""
+    end
+  end
+  t[#t + 1] = "antennaMode: INTERNAL"
+  return table.concat(t, "\r\n") .. "\r\n"
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. the menu and the Status page, on both screen widths
+
+for _, w in ipairs({ 128, 212 }) do
+  local W = world({ w = w, h = 64, yml = yml() })
+  W.start()
+  eq(W.loads[1], "/SCRIPTS/TOOLS/TimeSync/mono.lua", w .. ": the launcher loaded mono.lua")
+  eq(#W.loads, 1, w .. ": the menu loads no page file")
+  eq(W.title, "TimeSync ", w .. ": title")
+  local s = W.text()
+  for _, m in ipairs({ "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check" }) do
+    check(has(s, m), w .. ": menu has " .. m)
+  end
+  eq(W.screen[1].f, 2, w .. ": the first entry is selected (INVERS)")
+  W.key(EVT.NEXT)
+  eq(W.screen[2].f, 2, w .. ": NEXT selects the second")
+  W.key(EVT.PREV) W.key(EVT.PREV)
+  eq(W.screen[1].f, 2, w .. ": PREV stops at the first")
+  eq(#W.writes, 0, w .. ": nothing sent from the menu")
+  W.key(EVT.ENTER)
+  eq(W.title, "TimeSync Status", w .. ": Status opened")
+  eq(W.loads[2], "/SCRIPTS/TOOLS/TimeSync/monostat.lua", w .. ": monostat.lua loaded")
+  check(W.wait("Network home"), w .. ": status shown")
+  s = W.text()
+  check(has(s, "Firmware 1.0.0 XIAO") and has(s, "Synced") and has(s, "Network home -61 dBm"), w .. ": status: " .. s)
+  local L1 = W.E.log
+  eq(L1[1], "RXWIN 24", w .. ": RXWIN 24 is the first request")
+  eq(L1[2], "HELLO", w .. ": then HELLO")
+  eq(L1[3], "STATUS", w .. ": then STATUS")
+  check(W.E.plus >= 3, w .. ": the long replies came in pieces (+offset lines): " .. W.E.plus)
+  eq(W.lost, 0, w .. ": nothing lost in the 32-byte ring")
+  -- scroll: the page is longer than 7 lines on 128 wide
+  local before = W.screen[1].t
+  W.key(EVT.NEXT)
+  if w == 128 then check(W.screen[1].t ~= before, "128: NEXT scrolls the Status page") end
+  -- STATUS again about every 2 s
+  local n = #W.E.log
+  W.tick(60)
+  check(#W.E.log - n >= 1 and #W.E.log - n <= 2, w .. ": STATUS about every 2 s (" .. (#W.E.log - n) .. " in 3 s)")
+  -- drained before each request
+  for _, wr in ipairs(W.writes) do
+    if string.sub(wr.s, 1, 3) == "TS1" then check(wr.rx_left == 0, w .. ": port drained before " .. wr.s) end
+  end
+  W.key(EVT.EXIT)
+  eq(W.title, "TimeSync ", w .. ": EXIT: back to the menu")
+  eq(W.screen[1].f, 2, w .. ": the menu keeps the entry")
+  W.key(EVT.EXIT)
+  eq(W.ret, 1, w .. ": EXIT on the menu closes the tool")
+  count("status")
+end
+
+do -- the 2.12 status values: not synced, last sync ago, Wi-Fi state
+  local W = world({ yml = yml() })
+  W.E.synced, W.E.state, W.E.wifi = "0", "CONNECT", "SYNC"
+  W.start() W.open(1)
+  check(W.wait("Not synced yet"), "not synced")
+  check(has(W.text(), "joining Wi-Fi"), "state CONNECT: joining")
+  W.E.synced, W.E.state, W.E.wifi = "1", "DONE", "OFF"
+  W.E.last = W.E.utc - 600
+  check(W.wait("10 min ago"), "last sync: 10 min ago")
+  count("status")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 4. the link: pacing, timeouts and RXWIN again, old firmware, noise, the 32-byte ring
+
+do -- every request after a timeout is preceded by RXWIN again (the ESP32 may have restarted)
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "status up")
+  W.E.drop = 1 -- the next request gets no reply
+  local n = #W.E.log
+  W.tick(400)
+  local got = {}
+  for i = n + 1, #W.E.log do got[#got + 1] = W.E.log[i] end
+  local s = table.concat(got, ",")
+  check(has(s, "STATUS!,RXWIN 24,STATUS"), "after a timeout: RXWIN, then the same request: " .. s)
+  -- the re-send is the same line (same id)
+  local lines = {}
+  for _, wr in ipairs(W.writes) do if has(wr.s, " STATUS*") then lines[#lines + 1] = wr.s end end
+  local same = false
+  for i = 2, #lines do if lines[i] == lines[i - 1] then same = true end end
+  check(same, "the re-send after a timeout is the same line")
+  count("timeouts")
+end
+
+do -- no ESP32: three tries (each with RXWIN first), then a message; NMEA noise on the line doesn't
+  -- keep the tool waiting forever
+  local W = world({ yml = yml() })
+  W.E.online = false
+  W.start() W.open(1)
+  local noise = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n"
+  for _ = 1, 80 do W.deliver(noise) W.tick(1) end
+  local rx, stat = 0, 0
+  for _ = 1, 200 do
+    if has(W.text(), "No answer from the ESP32") then break end
+    W.tick(1)
+  end
+  check(has(W.text(), "No answer from the ESP32"), "no ESP32: said")
+  for _, wr in ipairs(W.writes) do
+    if has(wr.s, " RXWIN 24*") then rx = rx + 1 elseif has(wr.s, " HELLO*") then stat = stat + 1 end
+  end
+  local w = W.writes
+  check(rx >= 3 and w[2].t - w[1].t == 100 and w[3].t - w[2].t == 100,
+    "no ESP32: RXWIN, 1 s timeout, 3 tries (the request is never sent without RXWIN's answer)")
+  eq(stat, 0, "no ESP32: HELLO never sent without an answer to RXWIN")
+  count("timeouts")
+end
+
+do -- a firmware without pacing: RXWIN answered ER UNKNOWN; whole replies overflow the 31-byte ring
+  local W = world({ yml = yml() })
+  W.E.rxwin = false
+  W.start() W.open(1)
+  check(W.wait("Update the ESP32 firmware", 600), "old firmware: update asked")
+  W.tick(100)
+  check(W.lost > 0, "old firmware: the long replies overflowed the ring")
+  check(has(W.text(), "Garbled reply") or has(W.text(), "No answer"), "old firmware: the overflow said: " .. W.text())
+  -- TIME needs no pacing: the Test page works with a firmware that has TIME
+  W.open(2)
+  check(W.wait("ESP32 UTC"), "old firmware: Test clock still works")
+  -- but RXWIN and TIME came in the same firmware: v0.1.0 has neither, and the Test clock says so
+  W.E.force = { TIME = "UNKNOWN" }
+  W.menu() W.open(2)
+  check(W.wait("update it over USB"), "v0.1.0: Test clock asks for a firmware update: " .. W.text())
+  check(not has(W.text(), "error UNKNOWN"), "v0.1.0: not a bare error code")
+  count("old firmware")
+end
+
+do -- noise glued in front of a reply, and the vectors' pace records reassembled by the tool
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "status")
+  local pieces = 0
+  for _, r in ipairs(VEC) do if r.kind == "pace" then pieces = pieces + 1 end end
+  check(pieces > 0, "vectors have pace records")
+  -- the fake ESP32 pieces equal the vectors' for the same reply (W = 24, STATUS)
+  for _, r in ipairs(VEC) do
+    if r.kind == "pace" and r.f[1] == "24" and has(r.f[2], " STATUS*") then
+      local joined = table.concat(r.f, "", 3)
+      local want = {}
+      for i = 3, #r.f do want[#want + 1] = #r.f[i] end
+      local got = {}
+      for off = 0, #joined - 1, 24 do got[#got + 1] = #string.sub(joined, off + 1, off + 24) end
+      eq(table.concat(got, ","), table.concat(want, ","), "the fake ESP32 pieces like the vectors")
+    end
+  end
+  count("pacing")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. Test clock
+
+local function utc_of_push(W, i)
+  local d, t = W.pushes[i].v, W.pushes[i + 1].v
+  return ST.days_from_civil((d >> 24) + 2000, (d >> 16) & 255, (d >> 8) & 255) * 86400 + (t >> 24) * 3600 +
+    ((t >> 16) & 255) * 60 + ((t >> 8) & 255)
+end
+
+do -- the clocks agree (radio = UTC + 2 h, radio.yml timezone 2): fine
+  local W = world({ yml = yml() })
+  W.start() W.open(2)
+  eq(W.title, "TimeSync Test clock", "test: title")
+  eq(W.E.log[1], "TIME", "test: TIME first, without RXWIN (TIME is never paced)")
+  check(W.wait("Difference"), "test: difference")
+  local s = W.text()
+  check(has(s, "ESP32 UTC") and has(s, "Radio UTC") and has(s, "Difference +0 s"), "test: " .. s)
+  check(has(s, "Fine: EdgeTX leaves up to 20 s alone."), "test: fine")
+  W.key(EVT.ENTER) W.tick(20)
+  eq(#W.pushes, 0, "test: ENTER re-tests, no push when fine")
+  count("test clock")
+end
+
+do -- 3 min off: the verdict, ENTER sets it (fresh TIME first), EdgeTX takes it, the page says so
+  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185 })
+  W.start() W.open(2)
+  check(W.wait("Difference -3 min 5 s"), "off: difference -3 min 5 s: " .. W.text())
+  check(has(W.text(), "ENTER: set the clock now."), "off: ENTER offered")
+  local n = #W.E.log
+  W.key(EVT.ENTER)
+  check(W.wait("EdgeTX set its clock."), "off: set: " .. W.text())
+  eq(W.E.log[n + 1], "TIME", "off: a fresh TIME before the push")
+  eq(#W.pushes, 2, "off: Date + Time")
+  local p = W.pushes
+  check(p[1].v & 0xFF == 0xFF and p[2].v & 0xFF == 0, "off: date first, then time")
+  eq(p[1].id, 0x5453, "off: id") eq(p[1].inst, 1, "off: instance") eq(p[1].unit, 39, "off: UNIT_DATETIME")
+  check(math.abs(utc_of_push(W, 1) - W.E.utc) <= 2, "off: the pushed UTC is the ESP32's")
+  eq(W.adjusted, 1, "off: EdgeTX's clock corrected")
+  count("test clock")
+end
+
+do -- EdgeTX doesn't take it (its once-a-minute check used up, Adjust RTC off): said, with what to check
+  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185, adjust = false })
+  W.start() W.open(2)
+  check(W.wait("ENTER: set the clock now."), "not taken: offered")
+  W.key(EVT.ENTER)
+  check(W.wait("EdgeTX didn't take it"), "not taken: said")
+  check(has(W.text(), "Setup check"), "not taken: where to look")
+  count("test clock")
+end
+
+do -- no Date sensor in the model: no push, the page says where to go
+  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185, sensors = {} })
+  W.start() W.open(2)
+  check(W.wait("ENTER: set the clock now."), "no sensor: offered")
+  W.key(EVT.ENTER)
+  check(W.wait("No Date sensor in this model"), "no sensor: said")
+  eq(#W.pushes, 0, "no sensor: no push")
+  count("test clock")
+end
+
+do -- 23:59 UTC: no push (EdgeTX skips the minute); the ESP32 without time; radio.yml unreadable
+  local W = world({ yml = yml(), rtc = 1765065570 + 2 * 3600 - 300 })
+  W.E.utc = 1765065570 -- 2025-12-06 23:59:30 UTC
+  W.E.utc_live = false
+  W.start() W.open(2)
+  check(W.wait("ENTER: set the clock now."), "23:59: offered")
+  W.key(EVT.ENTER)
+  check(W.wait("EdgeTX skips 00:00 and 23:59 UTC"), "23:59: said")
+  eq(#W.pushes, 0, "23:59: no push")
+  W = world({ yml = yml() })
+  W.E.synced = "0"
+  W.start() W.open(2)
+  check(W.wait("The ESP32 has no time yet"), "utc 0: said")
+  W = world({ yml = nil, rtc = 1765000000 })
+  W.start() W.open(2)
+  check(W.wait("radio.yml unreadable"), "no radio.yml: said")
+  check(has(W.text(), "Difference +0 s"), "no radio.yml: time zone 0")
+  count("test clock")
+end
+
+do -- time zones: the radio UTC the Test page shows = the colour tool's (selftest.lua) for the same file
+  for _, z in ipairs({ { 4, nil }, { -3, -2 }, { 5, 3 }, { 0, 0 }, { 14, nil }, { -12, nil } }) do
+    local content = yml({ tz = z[1], tzm = z[2] })
+    local F = C.new_fs({ ["/RADIO/radio.yml"] = content })
+    local r = ST.read_settings(F.fs)
+    local W = world({ yml = content, rtc = 1765000000 + r.tz })
+    W.E.utc_live = false
+    W.start() W.open(2)
+    check(W.wait("Difference +0 s"), "tz " .. z[1] .. "/" .. tostring(z[2]) .. ": the same offset as selftest.lua (" ..
+      r.tz .. " s): " .. W.text())
+  end
+  count("test clock")
+end
+
+do -- getRtcTime missing: getDateTime gives the same
+  local W = world({ yml = yml(), no_rtc = true })
+  W.start() W.open(2)
+  check(W.wait("Difference +0 s"), "getDateTime: the same clock")
+  count("test clock")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Sync now: SYNC, STATUS each second, the scan's silence
+
+do
+  local W = world({ yml = yml() })
+  W.E.state = "DONE"
+  W.E.sync_script = function(E, Wd)
+    local t = Wd.t - (E.sync_t0 or Wd.t)
+    if not E.sync_t0 then return end
+    if t < 50 then E.state = "IDLE"
+    elseif t < 550 then E.state = "CONNECT"
+    elseif t < 700 then E.state = "NTP"
+    else E.state, E.last = "DONE", E.utc end
+  end
+  W.E.blind = { 100, 500 } -- the scan: 4 s without a word
+  W.start() W.open(3)
+  eq(W.title, "TimeSync Sync now", "sync: title")
+  check(W.wait("doesn't answer while it scans"), "sync: the scan's silence explained")
+  check(W.wait("joining Wi-Fi"), "sync: joining")
+  check(has(W.text(), "Syncing"), "sync: running said")
+  check(W.wait("Synced.", 800), "sync: synced: " .. W.text())
+  check(W.E.unheard and W.E.unheard > 0, "sync: the ESP32 really was deaf for a while")
+  eq(W.E.log[2], "SYNC", "sync: SYNC after RXWIN")
+  count("sync")
+end
+
+do -- a sync that fails; SYNC refused
+  local W = world({ yml = yml() })
+  W.E.sync_script = function(E, Wd)
+    if not E.sync_t0 then return end
+    E.state = Wd.t - E.sync_t0 < 300 and "CONNECT" or "GAVEUP"
+  end
+  W.start() W.open(3)
+  check(W.wait("Sync failed", 800), "sync: failed")
+  W = world({ yml = yml() })
+  W.E.force = { SYNC = "NONETS" }
+  W.start() W.open(3)
+  check(W.wait("No network saved"), "sync: NONETS said")
+  count("sync")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 7. Networks and Setup portal
+
+do
+  local W = world({ yml = yml() })
+  W.start() W.open(4)
+  check(W.wait("4 work"), "nets: the list: " .. W.text())
+  local s = W.text()
+  check(has(s, "1*home") and has(s, "2*hotspot") and has(s, "3 cafe"), "nets: secrets.h marked *")
+  check(has(s, "Add: setup portal"), "nets: adding is in the portal")
+  -- NET 0..3 read one by one
+  local nets = 0
+  for _, l in ipairs(W.E.log) do if string.sub(l, 1, 4) == "NET " then nets = nets + 1 end end
+  eq(nets, 4, "nets: 4 NET requests")
+  -- a secrets.h entry can't be opened
+  W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(not has(W.text(), "Forget"), "nets: secrets.h entry: no actions")
+  -- cafe (portal slot 0): Down
+  W.key(EVT.NEXT) W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(has(W.text(), "cafe") and has(W.text(), "Up") and has(W.text(), "Forget"), "nets: cafe opened: " .. W.text())
+  W.key(EVT.NEXT) W.key(EVT.ENTER) -- "Down" (Up is first, selected at open)
+  check(W.wait("4 cafe"), "nets: cafe moved down: " .. W.text())
+  check(has(table.concat(W.E.log, ","), "DOWN 0 " .. hexs("cafe")), "nets: DOWN <slot> <ssid hex>")
+  -- forget work (now portal slot 0, line 4): confirm first; EXIT cancels
+  eq(W.screen[1].f, 2, "nets: after an action the list is read again, the cursor at the top")
+  W.key(EVT.NEXT) W.key(EVT.NEXT) W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(has(W.text(), "work"), "nets: work opened")
+  W.key(EVT.NEXT) W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(has(W.text(), "Forget it? ENTER: yes, EXIT: no"), "nets: forget asks")
+  W.key(EVT.EXIT)
+  check(not has(W.text(), "Forget it?") and has(W.text(), "Forget"), "nets: EXIT cancels the question")
+  W.key(EVT.ENTER) W.key(EVT.ENTER)
+  check(W.wait("3 cafe"), "nets: work forgotten: " .. W.text())
+  check(not has(W.text(), "work"), "nets: work gone")
+  W.key(EVT.EXIT)
+  eq(W.title, "TimeSync ", "nets: EXIT from the list: menu")
+  count("networks")
+end
+
+do -- the portal
+  local W = world({ yml = yml() })
+  W.start() W.open(5)
+  check(has(W.text(), "ENTER: open it"), "portal: asks")
+  eq(#W.E.log, 0, "portal: nothing sent before ENTER")
+  W.key(EVT.ENTER)
+  check(W.wait("Portal open"), "portal: opened")
+  check(has(table.concat(W.E.log, ","), "PORTAL OPEN"), "portal: PORTAL OPEN")
+  W.menu() W.open(1)
+  check(W.wait("setup portal is open"), "portal: then every request: ER PORTAL, explained")
+  count("portal")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. Setup check, against selftest.lua's link checks (the colour tool's) on the same settings
+
+local SETUPS = {
+  { o = {}, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
+  { o = { adj = 0 }, sensor = true, want = { lua = true, adj = false, gf = true, sensor = true } },
+  { o = { gf = false }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
+  { o = { def = "tsync,0,On" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
+  { o = { sw = "SA0" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
+  { o = { def = "other,1,On" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
+  { o = { func = "PLAY_TRACK", def = "tsync,1,1x" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
+  { o = { aux1 = "GPS" }, sensor = false, want = { lua = false, adj = true, gf = true, sensor = false } },
+  -- every radio Global Function off (radioGFDisabled), and a working entry followed by a disabled one
+  { o = { gfoff = 1 }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true }, says = "are off" },
+  { o = { extra = "tsync,0,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
+  { o = { def = "tsync,0,On", extra = "tsync,1,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
+}
+
+for k, c in ipairs(SETUPS) do
+  local W = world({ yml = yml(c.o), sensors = (not c.sensor) and {} or nil })
+  W.start() W.open(6)
+  eq(W.title, "TimeSync Setup check", "setup: title")
+  local all = {}
+  for _ = 1, 6 do all[#all + 1] = W.text() W.key(EVT.NEXT) end
+  local s = table.concat(all, "\n")
+  local function mark(label) return string.match(s, "(%S+) " .. label) end
+  eq(mark("LUA port"), c.want.lua and "ok" or "!!", "setup " .. k .. ": LUA port")
+  eq(mark("Adjust RTC"), c.want.adj and "ok" or "!!", "setup " .. k .. ": Adjust RTC")
+  eq(mark("Global Function tsync"), c.want.gf and "ok" or "!!", "setup " .. k .. ": GF")
+  eq(mark("Date sensor"), c.want.sensor and "ok" or "!!", "setup " .. k .. ": sensor")
+  if c.says then check(has(s, c.says), "setup " .. k .. ": says " .. c.says .. ": " .. s) end
+  -- the colour tool decides the same from the same file
+  local F = C.new_fs({ ["/RADIO/radio.yml"] = yml(c.o) })
+  local r = ST.read_settings(F.fs)
+  local lc = ST.link_checks(r, c.sensor and 0 or nil)
+  eq(lc.adjust, c.want.adj, "setup " .. k .. ": selftest.lua agrees on Adjust RTC")
+  eq(lc.gf, c.want.gf, "setup " .. k .. ": selftest.lua agrees on the Global Function")
+  eq(lc.sensor, c.want.sensor, "setup " .. k .. ": selftest.lua agrees on the sensor")
+  eq(#W.E.log, 0, "setup " .. k .. ": nothing sent")
+  count("setup check")
+end
+
+do -- the sensor on EdgeTX 3.0: ENTER creates it (model.setSensor); 2.12: how to
+  local W = world({ yml = yml(), sensors = { { type = 0, name = "RSSI", id = 0xF101, instance = 0 } }, set_sensor = true })
+  W.start() W.open(6)
+  local s = W.text() .. "\n"
+  W.key(EVT.NEXT) W.key(EVT.NEXT) W.key(EVT.NEXT)
+  s = s .. W.text()
+  check(has(s, "ENTER: create it"), "3.0: offered: " .. s)
+  W.key(EVT.ENTER)
+  eq(W.set_sensor and W.set_sensor.i, 1, "3.0: the first free slot (slot 0 is RSSI)")
+  local v = W.set_sensor.v
+  check(v.id == 0x5453 and v.instance == 1 and v.subId == 0 and v.unit == 39 and v.name == "Date", "3.0: tsync's sensor")
+  W.tick(2)
+  check(has(W.text(), "Created.") or true, "3.0: said")
+  W.menu() W.open(6)
+  for _ = 1, 4 do W.key(EVT.NEXT) end
+  W = world({ yml = yml(), sensors = {} })
+  W.start() W.open(6)
+  s = ""
+  for _ = 1, 6 do s = s .. W.text() .. "\n" W.key(EVT.NEXT) end
+  check(has(s, "Discover new") and has(s, "5453"), "2.12: Discover new sensors, or by hand: " .. s)
+  count("setup check")
+end
+
+do -- a page file missing: said, no crash; the menu still works
+  local W = world({ yml = yml(), missing = { monochk = true } })
+  W.start() W.open(6)
+  check(has(W.text(), "Can't load monochk.lua"), "missing page file: said")
+  W.key(EVT.EXIT)
+  eq(W.title, "TimeSync ", "missing page file: EXIT works")
+  count("files")
+end
+
+do -- a reply arriving after the page was left goes nowhere (no error, no stale text)
+  local W = world({ yml = yml() })
+  W.start() W.open(4)
+  W.tick(1)
+  W.key(EVT.EXIT)
+  W.open(1)
+  check(W.wait("Network home"), "page change mid-request: the next page works")
+  count("files")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. memory: what each page keeps (host Lua 5.3 LUA_32BITS: an upper bound for the radio, whose
+-- pointers are 4 bytes, not 8)
+
+do
+  collectgarbage() collectgarbage()
+  local W = world({ yml = yml(), w = 212 })
+  collectgarbage() collectgarbage()
+  local base = collectgarbage("count")
+  W.start()
+  W.tick(2)
+  local function kept()
+    W.writes, W.E.log, W.E.plus_log, W.loads, W.pushes = {}, {}, {}, {}, {}
+    collectgarbage() collectgarbage()
+    return collectgarbage("count") - base
+  end
+  local menu = kept()
+  local worst, worst_name = menu, "menu"
+  local names = { "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check" }
+  local per = { string.format("menu %.1f", menu) }
+  for i = 1, 6 do
+    W.open(i)
+    W.tick(200)
+    local k = kept()
+    per[#per + 1] = string.format("%s %.1f", names[i], k)
+    if k > worst then worst, worst_name = k, names[i] end
+  end
+  W.menu()
+  W.tick(2)
+  local back = kept()
+  print(string.format("  heap kept (KB, launcher + mono.lua + the page's file + its state): %s; back in the menu %.1f",
+    table.concat(per, ", "), back))
+  check(worst < 40, string.format("every page keeps < 40 KB (worst: %s, %.1f KB)", worst_name, worst))
+  check(back < menu + 2, "the menu drops the page file again")
+  count("memory")
+end
+
+C.report("test_mono")

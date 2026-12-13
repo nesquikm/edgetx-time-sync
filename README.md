@@ -45,7 +45,6 @@ from reading the v3.0.0-rc1 `rtc.cpp`, untested).
 The short answer, on stock EdgeTX 2.12. The full table, with where the port is and how to power the ESP32:
 **[docs/radios.md](docs/radios.md)**.
 
-<!-- PENDING: LUA-only route (background Lua script) -->
 | Route | Radios |
 |---|---|
 | **GPS port** (simplest) | RadioMaster TX16S MK3, TX16S MK1/MK2, TX15, GX15; Jumper T16, T18, T15 (F429); FrSky X10/X10S; HelloRadioSky V16; Fatfish F16; Senduwing H17 |
@@ -58,7 +57,7 @@ several radios. Check your radio's notes.
 
 ## The routes
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives); LUA-only route -->
+<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 | | **GPS port** | **LUA-only** | **CRSF bay** (experimental) |
 |---|---|---|---|
 | How | The ESP32 streams NMEA into an AUX port in **GPS** mode | A background Lua script asks the ESP32 for the time over an AUX port in **LUA** mode | The ESP32 sits in the external module bay and sends a CRSF GPS-time frame |
@@ -113,13 +112,15 @@ NMEA on one, the Lua link on the other.
 
 ## The radio tools
 
-<!-- PENDING: monochrome tool and colour-tool layout for every colour screen -->
-With the port in **LUA** mode, the **TimeSync** tool (*SYS → Apps*; *Tools* in EdgeTX 3.x) shows the sync status and
-the network in use, runs a sync test that compares the radio's clock with the ESP32's, syncs now, edits the saved
-networks, opens the setup portal, and installs a new ESP32 firmware from the SD card. The colour tool fits every colour
-screen. A smaller monochrome tool shows the status, runs the test, syncs now, reorders or forgets networks and opens
-the portal; it has no text entry. Details and installing the
-scripts: [radio-tools.md](docs/radio-tools.md). The protocol: [lua-link.md](docs/lua-link.md).
+With the port in **LUA** mode, the **TimeSync** tool (*SYS → Apps*; *Tools* in EdgeTX 3.x and on monochrome radios)
+shows the sync status and the network in use, runs a sync test that compares the radio's clock with the ESP32's,
+syncs now, edits the saved networks, opens the setup portal, and installs a new ESP32 firmware from the SD card. The
+colour tool fits every colour screen (all five sizes are tested in simulation). On the LUA-only route it checks that
+route's settings and can set the radio's clock on the spot. A smaller monochrome tool (128×64 and 212×64) shows the
+status, compares the clocks, syncs now, reorders or forgets networks, opens the portal and checks the LUA-only setup;
+it has no text entry and no firmware update (🟡 simulated only). One zip, one folder: the tool picks the colour or the
+monochrome version itself. Details and installing the scripts: [radio-tools.md](docs/radio-tools.md). The protocol:
+[lua-link.md](docs/lua-link.md).
 
 ## Bench test before installing (Flipper Zero)
 
@@ -133,7 +134,7 @@ Test everything on the desk first: the ESP32 on its own USB, and a **Flipper Zer
 
 All at tag v2.12.6:
 
-<!-- PENDING: firmware TIME command and RXWIN reply chunking (the 32-byte row); LUA-only route (the Date-sensor row) -->
+<!-- PENDING: firmware TIME command and RXWIN reply chunking (the 32-byte row) -->
 | Behaviour | Consequence for this design | Source |
 |---|---|---|
 | The GPS port exists only on targets that compile `INTERNAL_GPS`: 11 radios | Radios without it use the LUA-only or the CRSF route | [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp) lines 526–528, [radios.md](docs/radios.md) |
@@ -182,12 +183,12 @@ All at tag v2.12.6:
 
 ## Troubleshooting
 
-<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives); LUA-only route -->
+<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 | Symptom | Check |
 |---|---|
 | Radio shows no GPS data at all | The port's mode = GPS; the ESP32's TX (GPIO6 on one connector, GPIO21 on two) goes to the port's **RX**; 9600 baud is automatic; the ESP32 has power (LED, USB log). After the tool was open, NMEA resumes about 90 s after its last request |
 | GPS data present but the clock never changes | *Adjust RTC* is ON; wait > 2 min; the clock must be > 20 s off; the USB log must show an NTP time |
-| LUA-only route: the clock never changes | *Adjust RTC* ON; the port = LUA; the Global Function's switch ON and not disabled in this model; a *Date* sensor in **this** model; no tool open; wait a few minutes ([details](docs/lua-only-route.md)) |
+| LUA-only route: the clock never changes | A firmware newer than v0.1.0 (the script needs its `TIME` command); *Adjust RTC* ON; the port = LUA; the Global Function's switch ON and not disabled in this model; a *Date* sensor in **this** model; no tool open; wait a few minutes ([details](docs/lua-only-route.md)). The tool checks all of these: *What to check* (colour) or *Setup check* (monochrome) |
 | Clock off by whole hours | The radio's **Time zone** setting |
 | ESP32 resets in a loop (brownout in the log) | A weak 5 V: lower `TSYNC_WIFI_TX_POWER`, add the 22–47 µF electrolytic capacitor, check the regulator (XC6206 clones), or give it a separate supply ([power](docs/electrical.md#14-where-the-esp32-gets-its-power)) |
 | Never connects | The SSID/password; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. The USB log shows the scan (`known in range`) and each network tried in order. `none of the known networks in range`: too weak (below `TSYNC_WIFI_MIN_RSSI`) or not there. Antenna inside the shell: try the XIAO's external antenna |
@@ -239,8 +240,9 @@ lib/tsync_core/   pure C++: NMEA builder, CRSF frame + CRC8 + baud hunt, calenda
                   portal pages, BOOT gesture, power-cycle trigger, captive DNS parser (no Arduino)
 lib/DNSServer/    our bounds-checked DNSServer, used by WiFiManager instead of the framework's
 src/              Arduino firmware (Wi-Fi, NTP, portal, output task, Lua link glue)
-radio/            the radio's Lua scripts for the SD card (SCRIPTS/TOOLS/TimeSync: main.lua UI,
-                  link.lua protocol, selftest.lua Test + What to check, update.lua firmware update)
+radio/            the radio's Lua scripts for the SD card (SCRIPTS/TOOLS/TimeSync: main.lua launcher,
+                  color.lua colour UI, link.lua protocol, selftest.lua Test + What to check, update.lua
+                  firmware update, mono*.lua monochrome tool; SCRIPTS/FUNCTIONS/tsync.lua LUA-only clock)
 test/             Unity tests, run natively: pio test -e native (includes a timing model of the
                   radio's GPS auto-baud and rtcAdjust); test/vectors: the Lua link's shared test
                   vectors, also run by test/lua (run.sh: host Lua 5.3, LUA_32BITS, mocked EdgeTX API)

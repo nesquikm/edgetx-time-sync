@@ -1,10 +1,11 @@
--- test/lua/test_main.lua: loads radio/SCRIPTS/TOOLS/TimeSync/main.lua in a mocked EdgeTX 2.12.6
+-- test/lua/test_color.lua: loads radio/SCRIPTS/TOOLS/TimeSync/color.lua (the colour tool, which the
+-- launcher main.lua picks where lvgl exists: test_mono.lua checks the launcher) in a mocked EdgeTX 2.12.6
 -- (lvgl widget tree, serial port, clock) and drives its screens against a fake ESP32 that answers
 -- like the fixture of test/vectors/lua_link.txt. Run via test/lua/run.sh, which runs this file once
 -- per colour screen size: TSYNC_LCD=<w>x<h> (logical LCD_W x LCD_H), 800x480 when unset.
 
 local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
-local MAIN = C.main_path
+local MAIN = C.color_path
 local LINK = C.link_path
 local main_src = C.read_file(MAIN)
 local link_src = C.read_file(LINK)
@@ -49,11 +50,9 @@ print(string.format("  screen %dx%d (PAD_OUTLINE %d, PAD_SMALL %d, PAD_MEDIUM %d
 -- header and shape
 
 do
-  local p = string.find(main_src, "-- TNS|TimeSync|TNE", 1, true)
-  check(p ~= nil and p < 1024, "TNS|TimeSync|TNE header within the first 1024 bytes")
   for i, full in ipairs({ main_src, link_src, update_src, selftest_src }) do
     local src = string.gsub(full, "%-%-[^\n]*", "") -- code only (comments may mention s:sub)
-    if i == 1 then -- main.lua hands EdgeTX's io.open/read/seek/close to update.lua; nothing else of io
+    if i == 1 then -- color.lua hands EdgeTX's io.open/read/seek/close to update.lua; nothing else of io
       src = string.gsub(src, "io%.open", "") src = string.gsub(src, "io%.read", "")
       src = string.gsub(src, "io%.seek", "") src = string.gsub(src, "io%.close", "")
     end
@@ -157,6 +156,7 @@ local function fake_esp32()
       return { "OK" }
     end
     if cmd == "UABORT" then E.sess, E.aborts = nil, E.aborts + 1 return { "OK" } end
+    if cmd == "TIME" and not E.notime then return { "OK", tostring(E.synced == "1" and utc() or 0), "0" } end
     if cmd == "STATUS" then
       return { "OK", E.synced, tostring(E.synced == "1" and utc() or 0), tostring(E.last), E.state, E.wifi, E.ppw, "S", "-61",
         L.enc_text("home"), "pool.ntp.org", "0", E.pend }
@@ -310,6 +310,26 @@ local function new_world(opts)
   end
   W.fs = W.F.fs
   local function fail(msg) error("mock EdgeTX: " .. msg, 3) end
+  -- the model's telemetry sensors (model.getSensor, 2.12.6 fields; setSensor only with opts.set_sensor, 3.0)
+  W.pushes, W.tz, W.adjust_rtc = {}, opts.tz or 3600, opts.adjust_rtc ~= false
+  W.sensors = opts.sensors or {}
+  W.model = {
+    getSensor = function(i)
+      if math.type(i) ~= "integer" then fail("getSensor(integer)") end
+      if i < 0 or i >= 60 then return nil end
+      local x = W.sensors[i + 1]
+      if not x then return { type = 0, name = "", unit = 0, prec = 0, id = 0, instance = 0 } end
+      return { type = x.type or 0, name = x.name, unit = x.unit or 0, prec = 0, id = x.id, instance = x.instance }
+    end,
+    setSensor = opts.set_sensor and function(i, v)
+      W.set_sensor = { i = i, v = v }
+      W.sensors[i + 1] = { name = v.name, id = v.id, instance = v.instance, unit = v.unit }
+      return true
+    end or nil,
+  }
+  function W.sensor_slot()
+    for _, x in ipairs(W.sensors) do if x.id == 0x5453 and x.instance == 1 then return true end end
+  end
 
   -- serial
   local function serialRead(n)
@@ -439,6 +459,23 @@ local function new_world(opts)
     getRtcTime = (opts.rtc and not opts.no_rtc_fn) and radio_secs or nil,
     serialGetPower = opts.power,
     serialGetLuaPort = opts.lua_port,
+    -- always there in 2.12.6; nil without INTERNAL_GPS (api_general.cpp:1464-1483); nil = no GPS mode
+    getTxGPS = function() if opts.gps_mode then return { fix = false, numsat = 0 } end end,
+    model = W.model,
+    UNIT_DATETIME = 39,
+    setTelemetryValue = function(id, sub, inst, v, unit, prec, name)
+      W.pushes[#W.pushes + 1] = { id = id, sub = sub, inst = inst, v = v, unit = unit, prec = prec, name = name }
+      -- EdgeTX (telemetry_sensors.cpp, rtc.cpp): a time after a date on the same sensor sets the clock
+      -- when it is more than 20 s off and Adjust RTC is on (W.adjust_rtc)
+      local d = W.pushes[#W.pushes - 1]
+      if unit == 39 and v & 0xFF == 0 and d and d.v & 0xFF == 0xFF and W.adjust_rtc and W.sensor_slot() then
+        local utc = ST.days_from_civil((d.v >> 24) + 2000, (d.v >> 16) & 255, (d.v >> 8) & 255) * 86400 +
+          (v >> 24) * 3600 + ((v >> 16) & 255) * 60 + ((v >> 8) & 255)
+        local delta = radio_secs() - W.tz - utc
+        if delta > 20 or delta < -20 then W.rtc_adj = W.rtc_adj - delta end
+      end
+      return false
+    end,
     loadScript = function(path, mode)
       if mode ~= nil then fail("loadScript mode not expected") end
       if path == "/SCRIPTS/TOOLS/TimeSync/selftest.lua" then
@@ -460,7 +497,7 @@ local function new_world(opts)
   })
   W.env = env
 
-  W.tool = load(opts.src or main_src, "@main.lua", "t", env)()
+  W.tool = load(opts.src or main_src, "@color.lua", "t", env)()
   W.mode = "idle"
 
   -- what EdgeTX does after run() returns 0: re-evaluate function params of visible objects
@@ -1441,7 +1478,8 @@ end
 local function test_world(o)
   o = o or {}
   local Tw = new_world({ rtc = o.rtc or (1765000000 + 3600), yml = o.yml, power = o.power, lua_port = o.lua_port,
-    no_rtc_fn = o.no_rtc_fn, no_selftest = o.no_selftest, files = o.files })
+    no_rtc_fn = o.no_rtc_fn, no_selftest = o.no_selftest, files = o.files, sensors = o.sensors,
+    set_sensor = o.set_sensor, adjust_rtc = o.adjust_rtc, gps_mode = o.gps_mode })
   local E = Tw.esp
   E.utc_live = true
   for k, v in pairs(o.esp or {}) do E[k] = v end
@@ -1558,13 +1596,14 @@ do -- the AUX1 watch: the radio 2 min off; EdgeTX corrects it
 end
 
 do -- no getRtcTime: getDateTime gives the same; radio.yml warnings; old firmware; unknown time zone
-  local Tw = test_world({ no_rtc_fn = true, script = SUCCESS, yml = yml(1, 0, 0, "TELEMETRY_IN", 1, "LUA") })
+  -- no port in GPS or LUA mode saved (a LUA port without GPS would be the LUA-only route, below)
+  local Tw = test_world({ no_rtc_fn = true, script = SUCCESS, yml = yml(1, 0, 0, "TELEMETRY_IN", 1, "NONE") })
   Tw.press("Test")
   check(wait_for(Tw, ST.say("prove_hint", nil)), "no getRtcTime: done (no GPS port: 'the GPS wire')")
   local s = Tw.screen_text()
   check(has(s, "Difference: 0 s"), "no getRtcTime: same difference")
   check(has(s, TX.adjust_off), "yml: Adjust RTC off warned")
-  check(has(s, "No port is set to GPS (AUX1: TELEMETRY_IN, AUX2: LUA;"), "yml: no GPS port warned")
+  check(has(s, "No port is set to GPS (AUX1: TELEMETRY_IN, AUX2: NONE;"), "yml: no GPS port warned")
   local O = test_world({ esp = { nodiag = true, synced = "0", last = 0 }, script = {
     { 0, function(e) e.state = "CONNECT" end }, { 900, function(e) e.state, e.synced, e.last = "DONE", "1", 9 end } } })
   O.esp.on_sync = (function(f) return function(e) local r = f(e) return r end end)(O.esp.on_sync)
@@ -1667,7 +1706,7 @@ end
 -- ---------------------------------------------------------------------------------------------
 -- 14. layout at this screen size (the fit check runs after every refresh of every world above)
 
-do -- the packing helper (main.lua's pack): greedy, in order, no row over room
+do -- the packing helper (color.lua's pack): greedy, in order, no row over room
   local pack = new_world({}).tool.pack
   local function str(r)
     local t = {}
@@ -1749,39 +1788,6 @@ if not WIDE then -- the fit check has teeth: the old fixed 760-pixel width overf
 end
 
 -- ---------------------------------------------------------------------------------------------
--- 15. a B&W radio (no lvgl): a short message, EXIT/RTN closes, the serial port is left alone
-
-do
-  local drawn, clears, serial = {}, 0, 0
-  local env = C.sandbox({
-    lcd = { clear = function() clears = clears + 1 drawn = {} end,
-      drawText = function(x, y, t, f) drawn[#drawn + 1] = { x = x, y = y, t = t, f = f } end },
-    EVT_VIRTUAL_EXIT = 97, LCD_W = 128, LCD_H = 64,
-    serialRead = function() serial = serial + 1 return "" end, serialWrite = function() serial = serial + 1 end,
-    loadScript = function() error("B&W: loadScript called") end,
-    getTime = function() return 0 end,
-  })
-  local tool = load(main_src, "@main.lua", "t", env)()
-  local ok, err = pcall(tool.init)
-  check(ok, "B&W: init doesn't fail (" .. tostring(err) .. ")")
-  eq(serial, 0, "B&W: the serial port is left alone")
-  local r
-  ok, r = pcall(tool.run, 0)
-  check(ok and r == 0, "B&W: run shows the message (" .. tostring(r) .. ")")
-  local all = {}
-  for _, d in ipairs(drawn) do
-    all[#all + 1] = d.t
-    check(d.x + 6 * #d.t <= 128 and d.y + 8 <= 64, "B&W: the line fits 128x64: " .. d.t)
-  end
-  local txt = table.concat(all, "\n")
-  check(has(txt, "colour screen needed") and has(txt, "README") and has(txt, "EXIT"), "B&W: says why, where to read, how to leave")
-  check(clears >= 1, "B&W: the screen cleared first")
-  eq(tool.run(0), 0, "B&W: stays open without a key")
-  eq(tool.run(97), 1, "B&W: EXIT/RTN closes the tool")
-  count("ui: B&W refusal")
-end
-
--- ---------------------------------------------------------------------------------------------
 -- 16. port roles from the settings: swapped ports, GPS only, LUA only, no power switch
 
 local OK, BAD = ST.MARK.ok, ST.MARK.bad
@@ -1826,17 +1832,90 @@ do -- GPS only (no port in LUA mode): the other AUX port is asked for
   count("ports")
 end
 
-do -- LUA only (no GPS port): said clearly on the Test page and in the checklist
-  local Tw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA"), script = SUCCESS })
+-- the LUA-only route: LUA port, no GPS port: tsync.lua (a Global Function) sets the clock
+local GF_YML = "customFn: \r\n   0: \r\n      swtch: \"ON\"\r\n      func: PLAY_SCRIPT\r\n      def: \"tsync,1,On\"\r\n"
+local DATE = { { name = "RSSI", id = 0xF101, instance = 0 }, { name = "Date", id = 0x5453, instance = 1, unit = 39 } }
+
+do -- LUA only, all set up: the Test page reads TIME, says what tsync will do, sets the clock on demand
+  local Tw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA", 1) .. GF_YML, script = SUCCESS,
+    rtc = 1765000000 + 3600 - 185, sensors = DATE })
   Tw.press("Test")
-  check(wait_for(Tw, ST.say("prove_hint", nil)), "LUA only: done")
+  check(wait_for(Tw, ST.TEXT.can_push), "LUA only: done, the push offered")
   local s = Tw.screen_text()
-  check(has(s, "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "LUA only: no GPS port said")
-  check(has(s, "The link (AUX2) and the GPS stream (GPS port)"), "LUA only: the wires")
-  local h = howto_text({ yml = yml(1, 0, 1, "NONE", 0, "LUA") })
-  check(has(h, OK .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "LUA only: LUA fine")
-  check(has(h, BAD .. " 2. AUX1 = GPS") and has(h, "no port is set to GPS (AUX1: NONE, AUX2: LUA)"), "LUA only: AUX1 = GPS asked")
+  check(has(s, "Difference: -3 min 05 s") and has(s, ST.TEXT.corrects_link), "LUA only: the verdict")
+  check(not has(s, "GPS (") and not has(s, "Watching") and not has(s, "GPS stream"), "LUA only: no GPS port asked or watched")
+  check(has(s, "LUA-only route: tsync"), "LUA only: the route said")
+  check(not has(s, "GPS port route on one connector"), "LUA only, no GPS mode: no GPS-route note")
+  local n = #Tw.esp.log
+  Tw.press("Set the clock now")
+  check(wait_for(Tw, ST.TEXT.pushed), "LUA only: EdgeTX set its clock: " .. Tw.screen_text())
+  eq(#Tw.pushes, 2, "LUA only: date and time pushed")
+  local p = Tw.pushes
+  check(p[1].id == 0x5453 and p[1].sub == 0 and p[1].inst == 1 and p[1].unit == 39 and p[1].name == "Date" and
+    p[1].v & 0xFF == 0xFF and p[2].v & 0xFF == 0, "LUA only: tsync's sensor, date then time")
+  local cmds = {}
+  for i = n + 1, #Tw.esp.log do cmds[#cmds + 1] = Tw.esp.log[i] end
+  check(string.find(table.concat(cmds, ","), "^TIME") ~= nil, "LUA only: a fresh TIME before the push: " .. table.concat(cmds, ","))
+  check(has(Tw.screen_text(), "Difference: 0 s"), "LUA only: the clock now right")
+  check(not has(Tw.screen_text(), "Set the clock now"), "LUA only: the button gone")
+  count("ports")
+end
+
+do -- LUA only, nothing set up: the warnings, the checklist, and the push refused
+  local Tw = test_world({ yml = yml(1, 0, 0, "NONE", 0, "LUA"), script = SUCCESS, rtc = 1765000000 + 3600 - 185 })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.can_push), "LUA only, bare: done")
+  local s = Tw.screen_text()
+  check(has(s, ST.TEXT.adjust_off_link) and has(s, string.format(ST.TEXT.no_gf, "none found")) and
+    has(s, ST.TEXT.no_sensor_warn), "LUA only, bare: the three warnings")
+  Tw.press("Set the clock now")
+  check(wait_for(Tw, ST.TEXT.no_sensor), "LUA only, bare: no sensor, no push")
+  eq(#Tw.pushes, 0, "LUA only, bare: nothing sent")
+  local h = howto_text({ yml = yml(1, 0, 0, "NONE", 0, "LUA") })
+  check(has(h, OK .. " 1. SYS > Hardware > Serial port: AUX2 = LUA") and not has(h, "= GPS"), "LUA only: no GPS port asked")
+  check(has(h, BAD .. " 3. SYS > Radio Settings > GPS: Adjust RTC ON"), "LUA only: Adjust RTC")
+  check(has(h, BAD .. " 4. SYS > Global Functions: switch ON, Lua Script, tsync."), "LUA only: the GF")
+  check(has(h, BAD .. " 5. This model: a Date sensor") and has(h, "Discover new sensors"), "LUA only 2.12: discovery")
+  check(not has(h, "Create the Date sensor"), "LUA only 2.12: no create button")
   check(not has(h, "Port power is OFF"), "LUA only: no false power alarm")
+  count("ports")
+end
+
+do -- a radio with GPS mode (the TX16S MK3) and its one connector switched to LUA for the tool: the
+  -- LUA-only texts say how the GPS port route differs
+  local Tw = test_world({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), script = SUCCESS, rtc = 1765000000 + 3600 - 185,
+    gps_mode = true })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.can_push), "GPS mode, LUA port: done")
+  check(has(Tw.screen_text(), string.format(ST.TEXT.gps_route, "AUX1")), "GPS mode, LUA port: the GPS route's way out: " ..
+    Tw.screen_text())
+  local h = howto_text({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), gps_mode = true })
+  check(has(h, "GPS port route on one connector? Set AUX1 back to GPS"), "GPS mode, LUA port: What to check says it")
+  count("ports")
+end
+
+do -- a firmware without TIME (v0.1.0): tsync can't work, the Test page says to update
+  local Tw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA", 1) .. GF_YML, script = SUCCESS,
+    rtc = 1765000000 + 3600 - 185, sensors = DATE, esp = { notime = true } })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.no_time_link), "no TIME: update said: " .. Tw.screen_text())
+  check(not has(Tw.screen_text(), "Set the clock now"), "no TIME: nothing to push with")
+  count("ports")
+end
+
+do -- EdgeTX 3.0: the checklist creates the sensor (model.setSensor)
+  local Hw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA", 1) .. GF_YML, set_sensor = true,
+    sensors = { { name = "RSSI", id = 0xF101, instance = 0 } } })
+  Hw.esp.online = false
+  Hw.tick(400)
+  Hw.press("What to check") Hw.tick(2)
+  check(has(Hw.screen_text(), "create it with the button below"), "3.0: offered")
+  Hw.press("Create the Date sensor") Hw.tick(2)
+  local v = Hw.set_sensor and Hw.set_sensor.v or {}
+  check(Hw.set_sensor and Hw.set_sensor.i == 1 and v.id == 0x5453 and v.subId == 0 and v.instance == 1 and
+    v.unit == 39 and v.name == "Date", "3.0: tsync's sensor in the first free slot")
+  check(has(Hw.screen_text(), OK .. " 5. This model: a Date sensor"), "3.0: the list says it now")
+  check(not has(Hw.screen_text(), "Create the Date sensor"), "3.0: the button gone")
   count("ports")
 end
 
@@ -1854,4 +1933,4 @@ do -- a radio without a switchable port power (no serialGetPower, or nil for the
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (harness included)", C.mem_peak_kb // 1))
-C.report("test_main")
+C.report("test_color")

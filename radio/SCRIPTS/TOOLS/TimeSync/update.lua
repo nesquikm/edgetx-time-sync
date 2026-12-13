@@ -8,7 +8,7 @@
 -- (it returns "" without it), io.seek(f, offset) is absolute and returns 0 on success, dir()
 -- returns nothing when the folder can't be opened.
 --
--- Loaded by main.lua: local upd = loadScript("/SCRIPTS/TOOLS/TimeSync/update.lua")()
+-- Loaded by color.lua: local upd = loadScript("/SCRIPTS/TOOLS/TimeSync/update.lua")()
 
 local M = {}
 
