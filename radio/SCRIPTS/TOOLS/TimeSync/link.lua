@@ -25,7 +25,7 @@ M.MAX_TRIES = 3          -- sends of the same line before giving up
 M.RATE_DELAY = 100       -- ER RATE: re-send after 1 s
 M.WAIT_DELAY = 50        -- ER WAIT: re-send after 0.5 s
 M.MAX_WAITS = 5          -- RATE/WAIT re-sends per request
-M.MAX_READS = 16         -- serialRead() calls per poll (the RX ring holds 512 bytes)
+M.MAX_READS = 16         -- serialRead() calls per poll (a 512-byte RX ring: at most 511 unread)
 
 -- ---------------------------------------------------------------------------------------------
 -- CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, not reflected, no final XOR.

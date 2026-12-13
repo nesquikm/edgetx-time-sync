@@ -1072,8 +1072,8 @@ local function init()
   local chunk, err = loadScript(LINK_PATH)
   if not chunk then fatal = tostring(err) return end
   link = chunk()
-  -- Drain what piled up in the AUX2 RX ring while no script read it (512 bytes, no overflow
-  -- detection): serialRead(n) with n > 0 returns up to n bytes (api_general.cpp:2467-2470).
+  -- Drain what piled up in the AUX2 RX ring while no script read it (a 512-byte ring, at most 511
+  -- unread, no overflow detection): serialRead(n) with n > 0 returns up to n bytes (api_general.cpp:2467-2470).
   for _ = 1, 8 do
     local s = serialRead(256)
     if s == nil or s == "" then break end
