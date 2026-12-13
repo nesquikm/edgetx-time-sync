@@ -951,6 +951,53 @@ do -- engine-level: UINFO answers that tell "not activated"
   count("transfer: after restart")
 end
 
+do -- the udatalost vectors (spec §7.3 rule 3): a reply to UDATA that counts as lost (ER CRC/FORMAT, or
+  -- CRC-valid but malformed) doesn't stop the transfer; the same records tools/lua_link.py checks
+  local n = 0
+  for _, rec in ipairs(C.vectors()) do
+    if rec.kind == "udatalost" then
+      local reply = rec.f[1]
+      local size = 768                                  -- 5 chunks
+      local parts = {}
+      for i = 0, size - 1 do parts[#parts + 1] = string.char(i % 256) end
+      local img = table.concat(parts)
+      local now, rx, nxt, odd, taken, aborted = 0, "", 0, true, {}, false
+      local port = { time = function() return now end, read = function()
+        local s = rx rx = "" return s end, write = function(s)
+        local fr = L.parse(s, "request")
+        local w, rep = fr.word, nil
+        if w == "UBEGIN" then rep = { "OK", "156", "5" }
+        elseif w == "UDATA" then
+          local k = tonumber(fr.fields[1])
+          if k == nxt then nxt = nxt + 1 taken[#taken + 1] = unb64(fr.fields[2]) end
+          if k == 1 and odd then
+            odd = false
+            local body = "TS1 " .. L.hex4(fr.id) .. " " .. reply
+            rx = rx .. body .. "*" .. L.hex4(L.crc16(body)) .. "\n"
+          elseif k > nxt then rep = { "ER", "GAP", tostring(nxt) }
+          else rep = { "OK", tostring(nxt) } end
+        elseif w == "UEND" or w == "UAPPLY" then rep = { "OK" }
+        elseif w == "UABORT" then rep, aborted = { "OK" }, true
+        elseif w == "HELLO" then rep = { "OK", "1", "2.0.0", "XIAO", "5" }
+        elseif w == "UINFO" then rep = { "OK", "2.0.0", "XIAO", "NMEA", "1310720", "NEW", "IDLE" } end
+        if rep then rx = rx .. L.encode_frame(fr.id, rep) end
+      end }
+      local fs = new_fs({ ["/f"] = img }).fs
+      local t = U.new_transfer({ link = L, port = port, fs = fs, id = 1, old = "1.0.0",
+        file = { path = "/f", size = size, hash = string.sub(img, -32), version = "2.0.0" } })
+      for _ = 1, 20000 do if not t.busy() then break end t.step() now = now + 5 end
+      local where = "udatalost (vectors line " .. rec.line .. ") " .. reply
+      eq(t.result and t.result.kind, "updated", where .. ": the transfer goes on")
+      check(not odd, where .. ": the reply was given")
+      check(not aborted, where .. ": no UABORT")
+      eq(table.concat(taken), img, where .. ": the whole image arrived")
+      n = n + 1
+    end
+  end
+  check(n >= 5, "vectors contain udatalost")
+  count("transfer: udatalost vectors")
+end
+
 do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply that confirmed
   -- nothing ends the wait before its 30 s
   local function run(answer)

@@ -30,6 +30,11 @@
 #                                 here fits the command's reply shape, and provoke every ER reply from the handler for
 #                                 that command (ER WAIT only for a changing command, ER BUSY only where Wi-Fi or an
 #                                 update blocks it, ...): no record describes a reply that can't happen.
+#   udatalost  REPLY              a reply to UDATA that a client counts as a lost reply (spec §7.3 rule 3): ER CRC/FORMAT,
+#                                 or a CRC-valid reply that doesn't decode as a reply to UDATA. The test adds the
+#                                 request's id and the CRC. A client takes the first UDATA 1 of a short transfer, gets
+#                                 REPLY, and must go on as after a lost reply (no UABORT) and deliver the whole image.
+#                                 The ESP32 tests check that each REPLY is ER CRC/FORMAT or one the ESP32 never sends.
 #
 # The fixture for the "x" records (test/test_lua_link builds it):
 #   firmware "1.0.0", board XIAO, 5 portal slots
@@ -376,3 +381,15 @@ resend	UAPPLY	-|ER STATE	1	ok=0;err=STATE
 resend	STATUS	-|ER PORTAL	1	ok=0;err=PORTAL
 resend	UEND	ER FORMAT|ER NOSESS	0	ok=0;err=NOSESS
 resend	UABORT	-|-|OK	1 1	ok=1
+
+# ---- replies to UDATA that count as lost (spec §7.3 rule 3)
+udatalost	ER CRC
+udatalost	ER FORMAT
+udatalost	ER GAP -1
+udatalost	ER GAP
+udatalost	ER GAP 01
+udatalost	ER GAP 1 2
+udatalost	OK
+udatalost	OK -1
+udatalost	OK 1 2
+udatalost	OK 2A

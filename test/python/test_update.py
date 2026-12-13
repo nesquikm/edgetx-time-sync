@@ -904,7 +904,29 @@ class Update(unittest.TestCase):
         self.assertEqual(r.rc, 1)
         self.assertIn("ER SIZE 1000", r.out)
 
+    def test_one_malformed_udata_reply_counts_as_lost(self):
+        # spec 7.3 rule 3: a CRC-valid reply that doesn't decode (here after the chunk was taken)
+        # is a lost reply: the transfer goes on and the update succeeds
+        for bad in (["ER", "GAP", "-1"], ["OK", "1", "2"], ["OK"], ["ER", "GAP"]):
+            esp = UpdateESP()
+            orig = esp.c_UDATA
+            left = [1]
+
+            def udata(seq, b64, _o=orig, _bad=bad, _left=left):
+                r = _o(seq, b64)
+                if seq == "1" and _left[0]:
+                    _left[0] -= 1
+                    return _bad
+                return r
+            esp.c_UDATA = udata
+            r = Run(self, make_image(version="1.2.0", size=3000), "--yes", esp=esp)
+            self.assertEqual(r.rc, 0, (bad, r.out))
+            self.assertNotIn("UABORT", esp.cmds)
+            self.assertIn("updated: 1.0.0 -> 1.2.0", r.out)
+            self.assertEqual(esp.violations, [])
+
     def test_bad_udata_replies(self):
+        # the same reply every time: no progress, so it gives up after five restarts
         for reply in (["OK", "999999"], ["ER", "GAP", "x"], ["ER", "GAP"], ["OK", "1", "2"], ["ER", "ARGS"]):
             esp = UpdateESP()
             orig = esp.c_UDATA
@@ -912,6 +934,8 @@ class Update(unittest.TestCase):
             r = Run(self, make_image(), "--yes", esp=esp)
             self.assertEqual(r.rc, 1, reply)
             self.assertEqual(esp.cmds[-1], "UABORT", reply)
+            if reply != ["ER", "ARGS"]:
+                self.assertIn("no progress", r.out, reply)       # lost every time, not an error
 
     def test_uapply_resend_nosess_is_success(self):
         esp = UpdateESP()

@@ -481,7 +481,10 @@ UABORT                        -> OK                 (discard, any time)
    so far isn't a reply to this transfer: ignored. On `ER GAP <n>` or 1 s without the reply to the oldest unanswered chunk:
    send again from the oldest not done (`n`), forgetting the others in flight (their late replies are ignored).
    `ER CRC`/`ER FORMAT` to a `UDATA` counts as a lost reply (wait for `ER GAP` or the timeout): if the damaged line was
-   a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. `UEND` reads the whole slot
+   a repeat, a later line in flight may be the sector chunk the ESP32 is writing just then. So does a reply with a valid
+   CRC that doesn't decode as a reply to `UDATA` (e.g. `ER GAP -1`, `OK` without its number; the ESP32 never sends
+   one): a chunk's data depend only on its `seq`, and the ESP32 takes only `seq` = `next`, so the re-send this may lead
+   to can't write anything wrong; at worst it costs a restart. `UEND` reads the whole slot
    back (well under 1 s): the radio tool allows 3 × 1 s, `tools/lua_link.py` 3 × 5 s. Five restarts in a row without
    progress: give up (`UABORT`).
 4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO is a 512-byte ring that holds 511 and drops what doesn't fit.

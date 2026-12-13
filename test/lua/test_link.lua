@@ -138,7 +138,8 @@ for _, r in ipairs(recs) do
       check(fr == nil, where .. " only malformed requests go unanswered")
       count("x no reply")
     end
-  elseif r.kind ~= "resend" then -- resend: with the client, below
+  elseif r.kind ~= "resend" and r.kind ~= "udatalost" then -- resend: with the client, below;
+    -- udatalost: with the sender, in test_update.lua
     check(false, where .. ": unknown record kind")
   end
 end

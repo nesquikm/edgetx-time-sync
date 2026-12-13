@@ -297,7 +297,7 @@ std::string unescape(const std::string& s) {
 // Every record kind the vectors' header defines; each test below consumes
 // some, and test_vectors_every_kind_used checks that none is left out.
 const char* const kKinds[] = {"crc",    "hex",    "badhex", "int",       "badint", "frame",
-                              "reject", "x",      "decode", "baddecode", "resend"};
+                              "reject", "x",      "decode", "baddecode", "resend", "udatalost"};
 std::set<std::string> g_kindsUsed;
 
 bool knownKind(const std::string& k) {
@@ -706,6 +706,23 @@ static void test_vectors_resend_replies_fit() {
     ++n;
   }
   TEST_ASSERT_TRUE(n > 10);
+}
+
+// The udatalost records: replies to UDATA a client counts as lost. The ESP32
+// sends ER CRC/FORMAT for a damaged line; anything else listed there must be
+// a reply it never sends to UDATA (none of them fits UDATA's reply shape).
+static void test_vectors_udatalost_never_sent() {
+  int n = 0;
+  for (const auto& r : records("udatalost")) {
+    const std::string line = withCrc("TS1 0100 " + r[1]);
+    if (r[1] == "ER CRC" || r[1] == "ER FORMAT") {
+      TEST_ASSERT_TRUE_MESSAGE(handlerMaySend("UDATA 0 AAAA", r[1]), r[1].c_str());
+    } else {
+      TEST_ASSERT_FALSE_MESSAGE(replyFits("UDATA", line), line.c_str());
+    }
+    ++n;
+  }
+  TEST_ASSERT_TRUE(n >= 5);
 }
 
 // After every other vectors test: no record kind went unread.
@@ -2246,6 +2263,7 @@ int main(int, char**) {
   RUN_TEST(test_vectors_exchange_replies_fit);
   RUN_TEST(test_handler_may_send_sanity);
   RUN_TEST(test_vectors_resend_replies_fit);
+  RUN_TEST(test_vectors_udatalost_never_sent);
   RUN_TEST(test_vectors_every_kind_used);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);

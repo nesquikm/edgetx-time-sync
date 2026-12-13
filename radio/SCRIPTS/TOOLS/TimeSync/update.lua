@@ -343,7 +343,7 @@ function M.new_transfer(o)
     local e = byid[fr.id]
     if not e then return end -- foreign, or a late reply to a line forgotten by a restart
     local res = L.decode_frame("UDATA", fr)
-    if not res then return end -- like a lost reply: the timer handles it
+    if not res then return end -- malformed: a lost reply (spec §7.3 rule 3), the timer handles it
     if res.ok == "1" then
       local n = L.dec_int(res.next)
       if n > t.next then return end -- more than was sent: nonsense

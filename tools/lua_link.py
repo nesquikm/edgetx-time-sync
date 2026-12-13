@@ -1270,7 +1270,7 @@ class Progress:
 def send_chunks(link, image, count, progress=None):
     """Section 7.3 rules 2-3: UDATA 0 .. count-1, at most WINDOW unanswered, nothing after a sector
     chunk before its reply; ER GAP or 1 s without the oldest's reply -> send again from the oldest
-    not done, forgetting the rest. Raises ErReply, LinkError or UpdateFailed."""
+    not done, forgetting the rest. Raises ErReply or UpdateFailed."""
     done = nxt = fails = 0
     done_at_fail = 0
     sent = []                  # (id, seq, time sent), oldest first
@@ -1282,16 +1282,22 @@ def send_chunks(link, image, count, progress=None):
         restart = r is None
         if r is not None:
             tokens = r[1]
+            d = n = None
             try:
                 d = decode_tokens("UDATA", tokens)
-            except ProtocolError as e:
-                raise LinkError("malformed reply to UDATA: %s (%s)" % (" ".join(tokens), e))
-            if d["ok"] == "1" or d["err"] == "GAP":
-                n = d.get("next", d.get("detail"))
-                try:
-                    n = int(_uint(n))
-                except (ProtocolError, TypeError):
-                    raise LinkError("malformed reply to UDATA: %s" % " ".join(tokens))
+                if d["ok"] == "1" or d["err"] == "GAP":
+                    n = int(_uint(d.get("next", d.get("detail"))))
+            except (ProtocolError, TypeError):
+                d = None
+            if d is None or (n is None and d["err"] in ("CRC", "FORMAT")):
+                # A lost reply (rule 3): wait for the next line's ER GAP or the 1 s timeout. Not a
+                # restart by itself: a later line in flight may be a sector chunk the ESP32 is
+                # writing now (when the damaged one was a repeat), and must get its reply first.
+                # ER CRC/FORMAT: the line was damaged on the way. d None: a CRC-valid but malformed
+                # reply; a chunk's data depend only on its seq, so the re-send this may lead to
+                # can't write anything wrong.
+                pass
+            elif n is not None:
                 if n > nxt:
                     continue            # acks a chunk not sent yet: not a reply to us, ignore it
                 done = max(done, n)
@@ -1299,12 +1305,6 @@ def send_chunks(link, image, count, progress=None):
                 restart = d["ok"] == "0"
                 if progress:
                     progress.show(min(done * CHUNK, len(image)))
-            elif d["err"] in ("CRC", "FORMAT"):
-                # The line was damaged on the way. Not a restart by itself (rule 3: ER GAP or the
-                # timeout): a later line in flight may be a sector chunk the ESP32 is writing now
-                # (when the damaged one was a repeat), and must get its reply first. The next line's
-                # ER GAP, or the 1 s timeout, restarts from it.
-                pass
             else:
                 raise ErReply(d["err"], d.get("detail"))
         if restart:
@@ -1757,7 +1757,40 @@ def check_record(kind, f):
         return None if pid == rid else "x %r: reply id %s" % (req, pid)
     if kind == "resend":
         return check_resend(*[x.decode("latin-1") for x in u])
+    if kind == "udatalost":
+        return check_udatalost(u[0])
     raise ValueError("unknown record kind %r" % kind)
+
+
+def check_udatalost(reply):
+    """One udatalost record: the first send of UDATA 1 is taken, but its reply is REPLY (with the
+    request's id and a valid CRC). The transfer must go on as after a lost reply and finish."""
+    image = bytes(range(256)) * 3               # 768 bytes: 5 chunks
+    count = chunk_count(len(image))
+    esp = {"next": 0, "odd": True, "taken": b""}
+
+    def respond(line):
+        rid, tokens = parse_line(line, request=True)
+        seq = int(tokens[1])
+        if seq == esp["next"]:
+            esp["next"] += 1
+            esp["taken"] += base64.b64decode(tokens[2])
+        if seq == 1 and esp["odd"]:
+            esp["odd"] = False
+            body = b"TS1 " + rid.encode() + b" " + reply
+            return body + b"*%04X\n" % crc16(body)
+        if seq > esp["next"]:
+            return reply_to(line, ["ER", "GAP", str(esp["next"])])
+        return reply_to(line, ["OK", str(esp["next"])])
+    port = FakePort(respond)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100)
+    try:
+        send_chunks(link, image, count)
+    except (ErReply, LinkError, UpdateFailed) as e:
+        return "udatalost %r: the transfer stopped: %s" % (reply, e)
+    if esp["odd"] or esp["taken"] != image:
+        return "udatalost %r: the image didn't arrive whole" % reply
+    return None
 
 
 def check_resend(request, answers, delays, result):
@@ -1794,7 +1827,8 @@ def check_resend(request, answers, delays, result):
     return None
 
 
-KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x", "resend")
+KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x", "resend",
+         "udatalost")
 
 
 def check_vectors(path=VECTORS):
