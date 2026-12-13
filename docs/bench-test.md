@@ -104,13 +104,20 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   # wrong-board-esp, downgrade, upgrade, no-confirm); WORK=/tmp/lua-bench keeps the scratch SD card
   ```
 
+  `--old-image` must itself be a build with the update session and the trial (v0.1.0 or later, same board and
+  variant), or `downgrade` leaves an ESP32 only USB can update. Both bridges take the port exclusively (an
+  advisory lock plus `TIOCEXCL`): close `lua_link.py`, terminals and the simulator first. They send nothing but
+  what the Lua writes: no `WIPE`, no esptool (opening the port raises DTR/RTS as any terminal does: wire
+  only TX, RX and GND to the link, never an adapter's auto-reset lines).
   `normal`/`upgrade` install `--image`, `downgrade` `--old-image` (default: `--image` again, a reinstall);
   `cancel` presses *Cancel* at 30 %; `cut-short`/`cut-long` stop relaying bytes both ways at 40 % for 3 s (the
   transfer recovers) / 20 s (it gives up after 5 restarts; the ESP32 ends its session itself); `flip`/`trunc`
   damage the file on the SD (`ER HASH` at `UEND`); `wrong-board` is refused by the tool before anything is sent,
   `wrong-board-esp` sends it anyway (a driver override the tool doesn't have) to see the ESP32's own `ER IMAGE
   BOARD`; `no-confirm` leaves the tool the moment `UAPPLY` is answered, sends nothing for 310 s and expects the
-  ESP32 to have **rolled back** by itself (`UINFO` boot `RB`, the version from before). A full-size image takes
+  ESP32 to have **rolled back** by itself (`UINFO` boot `RB`, the version from before). An install on the
+  untouched line must need no restart of the data pipeline (`restarts 0`): restarts there mean lines lost to
+  pacing, which they would otherwise hide at a lower rate. A full-size image takes
   ~4 minutes per install, so all eleven take about 45 minutes; the run ends on `--image`'s version. Watch the USB
   log meanwhile: `[ota] receiving`, `[link] flash write: N ms (update, ...)`, `[ota] the link works: new firmware …
   confirmed`, and for `no-confirm` `[ota] rolling back to the previous firmware`.

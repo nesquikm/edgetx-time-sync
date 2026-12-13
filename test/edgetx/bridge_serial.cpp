@@ -23,6 +23,8 @@
 #if defined(LUA)
 
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,6 +118,14 @@ void showLine(const char* dir, std::string& acc, uint8_t b) {
 bool openTty(const char* path) {
   g_fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (g_fd < 0) return false;
+  // nobody else on the line meanwhile (lua_link.py, a terminal, another bench run): the advisory lock
+  // pyserial's exclusive=True takes, and TIOCEXCL so that a later open() fails
+  if (flock(g_fd, LOCK_EX | LOCK_NB) != 0 || ioctl(g_fd, TIOCEXCL) != 0) {
+    printf("  bridge: %s is in use by another program\n", path);
+    close(g_fd);
+    g_fd = -1;
+    return false;
+  }
   struct termios t;
   if (tcgetattr(g_fd, &t) != 0) return false;
   cfmakeraw(&t);
@@ -191,7 +201,10 @@ bool bridgeBegin(tmr10ms_t base) {
 void bridgeEnd() {
   serialInit(SP_AUX1, UART_MODE_NONE);
   serialPorts[SP_AUX1] = nullptr;
-  if (g_fd >= 0) close(g_fd);
+  if (g_fd >= 0) {
+    ioctl(g_fd, TIOCNXCL);  // cleared explicitly: some drivers keep it while another holder has the device
+    close(g_fd);
+  }
   g_fd = -1;
 }
 
@@ -245,7 +258,16 @@ TEST(TsyncBridge, SetsTheClock)
         printf("  %9.3f s RTC = %04d-%02d-%02d %02d:%02d:%02d (UTC%+d), this computer's UTC + zone %+ld s\n",
                wallMs() / 1000, g.tm_year + TM_YEAR_BASE, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec,
                tz, diff);
-        pumpFor(1500);  // a second request must not come: the clock is confirmed right
+        // tsync.lua's next request is ~65 s away: none may come in the next 1.5 s of its own run()s
+        const uint64_t tx = g_txTotal;
+        const double until = wallMs() + 1500;
+        while (wallMs() < until) {
+          pump();
+          if (wallMs() >= nextRun) { nextRun += runMs; luaTask(false); }
+          usleep(500);
+        }
+        while (!g_tx.empty()) pumpFor(10);
+        EXPECT_EQ(g_txTotal, tx) << "tsync.lua sent again right after setting the clock";
         break;
       }
     }
@@ -364,6 +386,7 @@ TEST(UpdateBridge, Install)
   simuFatfsSetPaths(TESTS_PATH, nullptr);
   EXPECT_TRUE(ended) << "the driver didn't finish within " << limitS << " s";
   EXPECT_EQ(kind, "updated");
+  EXPECT_EQ(restarts, "0") << "an untouched line needs no restart of the data pipeline (lost lines: pacing)";
   if (!expect.empty()) EXPECT_EQ(afterFw, expect);
   EXPECT_EQ(afterBoot, "NEW");
   EXPECT_EQ(afterSess, "IDLE");

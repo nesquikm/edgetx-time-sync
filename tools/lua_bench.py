@@ -36,6 +36,7 @@ Every scenario prints its log, a PASS/FAIL verdict from the tool's own result an
 the data phase's throughput.
 """
 import argparse
+import fcntl
 import hashlib
 import os
 import select
@@ -43,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +57,7 @@ SCENARIOS = ["normal", "cancel", "cut-short", "cut-long", "flip", "trunc", "wron
              "downgrade", "upgrade", "no-confirm"]
 BAUD_BYTES_PER_S = 11520.0
 TX_FIFO = 511
+STEP_LIMIT_S = 10.0  # one init()/run() of the Lua taking longer than this is a hang: the run is killed
 
 
 # ------------------------------------------------------------------------------------------ images
@@ -129,6 +132,15 @@ def make_sd(sd, files, cfg):
 def open_tty(path):
     """Raw 115200 8N1, no flow control, non-blocking (a USB-UART adapter, a Flipper bridge or a pty)."""
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        # nobody else on the line meanwhile (lua_link.py, a terminal, another bench run): an advisory lock, as
+        # pyserial's exclusive=True takes, and TIOCEXCL so that a later open() of the device fails
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if hasattr(termios, "TIOCEXCL"):
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+    except OSError as e:
+        os.close(fd)
+        raise SystemExit("%s is in use by another program (%s)" % (path, e))
     a = termios.tcgetattr(fd)
     a[0] = 0                                                  # iflag: no translation, no XON/XOFF
     a[1] = 0                                                  # oflag: raw
@@ -140,6 +152,17 @@ def open_tty(path):
     termios.tcsetattr(fd, termios.TCSANOW, a)
     termios.tcflush(fd, termios.TCIOFLUSH)
     return fd
+
+
+def close_tty(fd):
+    """Gives the device back: TIOCEXCL cleared explicitly (some drivers keep it while another holder, such as the
+    emulator's own end of the pty, has the device open), then closed."""
+    try:
+        if hasattr(termios, "TIOCNXCL"):
+            fcntl.ioctl(fd, termios.TIOCNXCL)
+    except OSError:
+        pass
+    os.close(fd)
 
 
 class Radio:
@@ -200,10 +223,15 @@ class Radio:
                     p.stdin.flush()
                     first = False
                     rx = bytearray()
+                    # a hang in the Lua (an endless loop in update.lua) would block readline() forever
+                    hang = threading.Timer(STEP_LIMIT_S, p.kill)
+                    hang.start()
                     while True:
                         line = p.stdout.readline()
                         if not line:
-                            raise RuntimeError("the Lua process ended: " + (p.stderr.read() if p.stderr else ""))
+                            hang.cancel()
+                            raise RuntimeError("the Lua process ended (or hung for %.0f s in one step)"
+                                               % STEP_LIMIT_S)
                         line = line.rstrip("\n")
                         if line.startswith("L "):
                             logs.append(line[2:])
@@ -214,6 +242,7 @@ class Radio:
                         elif line.startswith("E "):
                             _, ret, txh, prog, ovr = line.split(" ")
                             break
+                    hang.cancel()
                     st["runs"] += 1
                     if st["runs"] == 1:
                         # what came while nothing read the ring (auto mode's NMEA junk before the tool opened):
@@ -269,6 +298,11 @@ def verdict(name, kv, image_version, before_fw):
     after_fw, after_boot, after_sess = kv.get("after_fw"), kv.get("after_boot"), kv.get("after_sess")
     if name in ("normal", "upgrade", "downgrade", "cut-short"):
         want(kind == "updated", "result %s, want updated" % kind)
+        if name != "cut-short":
+            # an untouched line needs no restart: one means the sender's pacing (sector chunks, the TX FIFO)
+            # lost lines in the ESP32's RX FIFO, which the restarts hide at a lower rate
+            want(kv.get("restarts") == "0", "%s restart(s) of the data pipeline on an untouched line"
+                 % kv.get("restarts"))
         want(after_fw == image_version, "UINFO fw %s, want %s" % (after_fw, image_version))
         want(after_boot == "NEW", "UINFO boot %s, want NEW" % after_boot)
         want(after_sess == "IDLE", "UINFO sess %s, want IDLE" % after_sess)
@@ -382,7 +416,7 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
             print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": " + "; ".join(bad)), file=out, flush=True)
             results.append((name, ok, rate if kv.get("result_kind") == "updated" else None))
     finally:
-        os.close(fd)
+        close_tty(fd)
     print("\n=== summary", file=out)
     for name, ok, rate in results:
         print("%s %-16s%s" % ("PASS" if ok else "FAIL", name, "  %.0f B/s" % rate if rate else ""), file=out)

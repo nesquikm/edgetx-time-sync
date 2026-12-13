@@ -409,7 +409,13 @@ int main(int argc, char** argv) {
   std::deque<uint8_t> in;  // bytes received, not yet read by the loop task
   bool lastBusy = false;
   size_t fifoDuringBusy = 0;
+  const pid_t parent = getppid();
   while (!g_stop) {
+    // the bench that started it is gone (killed, not stopped): no emulator left behind
+    if (parent != 1 && getppid() != parent) {
+      logf("[emu] the parent process is gone\n");
+      break;
+    }
     const uint32_t now = nowMs();
     // the wire in
     uint8_t buf[512];

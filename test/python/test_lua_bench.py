@@ -69,6 +69,13 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(lb.verdict("normal", self.kv(after_boot="-"), "2.0", "1.0")[0])
         self.assertFalse(lb.verdict("normal", self.kv(after_fw="1.0"), "2.0", "1.0")[0])
 
+    def test_untouched_line_needs_no_restart(self):
+        # update.lua without its sector pacing still installs, at ~3 KB/s with restarts: that must fail
+        for name in ("normal", "upgrade", "downgrade"):
+            ok, bad = lb.verdict(name, self.kv(restarts="9"), "2.0", "1.0")
+            self.assertFalse(ok, name)
+            self.assertIn("restart", bad[0])
+
     def test_cut_short_needs_a_restart(self):
         self.assertFalse(lb.verdict("cut-short", self.kv(), "2.0", "1.0")[0])
         self.assertTrue(lb.verdict("cut-short", self.kv(restarts="2"), "2.0", "1.0")[0])
@@ -84,6 +91,23 @@ class Verdicts(unittest.TestCase):
     def test_wrong_board(self):
         kv = self.kv(result_kind="refused", tool_refused="for SUPERMINI, this ESP32 is a XIAO", after_fw="1.0")
         self.assertTrue(lb.verdict("wrong-board", kv, "2.0", "1.0")[0])
+
+
+class Tty(unittest.TestCase):
+    def test_exclusive_and_given_back(self):
+        # the emulator keeps its end of the pty open: a run's lock must not outlive the run
+        master, slave = os.openpty()
+        try:
+            name = os.ttyname(slave)
+            fd = lb.open_tty(name)
+            with self.assertRaises(SystemExit):
+                lb.open_tty(name)  # a second program on the line is refused
+            lb.close_tty(fd)
+            fd = lb.open_tty(name)  # and the next run gets it
+            lb.close_tty(fd)
+        finally:
+            os.close(slave)
+            os.close(master)
 
 
 if __name__ == "__main__":
