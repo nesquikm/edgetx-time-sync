@@ -19,6 +19,30 @@ Look up your radio in [radios.md](radios.md):
 Then note what the port offers for power: switched 5 V, unswitched 5 V, 3.3 V only, or nothing
 ([electrical.md §1.4](electrical.md#14-where-the-esp32-gets-its-power)).
 
+### GPS port or LUA-only: which one?
+
+If your radio offers both, **use GPS mode**. The clock it ends up with is the same either way; the difference is how
+much there is to set up and keep working.
+
+| | GPS port route (NMEA) | LUA-only route |
+|---|---|---|
+| Radio setup | The port = `GPS`, *Adjust RTC* on | The port = `LUA`, *Adjust RTC* on, a Global Function running `tsync`, **and a *Date* sensor in every model** |
+| New models | Nothing to do | Each one needs the sensor (*Discover new sensors*, by hand, or one button in the tool on EdgeTX 3.0) |
+| While a tool is open | Keeps working: it is part of EdgeTX | Paused: EdgeTX stops Global Function scripts while a tool runs |
+| Radios | The 11 with GPS mode ([radios.md](radios.md)) | Any EdgeTX radio with an AUX port, monochrome ones included |
+| The radio tool (Wi-Fi networks, updates) | Set the port to `LUA` for the visit, then back to `GPS` | Always there |
+
+**Accuracy and EdgeTX 3.0 drift learning: no difference.** Both routes end in the same EdgeTX function,
+`rtcAdjust()`: the NMEA parser calls it from `gps_nmea.cpp`, the *Date* sensor from `telemetry_sensors.cpp`, and
+the CRSF route's GPS-time frame reaches the same sensor code. It takes whole seconds, checks at most once a minute and corrects only when the
+clock is more than 20 s off. Each correction goes through `rtcSetTime()`, which is what 3.0's drift learning
+([PR #7763](https://github.com/EdgeTX/edgetx/pull/7763)) learns from, under the same rules for every route: at least a
+day since the last reference, and under 200 ppm (see [Why](../README.md#why)). ✅ read in EdgeTX `main` at commit
+`aeed03f` (`rtc.cpp`, `gps_nmea.cpp`, `telemetry_sensors.cpp`), checked 2026-12-13; untested on a radio.
+
+The radio never shows a fake position on the GPS route: the ESP32's GGA sentence always says *no fix*, and only
+RMC's status `A` (the time is valid) lets `rtcAdjust()` run.
+
 ## 2. Bench test
 
 Flash the ESP32, set up Wi-Fi, and test it on USB **only**, with a 3.3 V USB-UART adapter or a Flipper Zero in the

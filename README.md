@@ -21,7 +21,8 @@ EdgeTX 3.0 learns the clock's drift by itself ([PR #7763](https://github.com/Edg
 only on a radio that drifts **less than 200 ppm** (`RTC_CALIB_MAX_PPM`), and not from a correction that comes less
 than a day after the previous one (`RTC_CALIB_MIN_ELAPSED`). It still sets the clock every time. The +289 ppm radio
 from #7759 is over that limit, so 3.0 would learn nothing from it; this device keeps such a radio right anyway (🟡
-from reading the v3.0.0-rc1 `rtc.cpp`, untested).
+from reading the v3.0.0-rc1 `rtc.cpp`, untested). Every route (GPS port, LUA-only, CRSF bay) feeds 3.0 the same corrections, through the same `rtcAdjust()`: see
+[which route](docs/install.md#gps-port-or-lua-only-which-one).
 
 ## How it works
 
