@@ -51,7 +51,6 @@ Some facts hold for every radio:
 
 ## Summary
 
-<!-- PENDING: LUA-only route (background Lua script) -->
 Columns: what works on **stock EdgeTX 2.12.6** (release build). "fw" means the firmware side is there and the
 physical port still has to be found or measured. "custom" means a patched EdgeTX build would be needed; this project
 does not cover that.

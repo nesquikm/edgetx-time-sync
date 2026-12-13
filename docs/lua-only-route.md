@@ -1,18 +1,19 @@
 # The LUA-only route
 
-<!-- PENDING: LUA-only route (background Lua script) -->
 For radios that have an AUX port but **no GPS mode**: the monochrome radios with an AUX port, and the colour GX10,
 T15 H7, V12 and X12S (through AUX1). Still ❓ on the MT12 (one signal pin) and the V15 (its EXT port carries only
 the radio's TX). Which radios: [radios.md](radios.md). It also works on the radios that do
 have GPS mode, but there the [GPS port route](../README.md#the-routes) is simpler.
 
-> ⚠️ **Designed, simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build sets the clock this way on
-> an X10 and a Boxer target (simulated). The background script is new and its file name may still change.
+> ⚠️ **Simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build runs the real script,
+> `/SCRIPTS/FUNCTIONS/tsync.lua`, as a Global Function on an X10 and a Boxer target: it reads a `TIME` reply through
+> EdgeTX's Lua serial path, and EdgeTX's clock ends at the ESP32's UTC plus the time zone (✅ simulated, 2026-12-13;
+> with `utc` 0 the clock stays as it was). Its logic is also tested on a host Lua (`test/lua/test_tsync.lua`).
 
 ## How it works
 
-A small background Lua script runs on the radio as a *Global Function*. About every 65 s it asks the ESP32 for the
-time over the port in **LUA** mode. It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
+A small background Lua script, `tsync.lua`, runs on the radio as a *Global Function*. From 61 s after power-on, about
+every 65 s, it asks the ESP32 for the time (`TIME`, [lua-link.md §6.3](lua-link.md)) over the port in **LUA** mode. It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
 *Adjust RTC* is on, EdgeTX sets its clock from that sensor, exactly as it does from a GPS or a CRSF module.
 
 The path in EdgeTX 2.12.6 (✅ source, `radio/src/`):
@@ -35,7 +36,9 @@ The same code exists at v2.11.9 (`lua/api_general.cpp:1999-2019`, `telemetry/tel
   wires. This route needs both directions.
 - An NMEA build of the firmware (`xiao_esp32c3` or `supermini_esp32c3`, [firmware.md](firmware.md)). The CRSF builds
   have no Lua link.
-- The script on the SD card ([radio-tools.md](radio-tools.md#install-the-scripts)).
+- The script on the SD card: `/SCRIPTS/FUNCTIONS/tsync.lua`, in every release's `TimeSync-lua-<version>.zip`
+  ([radio-tools.md](radio-tools.md#install-the-scripts)). It is small (about 3 KB of Lua heap once compiled) and runs
+  on monochrome radios too.
 
 ## Setup
 
@@ -45,7 +48,7 @@ Once for the radio:
    **off by default** (`edgetx.cpp:330` ✅), and no Lua call can switch it on. Set your **Time zone** there too: the
    ESP32 sends UTC and the radio adds the offset (`rtc.cpp:474` ✅).
 3. Add a **Global Function** (SYS → Global Functions): switch **ON**, action **Lua Script**, file
-   `<script>` (from `/SCRIPTS/FUNCTIONS/`). The script runs whatever the *repeat* setting (it has both `run` and
+   **`tsync`** (from `/SCRIPTS/FUNCTIONS/`). The script runs whatever the *repeat* setting (it has both `run` and
    `background`, `lua/interface.cpp:1144-1153` ✅).
 
 Once for **each model** (sensors are stored per model ✅):
@@ -54,9 +57,13 @@ Once for **each model** (sensors are stored per model ✅):
    - with the script running and the ESP32 synced, open the model's telemetry page, press **Discover new sensors**,
      wait until a sensor appears, then **Stop**. EdgeTX creates a sensor from Lua only while discovery runs
      (`telemetry/telemetry_sensors.cpp:527` ✅); the first value is dropped, the next one counts; or
-   - add it by hand: *Add new sensor*, type **Custom**, with the ID and instance that the script uses (see the
-     comment at the top of `<script>`). A sensor added by hand works even with the unit left at *Raw*, because EdgeTX
+   - add it by hand: *Add new sensor*, type **Custom**, **ID `5453`** (hex), **instance 1** (the script's sensor:
+     id `0x5453` = "TS", subId 0, instance 1, outside every FrSky ID range). A sensor added by hand works even with the unit left at *Raw*, because EdgeTX
      looks at the unit the script passes, not the stored one (✅ simulated).
+
+The TimeSync tool checks all of this for you: *What to check* on a colour radio (with a **Create the Date sensor**
+button on EdgeTX 3.0), *Setup check* on a monochrome one. Its Test page can also set the clock at once, the same way
+the script does ([radio-tools.md](radio-tools.md)).
 
 ## When the clock gets corrected
 

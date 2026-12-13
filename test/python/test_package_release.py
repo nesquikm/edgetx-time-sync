@@ -80,7 +80,11 @@ def git(repo, *args):
 
 
 LUA = {"main.lua": b"-- main\nreturn {}\n", "link.lua": b"-- link\nreturn {}\n",
-       "update.lua": b"-- update\nreturn {}\n"}
+       "update.lua": b"-- update\nreturn {}\n", "color.lua": b"-- color\nreturn {}\n",
+       "mono.lua": b"-- mono\nreturn {}\n", "monostat.lua": b"-- stat\n", "monoclk.lua": b"-- clk\n",
+       "monochk.lua": b"-- chk\n", "mononet.lua": b"-- net\n"}
+TSYNC = b"-- tsync\nreturn {}\n"
+TSYNC_PATH = "radio/SCRIPTS/FUNCTIONS/tsync.lua"
 
 
 @unittest.skipUnless(HAVE_TOOLS, "needs git and bash")
@@ -95,6 +99,7 @@ class PackageRelease(unittest.TestCase):
         self.put(".gitignore", b"*.bin\ndist/\n")
         for name, data in LUA.items():
             self.put("radio/SCRIPTS/TOOLS/TimeSync/" + name, data)
+        self.put(TSYNC_PATH, TSYNC)
         self.put("radio/SCRIPTS/TOOLS/TimeSync/notes.txt", b"not a Lua file\n")
         self.commit()
         self.images = os.path.join(self.tmp, "images")
@@ -189,7 +194,9 @@ class PackageRelease(unittest.TestCase):
         z = zipfile.ZipFile(os.path.join(self.out, "TimeSync-lua-%s.zip" % VERSION))
         names = [i.filename for i in z.infolist()]
         sd = "SCRIPTS/TOOLS/TimeSync/"
-        self.assertEqual(names, ["SCRIPTS/", "SCRIPTS/TOOLS/", sd, sd + "link.lua", sd + "main.lua",
+        self.assertEqual(names, ["SCRIPTS/", "SCRIPTS/FUNCTIONS/", "SCRIPTS/FUNCTIONS/tsync.lua", "SCRIPTS/TOOLS/", sd,
+                                 sd + "color.lua", sd + "link.lua", sd + "main.lua", sd + "mono.lua",
+                                 sd + "monochk.lua", sd + "monoclk.lua", sd + "mononet.lua", sd + "monostat.lua",
                                  sd + "update.lua", sd + "update/"])
         for info in z.infolist():
             self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
@@ -197,6 +204,9 @@ class PackageRelease(unittest.TestCase):
             if info.filename.endswith("/"):
                 self.assertEqual(info.file_size, 0)
                 self.assertTrue(info.external_attr & 0x10)
+            elif info.filename == "SCRIPTS/FUNCTIONS/tsync.lua":
+                self.assertEqual(z.read(info), TSYNC)
+                self.assertEqual(info.external_attr >> 16, 0o100644)
             else:
                 self.assertEqual(z.read(info), LUA[info.filename[len(sd):]])
                 self.assertEqual(info.external_attr >> 16, 0o100644)
@@ -523,13 +533,25 @@ class PackageRelease(unittest.TestCase):
             self.refused("isn't X.Y.Z", version=v)
 
     def test_refuses_a_missing_main_or_link_lua(self):
-        for name in ("main.lua", "link.lua"):
+        for name in ("main.lua", "link.lua", "color.lua", "mono.lua", "monochk.lua"):
             git(self.repo, "rm", "-q", "radio/SCRIPTS/TOOLS/TimeSync/" + name)
             self.commit()
             write_images(self.images, self.expected)
             self.refused("%s isn't in the commit" % name)
             self.put("radio/SCRIPTS/TOOLS/TimeSync/" + name, LUA[name])
             self.commit()
+
+    def test_refuses_a_missing_tsync_lua(self):
+        git(self.repo, "rm", "-q", TSYNC_PATH)
+        self.commit()
+        write_images(self.images, self.expected)
+        self.refused("radio/SCRIPTS/FUNCTIONS/tsync.lua isn't in the commit")
+
+    def test_refuses_the_marker_in_tsync_lua(self):
+        self.put(TSYNC_PATH, b"-- " + MARKER + b"\n")
+        self.commit()
+        write_images(self.images, self.expected)
+        self.refused("TimeSync-lua-%s.zip contains TSYNC-PRIVATE-BUILD" % VERSION)
 
     def test_refuses_an_unknown_placeholder(self):
         self.put(".github/release-notes.md", b"{{VERSION}} {{WHAT}}\n")

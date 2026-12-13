@@ -110,7 +110,7 @@ end
 
 -- What every EdgeTX 2.12.6 Lua state has from the standard library (lua/CMakeLists.txt, linit.c,
 -- lbaselib.c in the v2.12.6 tree). io is left out here: only the firmware update needs it, and
--- test_main hands main.lua a mocked io (open/read/seek/close), fstat and dir for that.
+-- test_color hands color.lua a mocked io (open/read/seek/close), fstat and dir for that.
 local BASE = { "assert", "collectgarbage", "error", "getmetatable", "ipairs", "next", "pairs",
   "pcall", "print", "rawequal", "rawlen", "rawget", "rawset", "select", "setmetatable",
   "tonumber", "tostring", "type", "xpcall" }
@@ -158,9 +158,12 @@ function C.load_link()
   return C.loadfile_in(C.link_path, env)()
 end
 
--- TSYNC_UPDATE / TSYNC_MAIN override update.lua's / main.lua's path (mutation testing a copy).
+-- TSYNC_UPDATE / TSYNC_MAIN / TSYNC_COLOR / TSYNC_MONO override update.lua's, main.lua's (the
+-- launcher), color.lua's / mono.lua's path (mutation testing a copy).
 C.update_path = os.getenv("TSYNC_UPDATE") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/update.lua")
 C.main_path = os.getenv("TSYNC_MAIN") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/main.lua")
+C.color_path = os.getenv("TSYNC_COLOR") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/color.lua")
+C.mono_path = os.getenv("TSYNC_MONO") or (C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/mono.lua")
 
 function C.load_update()
   local env = C.sandbox()
@@ -183,7 +186,7 @@ function C.drop_string_metatable()
 end
 
 -- ---------------------------------------------------------------------------------------------
--- firmware update helpers (test_update, test_main)
+-- firmware update helpers (test_update, test_color)
 
 -- a strict base64 decoder (canonical: '=' padding, unused bits zero), as the ESP32's
 

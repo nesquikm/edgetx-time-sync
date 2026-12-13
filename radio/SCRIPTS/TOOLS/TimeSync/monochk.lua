@@ -1,0 +1,94 @@
+-- TimeSync monochrome tool, page Setup check (loaded by mono.lua, which passes T): what the LUA-only
+-- route needs (docs/lua-only-route.md), from the radio's settings and the model. The Date sensor is
+-- /SCRIPTS/FUNCTIONS/tsync.lua's: id 0x5453, subId 0, instance 1.
+local T = ...
+local wrap, match = T.wrap, string.match
+local ID, INST = 0x5453, 1
+
+-- /RADIO/radio.yml (EdgeTX writes it with 3 spaces a level): the Time zone, Adjust RTC, the LUA
+-- port, the Global Function that runs tsync (customFn: func PLAY_SCRIPT, def "tsync,<on>,<repeat>").
+local function settings()
+  local r = {}
+  local f = io.open("/RADIO/radio.yml", "r")
+  if not f then return nil end
+  local blk, ent, buf, n = nil, nil, "", 0
+  local function line(l)
+    local ind, k, v = match(l, "^( *)([%w_]+):%s*(.-)%s*$")
+    if not k then return end
+    v = match(v, "^\"(.*)\"$") or v
+    if ind == "" then
+      blk = k
+      if k == "timezone" then r.h = T.int(v)
+      elseif k == "timezoneMinutes" then r.m = T.int(v)
+      elseif k == "adjustRTC" then r.adj = v end
+    elseif v == "" then
+      ent = k
+      if blk == "customFn" then r[#r + 1] = {} end
+    elseif blk == "serialPort" and k == "mode" and v == "LUA" then r.lua = ent
+    elseif blk == "customFn" and r[#r] then r[#r][k] = v end
+  end
+  while n < 65536 do
+    local s = io.read(f, 256)
+    if not s or s == "" then break end
+    n = n + #s
+    buf = buf .. s
+    for l in string.gmatch(buf, "([^\r\n]*)[\r\n]") do if #l < 200 then line(l) end end
+    buf = match(buf, "[^\r\n]*$")
+    if #buf > 200 then buf = "" end
+  end
+  io.close(f)
+  line(buf)
+  r.tz = (r.h or 0) * 3600 + (r.m or 0) * 900
+  for _, e in ipairs(r) do
+    local on = e.func == "PLAY_SCRIPT" and match(e.def or "", "^tsync,([01])")
+    if on then r.gf = { on = on == "1", sw = e.swtch } end
+  end
+  return r
+end
+
+local function sensor() -- -> the Date sensor's slot in this model, or nil and the first free slot
+  local free
+  for i = 0, 59 do
+    local s = model.getSensor(i)
+    if not s then break end
+    if s.type == 0 and s.id == ID and s.instance == INST then return i end
+    if not free and (s.name or "") == "" then free = i end
+  end
+  return nil, free
+end
+
+-- Setup check
+local setup = {}
+
+function setup.open() T.P.cfg = settings() end
+
+function setup.lines(o)
+  local P = T.P
+  local c = P.cfg
+  local function item(ok, text, todo)
+    wrap(o, (ok and "ok " or "!! ") .. text)
+    if not ok and todo then wrap(o, "   " .. todo) end
+  end
+  if not c then wrap(o, "Can't read /RADIO/radio.yml.") else
+    item(c.lua == "AUX1" or c.lua == "AUX2", "LUA port: " .. (c.lua or "none"), "SYS > Hardware: AUX = LUA")
+    item(c.adj == "1", "Adjust RTC", "Radio setup: Adjust RTC ON")
+    local g = c.gf
+    item(g and g.on and g.sw == "ON", "Global Function tsync",
+      g and (g.on and ("its switch is " .. tostring(g.sw) .. ": set ON") or "enable it")
+      or "SYS > Global Functions: ON, Lua Script, tsync")
+  end
+  local slot, free = sensor()
+  item(slot ~= nil, "Date sensor (this model)", model.setSensor and (free and "ENTER: create it" or "no free slot")
+    or "Telemetry: Discover new sensors while tsync runs, or add Custom id 5453 instance 1")
+  wrap(o, "The model must not turn Global Functions off.")
+  if P.msg then wrap(o, P.msg) end
+end
+
+function setup.enter()
+  local slot, free = sensor()
+  if slot or not free or not model.setSensor then return end
+  T.P.msg = model.setSensor(free, { name = "Date", unit = UNIT_DATETIME, id = ID, subId = 0, instance = INST }) and
+    "Created." or "EdgeTX refused."
+end
+
+return { setup = setup }

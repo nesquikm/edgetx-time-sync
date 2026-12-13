@@ -51,7 +51,10 @@ XIAO: **attach the U.FL antenna before the first USB power-up**, flashing includ
   `esptool --chip esp32c3 write-flash 0x0 merged-<env>.bin` and
   `esptool --chip esp32c3 write-flash 0xe000 update-<env>.bin`).
 
-## Update from the radio (NMEA builds with the Lua link wired)
+## Update from the radio (colour radios; NMEA builds with the Lua link wired)
+
+Monochrome radios update over USB only (above).
+
 
 1. Copy `firmware-<env>.bin` onto the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`**.
 2. Update the radio's tool from the same release (the zip below).
@@ -60,13 +63,17 @@ XIAO: **attach the U.FL antenna before the first USB power-up**, flashing includ
 
 ## The radio's Lua scripts
 
-Unzip `TimeSync-lua-{{VERSION}}.zip` onto the **root** of the radio's SD card: it holds
-`SCRIPTS/TOOLS/TimeSync/` (the tool's `*.lua` files) and the empty `SCRIPTS/TOOLS/TimeSync/update/` folder for
-firmware updates. Replace the older files when asked.
+Unzip `TimeSync-lua-{{VERSION}}.zip` onto the **root** of the radio's SD card. Replace the older files when asked.
+It holds:
+- `SCRIPTS/TOOLS/TimeSync/`: the tool (*SYS → Apps → TimeSync* on colour radios, *SYS → Tools* on monochrome ones).
+  `main.lua` picks `color.lua` or the monochrome `mono.lua` (with its `mono*.lua` pages); both use the same port.
+  The empty `update/` folder is for firmware updates from a colour radio.
+- `SCRIPTS/FUNCTIONS/tsync.lua`: the **LUA-only route**'s background clock, for radios with no GPS mode. Run it as a
+  Global Function (switch ON, *Lua Script*, `tsync`), turn **Adjust RTC** on, and give each model a *Date* sensor.
+  Setup: [the LUA-only route]({{REPO_URL}}/blob/{{TAG}}/docs/lua-only-route.md). Radios using the GPS port route
+  don't need it.
 
-<!-- PENDING: monochrome tool; LUA-only route (background Lua script) -->
-Later releases add the monochrome tool and the LUA-only route's background script (`SCRIPTS/FUNCTIONS/`) to the same
-zip: [what goes where]({{REPO_URL}}/blob/{{TAG}}/docs/radio-tools.md#install-the-scripts).
+What goes where: [radio-tools.md]({{REPO_URL}}/blob/{{TAG}}/docs/radio-tools.md#install-the-scripts).
 
 ## Check the downloads
 

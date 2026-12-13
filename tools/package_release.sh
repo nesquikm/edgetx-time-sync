@@ -14,9 +14,11 @@
 #   firmware-<env>.bin                     the app images of the 2 NMEA environments, for an update
 #                                          over the Lua link (the CRSF builds have no link, so their
 #                                          app images aren't published: USB takes the merged image);
-#   TimeSync-lua-<version>.zip             the radio's tool as on the SD card: every
+#   TimeSync-lua-<version>.zip             the radio's scripts as on the SD card: every
 #                                          radio/SCRIPTS/TOOLS/TimeSync/*.lua of the commit (HEAD,
-#                                          not the work tree) and an empty .../TimeSync/update/;
+#                                          not the work tree), an empty .../TimeSync/update/, and
+#                                          radio/SCRIPTS/FUNCTIONS/tsync.lua (the LUA-only route's
+#                                          background clock) as SCRIPTS/FUNCTIONS/tsync.lua;
 #   SHA256SUMS                             sha256sum format, every file above (written last);
 #   release-notes.md                       .github/release-notes.md rendered (not an asset: the
 #                                          release's text).
@@ -42,7 +44,8 @@
 #     --allow-local-paths turns this refusal into a warning, for a dry run of a local build only:
 #     such a set must never be published (it then ends with "LOCAL DRY RUN", and the flag is
 #     refused under GitHub Actions);
-#   - main.lua or link.lua missing from the tool; a placeholder left in the notes, an asset the
+#   - a file the tool loads missing from it (main.lua, color.lua, link.lua, mono.lua and its page
+#     files), or SCRIPTS/FUNCTIONS/tsync.lua missing; a placeholder left in the notes, an asset the
 #     notes don't name, or an app image they name that isn't released (firmware-<CRSF env>.bin).
 #
 # Without --no-build it runs tools/merge_bin.sh for each environment (which builds it, with
@@ -204,14 +207,22 @@ for entry in ls.split(b"\0"):
     name = path[len(lua_dir) + 1:]
     if meta.split()[1] == b"blob" and name.endswith(".lua") and "/" not in name:
         lua.append(name)
-for need in ("main.lua", "link.lua"):
+# main.lua loads color.lua (colour radios) or mono.lua, which loads its page files.
+for need in ("main.lua", "color.lua", "link.lua", "mono.lua", "monostat.lua", "monoclk.lua", "monochk.lua",
+             "mononet.lua"):
     if need not in lua:
         die("%s/%s isn't in the commit" % (lua_dir, need))
 sd = "SCRIPTS/TOOLS/TimeSync/"
-entries = {"SCRIPTS/": None, "SCRIPTS/TOOLS/": None, sd: None, sd + "update/": None}
+entries = {"SCRIPTS/": None, "SCRIPTS/TOOLS/": None, sd: None, sd + "update/": None, "SCRIPTS/FUNCTIONS/": None}
 for name in lua:
     entries[sd + name] = subprocess.run(["git", "-C", root, "show", "HEAD:%s/%s" % (lua_dir, name)],
                                         stdout=subprocess.PIPE, check=True).stdout
+# The LUA-only route's background clock (a Global Function's script, docs/lua-only-route.md).
+fn = os.path.join(os.path.dirname(os.path.dirname(lua_dir)), "FUNCTIONS", "tsync.lua")
+got = subprocess.run(["git", "-C", root, "show", "HEAD:%s" % fn], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+if got.returncode != 0:
+    die("%s isn't in the commit" % fn)
+entries["SCRIPTS/FUNCTIONS/tsync.lua"] = got.stdout
 zip_name = "TimeSync-lua-%s.zip" % version
 with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_STORED) as z:
     for name in sorted(entries):

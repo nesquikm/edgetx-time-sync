@@ -66,6 +66,13 @@ local function read(content, path)
 end
 
 local STD_PORTS = { { "AUX1", "GPS", 1 }, { "AUX2", "LUA", 0 } }
+-- radio.yml's Global Function that runs tsync.lua as EdgeTX 2.12.6 writes it
+-- (yaml_datastructs_funcs.cpp r_customFn/w_customFn: def = name,enabled,repeat)
+local function gf(def, swtch, func, n)
+  return { "customFn: ", "   " .. (n or 0) .. ": ", "      swtch: \"" .. (swtch or "ON") .. "\"",
+    "      func: " .. (func or "PLAY_SCRIPT"), "      def: \"" .. def .. "\"" }
+end
+local GF_OK = gf("tsync,1,On")
 
 do -- normal
   local r = read(yml({ tz = 1, tzm = 0, adj = 1, ports = STD_PORTS }))
@@ -240,8 +247,15 @@ do -- warnings for the Test page
   eq(#w, 0, "warnings: GPS on AUX2, LUA on AUX1: none")
   w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX2", "GPS", 0 } } })))
   eq(#w, 0, "warnings: GPS only, on AUX2: none")
+  -- LUA only: the LUA-only route (tsync.lua sets the clock): no GPS port asked; its own needs said
   w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "NONE", 0 }, { "AUX2", "LUA", 0 } } })))
-  check(#w == 1 and has(w[1], "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "warnings: LUA only: no GPS port")
+  eq(table.concat(w, "|"), string.format(T.no_gf, "none found"), "warnings: LUA only: the Global Function")
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 0, ports = { { "AUX2", "LUA", 0 } }, extra = GF_OK })), nil, false)
+  eq(table.concat(w, "|"), T.adjust_off_link .. "|" .. T.no_sensor_warn, "warnings: LUA only: Adjust RTC, the sensor")
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX2", "LUA", 0 } }, extra = GF_OK })), nil, 3)
+  eq(#w, 0, "warnings: LUA only, all set: none")
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX2", "LUA", 0 } }, extra = GF_OK })))
+  eq(#w, 0, "warnings: LUA only, the sensor unknown: no warning")
   w = ST.settings_warnings({ ok = false, why = "gone" })
   check(has(w[1], "Can't read /RADIO/radio.yml (gone)"), "warnings: unreadable")
   w = ST.settings_warnings(nil)
@@ -512,6 +526,10 @@ local function world(o)
       return { ok = "1", synced = synced, utc = synced == "1" and tostring(Wd.esp_utc()) or "0",
         last = tostring(E.last), state = E.state }
     end
+    if cmd == "TIME" then
+      if E.notime then return { ok = "0", err = "UNKNOWN" } end
+      return { ok = "1", utc = E.synced == "1" and tostring(Wd.esp_utc()) or "0", age = "0" }
+    end
     if cmd == "SYNC" then
       local r = E.sync_reply
       if r[1] == "ER" then return { ok = "0", err = r[2] } end
@@ -552,10 +570,12 @@ local function world(o)
       if Wd.test then Wd.test.step(Wd.now) end
     end
   end
-  function Wd.start(settings, hello)
-    Wd.test = ST.new_test({ send = Wd.send, idle = Wd.idle, time = function() return Wd.now end,
+  function Wd.start(settings, hello, extra)
+    local o = { send = Wd.send, idle = Wd.idle, time = function() return Wd.now end,
       clock = Wd.radio_local, settings = settings or { ok = true, tz = 3600, tz_text = "+1:00", adjust_rtc = 1,
-      ports = { AUX1 = { mode = "GPS", power = 1 }, AUX2 = { mode = "LUA", power = 0 } } }, hello = hello })
+      ports = { AUX1 = { mode = "GPS", power = 1 }, AUX2 = { mode = "LUA", power = 0 } } }, hello = hello }
+    for k, v in pairs(extra or {}) do o[k] = v end
+    Wd.test = ST.new_test(o)
     return Wd.test
   end
   function Wd.run_until(pred, max)
@@ -851,9 +871,15 @@ end
 
 do -- the settings warnings reach the page
   local Wd = world()
-  local t = Wd.start({ ok = true, tz = 0, adjust_rtc = 0, ports = { AUX1 = { mode = "NONE", power = 0 }, AUX2 = { mode = "LUA", power = 0 } } })
+  local t = Wd.start({ ok = true, tz = 0, adjust_rtc = 0, ports = { AUX1 = { mode = "TELEMETRY_IN", power = 0 }, AUX2 = { mode = "NONE", power = 0 } } })
   local w = t.text("warn")
-  check(has(w, T.adjust_off) and has(w, "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "warnings on the page")
+  check(has(w, T.adjust_off) and has(w, "No port is set to GPS (AUX1: TELEMETRY_IN, AUX2: NONE;"), "warnings on the page")
+  Wd = world()
+  t = Wd.start({ ok = true, tz = 0, adjust_rtc = 0, gf = "off", ports = { AUX1 = { mode = "NONE", power = 0 }, AUX2 = { mode = "LUA", power = 0 } } },
+    nil, { sensor = function() return nil end })
+  w = t.text("warn")
+  check(has(w, T.adjust_off_link) and has(w, string.format(T.no_gf, "it is disabled")) and has(w, T.no_sensor_warn) and
+    not has(w, "GPS ("), "warnings on the page, LUA only: " .. w)
   count("run: warnings")
 end
 
@@ -919,7 +945,11 @@ do -- port roles and the plan (what to recommend from them)
   eq(plan("AUX2", "AUX1"), "AUX2/AUX1 true true gps", "plan: swapped")
   eq(plan("AUX2", nil), "AUX2/AUX1 true false gps", "plan: GPS only: LUA wanted on the other port")
   eq(plan("AUX1", "USB-VCP"), "AUX1/AUX2 true false gps", "plan: LUA on the VCP: an AUX port wanted")
-  eq(plan(nil, "AUX1"), "AUX2/AUX1 false true none", "plan: LUA only: nothing sets the clock, GPS wanted on AUX2")
+  eq(plan(nil, "AUX1"), "nil/AUX1 false true link", "plan: LUA only: the LUA-only route, no GPS port asked")
+  local p = ST.plan(nil, "AUX1", true)
+  eq(string.format("%s/%s %s", tostring(p.gps), tostring(p.lua), p.clock), "AUX2/AUX1 none",
+    "plan: LUA only but the GPS role unsure (radio.yml unread or lagging): GPS still asked on AUX2")
+  eq(ST.plan(nil, "USB-VCP").clock, "none", "plan: LUA on the VCP: no route")
   eq(plan(nil, nil), "nil/nil false false none", "plan: nothing known")
   count("roles")
 end
@@ -999,10 +1029,29 @@ do
   check(not has(s, "AUX2 = LUA") and not has(s, "AUX1 = GPS"), "howto swapped: no fixed AUX1/AUX2 roles")
   short_lines(ST.howto({ yml = swapped }), "swapped")
   -- LUA only: GPS asked on the other port
+  -- LUA only: the LUA-only route's list (Adjust RTC, the Global Function, the Date sensor)
   local lua_only = read(yml({ ports = { { "AUX2", "LUA", 0 } } }))
   m, s = marks(ST.howto({ yml = lua_only }))
-  eq(table.concat(m, ","), "ok,bad,unknown", "howto LUA only")
-  check(has(s, "2. AUX1 = GPS") and has(s, "no port is set to GPS (AUX1: NONE, AUX2: LUA)"), "howto LUA only: said")
+  eq(table.concat(m, ","), "ok,unknown,unknown,bad,unknown", "howto LUA only")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA") and has(s, "LUA-only route") and
+    not has(s, "= GPS"), "howto LUA only: no GPS port asked")
+  check(has(s, "2. AUX2 Port power ON: the ESP32 takes its power from AUX2.") and has(s, "AUX2 TX -> 1 kOhm -> ESP32 RX") and
+    has(s, "-> 1 kOhm -> AUX2 RX") and has(s, "AUX2's 5V to the ESP32's 5V"), "howto LUA only: one connector, power from AUX2")
+  check(has(s, "4. SYS > Global Functions: switch ON, Lua Script, tsync.") and has(s, "none found"), "howto LUA only: the GF")
+  short_lines(ST.howto({ yml = lua_only }), "LUA only")
+  local all_set = read(yml({ adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = GF_OK }))
+  m, s = marks(ST.howto({ yml = all_set, sensor = 4 }))
+  eq(table.concat(m, ","), "ok,ok,ok,ok,ok", "howto LUA only: all set")
+  m, s = marks(ST.howto({ yml = all_set, sensor = false, get_power = function(n) asked = n return false end }))
+  eq(table.concat(m, ","), "ok,bad,ok,ok,bad", "howto LUA only: power off (live), no sensor")
+  eq(asked, 0, "howto LUA only: serialGetPower of the LUA port (AUX1 = 0)")
+  check(has(s, "Discover new sensors") and not has(s, "button below"), "howto LUA only 2.12: discovery said")
+  short_lines(ST.howto({ yml = all_set, sensor = false }), "no sensor")
+  m, s = marks(ST.howto({ yml = all_set, sensor = false, can_create = true }))
+  check(has(s, "create it with the button below") and not has(s, "Discover"), "howto LUA only 3.0: the button")
+  m, s = marks(ST.howto({ yml = read(yml({ adj = 0, ports = { { "AUX1", "LUA", 1 } }, extra = gf("tsync,1,On", "SA0") })) }))
+  eq(table.concat(m, ","), "ok,ok,bad,bad,unknown", "howto LUA only: Adjust RTC off, the GF on a switch")
+  check(has(s, "its switch isn't ON"), "howto LUA only: the switch said")
   -- 3.0: serialGetLuaPort
   m, s = marks(ST.howto({ yml = bad, lua_port = function() return 0, "AUX1" end }))
   eq(m[1], "ok", "howto 3.0: LUA on AUX1 (live, over the file)")
@@ -1054,6 +1103,175 @@ do -- M.say: the texts that name the GPS port
     end
   end
   count("roles")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- the LUA-only route: radio.yml's Global Functions, the Date sensor, tsync's values, the Test run
+
+do -- customFn: the Global Function that runs tsync
+  local function gfs(lines, top)
+    local ex = {}
+    for _, l in ipairs(lines) do ex[#ex + 1] = l end
+    for _, l in ipairs(top or {}) do ex[#ex + 1] = l end
+    return read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = ex })).gf
+  end
+  eq(gfs(GF_OK), "ok", "gf: tsync, enabled, switch ON")
+  eq(gfs(gf("tsync,1,1x")), "ok", "gf: any repeat")
+  eq(gfs(gf("tsync,0,On")), "off", "gf: disabled")
+  eq(gfs(gf("tsync,1,On", "SA0")), "switch", "gf: on a switch")
+  eq(gfs(gf("tsync,1,On", "!ON")), "switch", "gf: on !ON")
+  eq(gfs(gf("tsyncx,1,On")), "missing", "gf: another script")
+  eq(gfs(gf("other,1,On")), "missing", "gf: another script")
+  eq(gfs(gf("tsync,1,On", "ON", "PLAY_TRACK")), "missing", "gf: not a Lua Script")
+  eq(gfs({}), "missing", "gf: no customFn")
+  eq(gfs(GF_OK, { "radioGFDisabled: 1" }), "disabled", "gf: radio Global Functions off")
+  eq(gfs(GF_OK, { "radioGFDisabled: 0" }), "ok", "gf: radioGFDisabled 0")
+  -- several entries: the best one counts, whatever the order
+  local two = gf("tsync,0,On", "ON", "PLAY_SCRIPT", 0)
+  for i, l in ipairs(gf("tsync,1,On", "ON", "PLAY_SCRIPT", 5)) do if i > 1 then two[#two + 1] = l end end
+  eq(gfs(two), "ok", "gf: a disabled entry, then a good one")
+  local mixed = gf("1,0,0", "SA0", "SET_TIMER", 0)
+  for i, l in ipairs(GF_OK) do if i > 1 then mixed[#mixed + 1] = l end end
+  eq(gfs(mixed), "ok", "gf: another function first")
+  -- the block ends at the next top-level key: a later "def" elsewhere doesn't count
+  eq(gfs({ "customFn: ", "   0: ", "      swtch: \"ON\"", "      func: PLAY_SCRIPT", "other: ", "   def: \"tsync,1,On\"" }),
+    "missing", "gf: keys after the block")
+  eq(ST.tsync_gf(nil), "missing", "gf: nothing")
+  count("link: gf")
+end
+
+do -- the Date sensor in the model (model.getSensor, 2.12.6 fields)
+  local function getter(list)
+    return function(i)
+      if i >= 60 then return nil end
+      return list[i + 1] or { type = 0, name = "", id = 0, instance = 0, unit = 0, prec = 0 }
+    end
+  end
+  local slot, free = ST.find_sensor(getter({ { type = 0, name = "RSSI", id = 0xF101, instance = 0 },
+    { type = 0, name = "Date", id = 0x5453, instance = 1 } }))
+  check(slot == 1 and free == nil, "sensor: found in slot 1")
+  slot, free = ST.find_sensor(getter({ { type = 0, name = "RSSI", id = 0xF101, instance = 0 } }))
+  check(slot == nil and free == 1, "sensor: none, first free 1")
+  slot = ST.find_sensor(getter({ { type = 0, name = "Date", id = 0x5453, instance = 2 } }))
+  eq(slot, nil, "sensor: another instance doesn't count")
+  slot = ST.find_sensor(getter({ { type = 1, name = "Calc", id = 0x5453, instance = 1 } }))
+  eq(slot, nil, "sensor: a calculated sensor doesn't count")
+  slot = ST.find_sensor(getter({ { type = 0, name = "Date", id = 0x5453, instance = 1, subId = 1 } }))
+  eq(slot, nil, "sensor: another subId (3.0 gives it) doesn't count")
+  local full = {}
+  for i = 1, 60 do full[i] = { type = 0, name = "S" .. i, id = i, instance = 0 } end
+  slot, free = ST.find_sensor(getter(full))
+  check(slot == nil and free == nil, "sensor: full, no free slot")
+  check(ST.SENSOR.id == 0x5453 and ST.SENSOR.subId == 0 and ST.SENSOR.instance == 1, "sensor: tsync's")
+  check(has(C.read_file(C.root .. "/radio/SCRIPTS/FUNCTIONS/tsync.lua"), "local ID, INST = 0x5453, 1"),
+    "sensor: the same id and instance as tsync.lua")
+  local lc = ST.link_checks(read(yml({ adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = GF_OK })), 2)
+  check(lc.adjust and lc.gf and lc.sensor, "link_checks: all")
+  lc = ST.link_checks({ ok = false }, nil)
+  check(not lc.adjust and not lc.gf and not lc.sensor, "link_checks: nothing known")
+  count("link: sensor")
+end
+
+do -- tsync's two values (EdgeTX decodes them in telemetry_sensors.cpp:139-149)
+  local function decode(d, t)
+    return ST.days_from_civil((d >> 24) + 2000, (d >> 16) & 255, (d >> 8) & 255) * 86400 +
+      (t >> 24) * 3600 + ((t >> 16) & 255) * 60 + ((t >> 8) & 255)
+  end
+  local n = 0
+  for u = 1704067200, 2147483647 - 86400, 86400 * 3 + 3607 do -- 2024 .. 2038 (32-bit), hours and minutes in turn
+    local d, t = ST.date_values(u)
+    local s = u % 86400
+    local skip = s < 60 or s >= 86340
+    if skip then
+      eq(d, nil, "values: skipped minute " .. u)
+    else
+      n = n + 1
+      check(math.type(d) == "integer" and d & 0xFF == 0xFF and t & 0xFF == 0 and decode(d, t) == u, "values: " .. u)
+    end
+  end
+  check(n > 1500, "values: many checked")
+  eq(ST.date_values(1765065570), nil, "values: 23:59:30 skipped")
+  eq(ST.date_values(1765065600 + 30), nil, "values: 00:00:30 skipped")
+  check(ST.date_values(1765065600 + 60) ~= nil, "values: 00:01:00 sent")
+  eq(ST.date_values(1700000000), nil, "values: before 2024")
+  count("link: values")
+end
+
+local LINK_YML = { ok = true, tz = 3600, tz_text = "+1:00", adjust_rtc = 1, gf = "ok",
+  ports = { AUX1 = { mode = "LUA", power = 1 }, AUX2 = { mode = "NONE", power = 0 } } }
+
+local function link_world(o)
+  o = o or {}
+  local Wd = world({ radio0 = o.radio0 or (1765000000 + 3600 - 185) })
+  success_script(Wd.E)
+  Wd.E.notime = o.notime
+  Wd.pushes = {}
+  local extra = {
+    sensor = function() if o.nosensor then return nil end return 3 end,
+    push = function(d, t)
+      Wd.pushes[#Wd.pushes + 1] = { d, t }
+      if o.taken ~= false then -- EdgeTX: more than 20 s off -> the clock := pushed UTC + Time zone
+        local utc = ST.days_from_civil((d >> 24) + 2000, (d >> 16) & 255, (d >> 8) & 255) * 86400 +
+          (t >> 24) * 3600 + ((t >> 16) & 255) * 60 + ((t >> 8) & 255)
+        Wd.adj = Wd.adj + (utc + 3600 - Wd.radio_local())
+      end
+    end,
+  }
+  local t = Wd.start(o.yml or LINK_YML, nil, extra)
+  Wd.run_until(function() return not t.busy() end)
+  return Wd, t
+end
+
+do -- the Test run in the LUA-only route: TIME, no GPS watch, set the clock now
+  local Wd, t = link_world()
+  check(t.link, "link run: link mode")
+  eq(t.outcome, "ok", "link run: the sync")
+  check(Wd.sent("TIME") >= 1, "link run: the clock from TIME")
+  local c = t.text("clock")
+  check(has(c, "Difference: -3 min 05 s") and has(c, T.corrects_link) and not has(c, "GPS"), "link run: verdict: " .. c)
+  eq(t.text("gps"), T.can_push, "link run: set it now offered")
+  check(t.can_push, "link run: can_push")
+  eq(t.text("warn"), "", "link run: no warnings")
+  local before = #Wd.E.log
+  check(t.push(), "link run: push started")
+  Wd.run_until(function() return not t.busy() end)
+  eq(Wd.E.log[before + 1], "TIME", "push: a fresh TIME first")
+  eq(#Wd.pushes, 1, "push: once")
+  eq(t.text("gps"), T.pushed, "push: EdgeTX took it")
+  check(has(t.text("clock"), "Difference: 0 s") and has(t.text("clock"), T.fine_link), "push: the clock now: " .. t.text("clock"))
+  check(not t.can_push and not t.push(), "push: not again")
+  -- not taken
+  Wd, t = link_world({ taken = false })
+  t.push()
+  Wd.run_until(function() return not t.busy() end)
+  eq(t.text("gps"), T.not_pushed, "push: not taken said")
+  check(t.can_push, "push: can try again")
+  -- no sensor
+  Wd, t = link_world({ nosensor = true })
+  check(has(t.text("warn"), T.no_sensor_warn), "push: no sensor warned")
+  t.push()
+  Wd.run_until(function() return not t.busy() end)
+  eq(t.text("gps"), T.no_sensor, "push: no sensor said")
+  eq(#Wd.pushes, 0, "push: no sensor, nothing sent")
+  -- fine: no push offered
+  Wd, t = link_world({ radio0 = 1765000000 + 3600 + 5 })
+  check(has(t.text("clock"), T.fine_link) and not t.can_push and t.text("gps") == "", "link run: fine, nothing offered")
+  check(not t.push(), "link run: fine: push refused")
+  -- a firmware without TIME: STATUS, no push (it needs TIME's fresh value)
+  Wd, t = link_world({ notime = true })
+  check(has(t.text("clock"), T.corrects_link) and not t.can_push, "link run: no TIME: STATUS, nothing offered")
+  -- the skipped minutes: 23:59 UTC
+  Wd = world({ utc0 = 1765065545, radio0 = 1765065545 + 3600 - 100 })
+  success_script(Wd.E)
+  Wd.pushes = {}
+  t = Wd.start(LINK_YML, nil, { sensor = function() return 1 end, push = function(d, tm) Wd.pushes[#Wd.pushes + 1] = d end })
+  Wd.run_until(function() return not t.busy() end)
+  -- the sync took ~10 s: 23:59:xx
+  t.push()
+  Wd.run_until(function() return not t.busy() end)
+  eq(t.text("gps"), T.push_skip, "push: 23:59 skipped")
+  eq(#Wd.pushes, 0, "push: 23:59 nothing sent")
+  count("link: run")
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (test included)", C.mem_peak_kb // 1))
