@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Bench test of the radio tool's firmware update: the REAL Lua (radio/SCRIPTS/TOOLS/TimeSync/link.lua and
+update.lua, driven as color.lua drives them by test/hw/lbench.lua) on a host Lua 5.3 built like EdgeTX's
+(LUA_32BITS), against a REAL ESP32 on a serial port (docs/bench-test.md (f)).
+
+The host Lua runs test/hw/edgetx_shim.lua (the EdgeTX API a standalone script uses) in lockstep with this
+script, which plays the radio's hardware in real time: getTime() is the wall clock in 10 ms ticks, run() is
+called every --period-ms (50, like the colour GUI), received bytes go into the shim's 512-byte receive ring
+(DMA semantics: overruns wrap silently), and what the script writes goes through a model of EdgeTX's LUA-port
+transmit FIFO (511 usable bytes, overflow DROPPED and counted) drained at 115200 baud (11.52 bytes/ms).
+
+    tools/lua_bench.py run /dev/cu.usbserial-XXXX --image firmware-xiao_esp32c3.bin [--old-image older.bin]
+    tools/lua_bench.py run --emu                      # against test/hw/esp32_emu.cpp on a pseudo-terminal
+    tools/lua_bench.py emu [--trial-s 20]             # just the emulator: prints its PTY, Ctrl-C ends it
+    tools/lua_bench.py image OUT.bin --version 0.3.0+emu [--board XIAO] [--size 935000]
+    tools/lua_bench.py sd DIR --image F.bin [--cancel-at N] [--mode info]   # an SD tree for test/edgetx/bridge.sh
+
+Scenarios (--scenario, repeatable; default: all, in this order; each one is a fresh run of the tool):
+  normal           install --image; expect "updated", then UINFO: the new version, boot NEW, no session
+  cancel           press Cancel at --cancel-at % (30); expect "cancelled", the old version, no session
+  cut-short        stop relaying bytes (both ways) at --cut-at % (40) for --cut-short-s (3); expect "updated"
+                   after at least one restart of the data pipeline
+  cut-long         the same for --cut-long-s (20, longer than the 5 restarts allow); expect "failed", and once
+                   the link is back: the old version, no session
+  flip             one byte of the image flipped on the "SD"; expect "failed" (damaged: ER HASH at UEND)
+  trunc            the image cut short by 1000 bytes; expect "failed" (damaged)
+  wrong-board      the image's descriptor says SUPERMINI; expect the tool to refuse it before sending anything
+  wrong-board-esp  the same file sent anyway (a driver override the tool doesn't have); expect the ESP32's
+                   ER IMAGE BOARD after the head, "failed", no session
+  downgrade        install --old-image (default: --image again); expect "updated" to its version
+  upgrade          install --image again; expect "updated"
+  no-confirm       install --old-image (or --image), leave the tool the moment UAPPLY is answered, send
+                   nothing for --trial-s (300) + 10 s, then HELLO/UINFO: expect the version from before and
+                   boot RB (the ESP32 rolled back by itself)
+Every scenario prints its log, a PASS/FAIL verdict from the tool's own result and a follow-up HELLO/UINFO, and
+the data phase's throughput.
+"""
+import argparse
+import hashlib
+import os
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TOOL_DIR = os.path.join(ROOT, "radio", "SCRIPTS", "TOOLS", "TimeSync")
+HW = os.path.join(ROOT, "test", "hw")
+SD_TOOL = "/SCRIPTS/TOOLS/TimeSync/"
+SD_UPDATE = SD_TOOL + "update/"
+SCENARIOS = ["normal", "cancel", "cut-short", "cut-long", "flip", "trunc", "wrong-board", "wrong-board-esp",
+             "downgrade", "upgrade", "no-confirm"]
+BAUD_BYTES_PER_S = 11520.0
+TX_FIFO = 511
+
+
+# ------------------------------------------------------------------------------------------ images
+def make_image(version, board="XIAO", variant="NMEA", size=200000, seed=1):
+    """A synthetic app image that passes every check of docs/lua-link.md section 7.1 and the ESP32's
+    SHA-256 check: the head, pseudo-random filler, its SHA-256 appended."""
+    import random
+    rnd = random.Random(seed)
+    body = bytearray(rnd.randbytes(size - 32))
+    body[0], body[1] = 0xE9, 3
+    body[12:14] = (0x0005).to_bytes(2, "little")
+    body[23] = 1
+    body[24:28] = (0x3C000020).to_bytes(4, "little")
+    body[28:32] = (0x2000).to_bytes(4, "little")
+    body[32:36] = (0xABCD5432).to_bytes(4, "little")
+    body[288:352] = ("TSYNC-IMAGE 1 %s %s %s" % (board, variant, version)).encode().ljust(64, b"\0")
+    return bytes(body) + hashlib.sha256(bytes(body)).digest()
+
+
+def image_desc(img):
+    d = img[288:352].split(b"\0", 1)[0].decode("ascii", "replace").split(" ")
+    if len(d) != 5 or d[0] != "TSYNC-IMAGE":
+        return None
+    return {"board": d[2], "variant": d[3], "version": d[4]}
+
+
+def with_board(img, board):
+    """The same image built for another board: its descriptor rewritten, its SHA-256 made right again."""
+    d = image_desc(img)
+    body = bytearray(img[:-32])
+    body[288:352] = ("TSYNC-IMAGE 1 %s %s %s" % (board, d["variant"], d["version"])).encode().ljust(64, b"\0")
+    return bytes(body) + hashlib.sha256(bytes(body)).digest()
+
+
+def flipped(img, at=None):
+    b = bytearray(img)
+    at = len(b) // 2 if at is None else at
+    b[at] ^= 0x01
+    return bytes(b)
+
+
+# --------------------------------------------------------------------------------------- SD card
+def make_sd(sd, files, cfg):
+    """An SD tree: the tool's link.lua and update.lua, the driver, its config, and files in update/."""
+    tool = os.path.join(sd, SD_TOOL.strip("/"))
+    upd = os.path.join(sd, SD_UPDATE.strip("/"))
+    if os.path.isdir(upd):
+        shutil.rmtree(upd)
+    os.makedirs(upd, exist_ok=True)
+    for f in ("link.lua", "update.lua"):
+        shutil.copyfile(os.path.join(TOOL_DIR, f), os.path.join(tool, f))
+    shutil.copyfile(os.path.join(HW, "lbench.lua"), os.path.join(tool, "lbench.lua"))
+    for name in os.listdir(tool):  # EdgeTX may load an older compiled copy
+        if name.endswith(".luac"):
+            os.remove(os.path.join(tool, name))
+    for name, data in files.items():
+        with open(os.path.join(upd, name), "wb") as fh:
+            fh.write(data)
+    with open(os.path.join(tool, "lbench_cfg.lua"), "w") as fh:
+        fh.write("return {\n")
+        for k, v in cfg.items():
+            if isinstance(v, bool):
+                fh.write("  %s = %s,\n" % (k, "true" if v else "false"))
+            elif isinstance(v, (int, float)):
+                fh.write("  %s = %d,\n" % (k, v))
+            else:
+                fh.write("  %s = %r,\n" % (k, v))
+        fh.write("}\n")
+
+
+# ------------------------------------------------------------------------------------ the serial line
+def open_tty(path):
+    """Raw 115200 8N1, no flow control, non-blocking (a USB-UART adapter, a Flipper bridge or a pty)."""
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    a = termios.tcgetattr(fd)
+    a[0] = 0                                                  # iflag: no translation, no XON/XOFF
+    a[1] = 0                                                  # oflag: raw
+    a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL       # cflag: 8N1, no RTS/CTS
+    a[3] = 0                                                  # lflag: no echo, no canonical mode
+    a[4] = a[5] = termios.B115200
+    a[6][termios.VMIN] = 0
+    a[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    return fd
+
+
+class Radio:
+    """One run of the tool: the host Lua in lockstep, the radio's serial hardware in real time."""
+
+    def __init__(self, fd, sd, lua, period_ms=50, ring=512, out=sys.stdout):
+        self.fd, self.sd, self.lua, self.period = fd, sd, lua, period_ms / 1000.0
+        self.ring, self.out = ring, out
+
+    def run(self, limit_s, cut_at=None, cut_s=0.0, log_prefix="    "):
+        p = subprocess.Popen([self.lua, os.path.join(HW, "edgetx_shim.lua"), self.sd, SD_TOOL + "lbench.lua",
+                              str(self.ring)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        kv, logs = {}, []
+        st = {"tx_drops": 0, "rx_overruns": 0, "rx_overruns_before": 0, "runs": 0, "late_runs": 0, "max_fifo": 0,
+              "cut": None, "rx_bytes": 0, "tx_bytes": 0}
+        fifo = bytearray()
+        rx = bytearray()
+        t0 = time.monotonic()
+        base = 50000  # the radio has been on for 500 s
+        last = t0
+        credit = 0.0
+        nxt = t0
+        first = True
+        progress = 0
+        try:
+            while True:
+                now = time.monotonic()
+                if now - t0 > limit_s:
+                    logs.append("bench: time limit (%d s)" % limit_s)
+                    kv.setdefault("end_reason", "bench time limit")
+                    break
+                cutting = st["cut"] is not None and st["cut"][0] <= now < st["cut"][1]
+                try:
+                    data = os.read(self.fd, 4096)
+                except (BlockingIOError, InterruptedError):
+                    data = b""
+                if data and not cutting:
+                    rx += data
+                    st["rx_bytes"] += len(data)
+                # the UART drains the TX FIFO at 115200 baud
+                credit = credit + (now - last) * BAUD_BYTES_PER_S if fifo else 0.0
+                last = now
+                n = min(int(credit), len(fifo))
+                if n > 0:
+                    chunk = bytes(fifo[:n])
+                    del fifo[:n]
+                    credit -= n
+                    if not cutting:
+                        try:
+                            w = os.write(self.fd, chunk)
+                        except BlockingIOError:
+                            w = 0
+                        if w < len(chunk):  # the OS buffer is full: it goes out later (never on a real UART)
+                            fifo[0:0] = chunk[w:]
+                if now >= nxt:
+                    ticks = base + int((now - t0) * 100)
+                    p.stdin.write("%s %d %s\n" % ("I" if first else "R", ticks, rx.hex().upper() or "-"))
+                    p.stdin.flush()
+                    first = False
+                    rx = bytearray()
+                    while True:
+                        line = p.stdout.readline()
+                        if not line:
+                            raise RuntimeError("the Lua process ended: " + (p.stderr.read() if p.stderr else ""))
+                        line = line.rstrip("\n")
+                        if line.startswith("L "):
+                            logs.append(line[2:])
+                            print(log_prefix + line[2:], file=self.out, flush=True)
+                        elif line.startswith("K "):
+                            k, _, v = line[2:].partition(" ")
+                            kv[k] = v
+                        elif line.startswith("E "):
+                            _, ret, txh, prog, ovr = line.split(" ")
+                            break
+                    st["runs"] += 1
+                    if st["runs"] == 1:
+                        # what came while nothing read the ring (auto mode's NMEA junk before the tool opened):
+                        # laps then are expected, as on a radio; from init()'s drain on none may happen
+                        st["rx_overruns_before"] = int(ovr)
+                    st["rx_overruns"] = int(ovr) - st["rx_overruns_before"]
+                    progress = int(prog)
+                    if txh != "-":
+                        tx = bytes.fromhex(txh)
+                        st["tx_bytes"] += len(tx)
+                        room = TX_FIFO - len(fifo)
+                        if len(tx) > room:
+                            st["tx_drops"] += len(tx) - room
+                            tx = tx[:room]
+                        fifo += tx
+                        st["max_fifo"] = max(st["max_fifo"], len(fifo))
+                    if cut_at is not None and st["cut"] is None and progress >= cut_at:
+                        st["cut"] = (now, now + cut_s)
+                        msg = "bench: link cut at %d%% for %.0f s (no byte relayed either way)" % (progress, cut_s)
+                        logs.append(msg)
+                        print(log_prefix + msg, file=self.out, flush=True)
+                    if int(ret) != 0:
+                        break
+                    nxt += self.period
+                    if nxt < now:
+                        st["late_runs"] += 1
+                        nxt = now + self.period
+                time.sleep(0.0005)
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        st["elapsed_s"] = time.monotonic() - t0
+        return kv, logs, st
+
+
+# ------------------------------------------------------------------------------------- scenarios
+def verdict(name, kv, image_version, before_fw):
+    """(ok, reasons) from the tool's reported result and the follow-up UINFO."""
+    bad = []
+    kind, text = kv.get("result_kind"), kv.get("result_text", "")
+
+    def want(cond, what):
+        if not cond:
+            bad.append(what)
+
+    after_fw, after_boot, after_sess = kv.get("after_fw"), kv.get("after_boot"), kv.get("after_sess")
+    if name in ("normal", "upgrade", "downgrade", "cut-short"):
+        want(kind == "updated", "result %s, want updated" % kind)
+        want(after_fw == image_version, "UINFO fw %s, want %s" % (after_fw, image_version))
+        want(after_boot == "NEW", "UINFO boot %s, want NEW" % after_boot)
+        want(after_sess == "IDLE", "UINFO sess %s, want IDLE" % after_sess)
+        if name == "cut-short":
+            want(int(kv.get("restarts", "0")) >= 1, "no restart of the data pipeline after the cut")
+    elif name in ("cancel", "cut-long", "flip", "trunc", "wrong-board-esp"):
+        want_kind = "cancelled" if name == "cancel" else "failed"
+        want(kind == want_kind, "result %s, want %s" % (kind, want_kind))
+        want(after_fw == before_fw, "UINFO fw %s, want the old %s" % (after_fw, before_fw))
+        want(after_sess == "IDLE", "UINFO sess %s, want IDLE" % after_sess)
+        if name in ("flip", "trunc"):
+            want("damaged" in text, "result text %r, want the damaged-file message" % text)
+        if name == "wrong-board-esp":
+            want("another board" in text, "result text %r, want the ESP32's ER IMAGE BOARD" % text)
+        if name == "cut-long":
+            want("No progress" in text, "result text %r, want the no-progress give-up" % text)
+    elif name == "wrong-board":
+        want(kind == "refused", "result %s, want refused by the tool" % kind)
+        want("SUPERMINI" in (kv.get("tool_refused") or ""), "refusal %r" % kv.get("tool_refused"))
+        want(after_fw == before_fw, "UINFO fw %s, want %s" % (after_fw, before_fw))
+    return not bad, bad
+
+
+def print_kv(kv, out):
+    keys = ["result_kind", "result_text", "before_fw", "before_boot", "after_hello_fw", "after_fw", "after_boot",
+            "after_sess", "lines", "restarts", "max_fifo", "bytes", "t_start_ms", "t_data_end_ms", "t_end_ms",
+            "elapsed_ms", "end_reason", "tool_refused"]
+    for k in keys:
+        if k in kv:
+            print("    %-16s %s" % (k, kv[k]), file=out)
+
+
+def throughput(kv, size):
+    try:
+        ms = int(kv["t_data_end_ms"]) - int(kv["t_start_ms"])
+        return size / (ms / 1000.0), ms / 1000.0
+    except (KeyError, ValueError, ZeroDivisionError):
+        return None, None
+
+
+def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
+    fd = open_tty(port)
+    sd = a.sd
+    radio = Radio(fd, sd, a.lua, a.period_ms, out=out)
+    results = []
+    new_v = image_desc(new_img)["version"]
+    old_v = image_desc(old_img)["version"]
+    try:
+        for name in a.scenario or SCENARIOS:
+            cfg = {"mode": "update", "file": "fw.bin", "followup_s": 40}
+            img, version = new_img, new_v
+            cut_at, cut_s = None, 0.0
+            if name == "cancel":
+                cfg["cancel_at"] = a.cancel_at
+            elif name == "cut-short":
+                cut_at, cut_s = a.cut_at, a.cut_short_s
+            elif name == "cut-long":
+                cut_at, cut_s = a.cut_at, a.cut_long_s
+            elif name == "flip":
+                img = flipped(new_img)
+            elif name == "trunc":
+                img = new_img[:-1000]
+            elif name in ("wrong-board", "wrong-board-esp"):
+                img = with_board(new_img, "SUPERMINI" if image_desc(new_img)["board"] != "SUPERMINI" else "XIAO")
+                cfg["force"] = name == "wrong-board-esp"
+            elif name in ("downgrade", "no-confirm"):
+                img, version = old_img, old_v
+                cfg["exit_at_apply"] = name == "no-confirm"
+            elif name not in ("normal", "upgrade"):
+                raise SystemExit("unknown scenario " + name)
+            make_sd(sd, {"fw.bin": img}, cfg)
+            print("\n=== %s: %s (%d bytes, version %s)" % (name, "fw.bin", len(img), version),
+                  file=out, flush=True)
+            limit = len(img) / 2500.0 + 120 + (cut_s or 0)
+            kv, logs, st = radio.run(limit, cut_at, cut_s)
+            before_fw = kv.get("before_fw")
+            if name == "no-confirm":
+                ok1 = kv.get("result_kind") == "exited"
+                wait = a.trial_s + 10
+                print("    bench: nothing sent for %d s (the trial is %d s)..." % (wait, a.trial_s),
+                      file=out, flush=True)
+                t_end = time.monotonic() + wait
+                while time.monotonic() < t_end:  # keep reading so nothing piles up in the OS buffer
+                    try:
+                        os.read(fd, 4096)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    time.sleep(0.05)
+                make_sd(sd, {"fw.bin": img}, {"mode": "info", "followup_s": 40})
+                kv2, logs2, st2 = radio.run(120)
+                kv.update({k: v for k, v in kv2.items() if k.startswith("after_")})
+                bad = [] if ok1 else ["result %s, want exited right after UAPPLY" % kv.get("result_kind")]
+                if kv.get("after_fw") != before_fw:
+                    bad.append("UINFO fw %s, want the old %s (rolled back)" % (kv.get("after_fw"), before_fw))
+                if kv.get("after_boot") != "RB":
+                    bad.append("UINFO boot %s, want RB" % kv.get("after_boot"))
+                ok = not bad
+            else:
+                ok, bad = verdict(name, kv, version, before_fw)
+            print_kv(kv, out)
+            if st["tx_drops"] or st["rx_overruns"]:
+                bad.append("radio model: %d TX bytes dropped, %d RX ring overruns"
+                           % (st["tx_drops"], st["rx_overruns"]))
+                ok = False
+            rate, secs = throughput(kv, len(img))
+            extra = ""
+            if rate and kv.get("result_kind") == "updated":
+                extra = "  data phase %.1f s, %.0f B/s" % (secs, rate)
+            print("    radio: %d run() calls, %d late, max TX FIFO %d bytes, %d TX drops, %d RX overruns%s"
+                  % (st["runs"], st["late_runs"], st["max_fifo"], st["tx_drops"], st["rx_overruns"], extra), file=out)
+            print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": " + "; ".join(bad)), file=out, flush=True)
+            results.append((name, ok, rate if kv.get("result_kind") == "updated" else None))
+    finally:
+        os.close(fd)
+    print("\n=== summary", file=out)
+    for name, ok, rate in results:
+        print("%s %-16s%s" % ("PASS" if ok else "FAIL", name, "  %.0f B/s" % rate if rate else ""), file=out)
+    return all(ok for _, ok, _ in results)
+
+
+# ------------------------------------------------------------------------------------- the emulator
+EMU_SRC = ["link_handler", "lua_link", "update_session", "image_check", "sha256", "network_manager",
+           "network_priority", "sync_diag", "civil_time", "sync_policy", "wifi_sync", "portal_networks"]
+
+
+def build_emu(out_dir):
+    exe = os.path.join(out_dir, "esp32_emu")
+    srcs = [os.path.join(HW, "esp32_emu.cpp")] + [os.path.join(ROOT, "lib", "tsync_core", "src", s + ".cpp")
+                                                  for s in EMU_SRC]
+    if os.path.exists(exe) and all(os.path.getmtime(s) < os.path.getmtime(exe) for s in srcs):
+        return exe
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [os.environ.get("CXX", "c++"), "-std=gnu++17", "-O1", "-g", "-Wall", "-Wextra",
+           "-I" + os.path.join(ROOT, "lib", "tsync_core", "src")] + srcs + ["-o", exe]
+    subprocess.run(cmd, check=True)
+    return exe
+
+
+def start_emu(a, log_path):
+    exe = build_emu(a.work)
+    cmd = [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)]
+    log = open(log_path, "w")
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True)
+    line = p.stdout.readline()
+    if not line.startswith("PTY "):
+        p.kill()
+        raise SystemExit("the emulator didn't start: %r" % line)
+    return p, line.split()[1]
+
+
+# ----------------------------------------------------------------------------------------------- main
+def default_lua():
+    return os.environ.get("LUA") or shutil.which("lua5.3") or shutil.which("lua") or "lua"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="run the scenarios")
+    r.add_argument("port", nargs="?", help="the serial device the ESP32's link is on")
+    r.add_argument("--emu", action="store_true", help="against test/hw/esp32_emu.cpp on a pseudo-terminal")
+    r.add_argument("--image", help="the firmware-<env>.bin to install (default with --emu: a synthetic one)")
+    r.add_argument("--old-image", help="a second image for downgrade/no-confirm (default: --image)")
+    r.add_argument("--scenario", action="append", choices=SCENARIOS)
+    r.add_argument("--size", type=int, default=150000, help="--emu: synthetic image size (bytes)")
+    r.add_argument("--cancel-at", type=int, default=30)
+    r.add_argument("--cut-at", type=int, default=40)
+    r.add_argument("--cut-short-s", type=float, default=3)
+    r.add_argument("--cut-long-s", type=float, default=20)
+    r.add_argument("--trial-s", type=int, help="the firmware's TSYNC_UPDATE_TRIAL_S (300; --emu: 20)")
+    r.add_argument("--period-ms", type=int, default=50, help="ms between run() calls (the colour GUI: ~50)")
+    r.add_argument("--lua", default=default_lua(), help="Lua 5.3 built with -DLUA_32BITS (or $LUA)")
+    r.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"), help="scratch folder")
+    r.add_argument("--boot-ms", type=int, default=1500, help="--emu: restart time")
+    r.add_argument("--emu-fw", default="0.2.0+emu", help="--emu: the version it runs at power-up")
+    e = sub.add_parser("emu", help="run the emulator alone (prints its PTY)")
+    e.add_argument("--trial-s", type=int, default=20)
+    e.add_argument("--boot-ms", type=int, default=1500)
+    e.add_argument("--emu-fw", default="0.2.0+emu")
+    e.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"))
+    i = sub.add_parser("image", help="write a synthetic app image")
+    i.add_argument("out")
+    i.add_argument("--version", required=True)
+    i.add_argument("--board", default="XIAO")
+    i.add_argument("--size", type=int, default=935000)
+    s = sub.add_parser("sd", help="make an SD tree for test/edgetx/bridge.sh")
+    s.add_argument("dir")
+    s.add_argument("--image")
+    s.add_argument("--mode", default="update", choices=["update", "info"])
+    s.add_argument("--cancel-at", type=int)
+    a = ap.parse_args(argv)
+
+    if a.cmd == "image":
+        with open(a.out, "wb") as fh:
+            fh.write(make_image(a.version, a.board, size=a.size))
+        print("%s: %d bytes, %s" % (a.out, a.size, a.version))
+        return 0
+    if a.cmd == "sd":
+        files = {}
+        cfg = {"mode": a.mode, "followup_s": 40}
+        if a.image:
+            with open(a.image, "rb") as fh:
+                files["fw.bin"] = fh.read()
+            cfg["file"] = "fw.bin"
+        if a.cancel_at is not None:
+            cfg["cancel_at"] = a.cancel_at
+        make_sd(a.dir, files, cfg)
+        return 0
+    if a.cmd == "emu":
+        os.makedirs(a.work, exist_ok=True)
+        exe = build_emu(a.work)
+        os.execv(exe, [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)])
+
+    # run
+    if a.trial_s is None:
+        a.trial_s = 20 if a.emu else 300
+    os.makedirs(a.work, exist_ok=True)
+    a.sd = os.path.join(a.work, "sd")
+    chk = subprocess.run([a.lua, "-e", "if math.maxinteger ~= 2147483647 or _VERSION ~= 'Lua 5.3' then os.exit(1) end"])
+    if chk.returncode != 0:
+        raise SystemExit("%s is not a Lua 5.3 built with -DLUA_32BITS (EdgeTX's): set --lua or $LUA" % a.lua)
+    emu = None
+    if a.emu:
+        new_img = make_image("0.3.0+emu", size=a.size, seed=3)
+        old_img = make_image("0.1.9+emu", size=a.size, seed=2)
+        if a.image:
+            new_img = open(a.image, "rb").read()
+        emu, port = start_emu(a, os.path.join(a.work, "emu.log"))
+        print("emulator on %s (log: %s)" % (port, os.path.join(a.work, "emu.log")))
+    else:
+        if not a.port or not a.image:
+            raise SystemExit("run needs a serial port and --image (or --emu)")
+        port = a.port
+        new_img = open(a.image, "rb").read()
+        old_img = open(a.old_image, "rb").read() if a.old_image else new_img
+    for img in (new_img, old_img):
+        if image_desc(img) is None:
+            raise SystemExit("not a TimeSync app image (no descriptor at offset 288)")
+    try:
+        ok = run_scenarios(a, port, new_img, old_img)
+    finally:
+        if emu:
+            emu.terminate()
+            emu.wait(timeout=5)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
