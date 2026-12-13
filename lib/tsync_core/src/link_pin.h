@@ -23,8 +23,12 @@
 //
 // Fields shared between the tasks are volatile and each has one writer; on
 // the single-core ESP32-C3 an aligned 8/32-bit store is atomic. The NMEA task
-// runs at a higher priority than loop(), so pending() .. done() is never
-// interleaved with the link side.
+// runs at a higher priority than loop(), but it may block between pending()
+// and done() (uart_wait_tx_done, if UART1 is still sending), so the link side
+// can change its wish meanwhile. That is safe: done() acknowledges only the
+// wish pending() saw (seenSeq_), and linkReady() stays false until the NMEA
+// task has acknowledged the latest one, so no link output starts while a
+// reroute may still come.
 #pragma once
 
 #include <stdint.h>

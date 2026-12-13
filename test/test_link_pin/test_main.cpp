@@ -687,7 +687,13 @@ static void test_auto_pin_state_machine() {
   p.wantNmea();
   const PinSwitch s = p.pending();  // the NMEA task reads the wish ...
   TEST_ASSERT_TRUE(s == PinSwitch::ToNmea);
-  p.wantLink(8000);  // ... the link side changes its mind meanwhile (not on the ESP32: NMEA runs first)
+  // ... and blocks in uart_wait_tx_done (src/main.cpp applyLinkPinWish), so
+  // the loop task runs: a valid request wants the link back. The pin is still
+  // on UART0, but the NMEA task is about to move it: no link output now, or
+  // the reroute would cut it.
+  p.wantLink(8000);
+  TEST_ASSERT_FALSE(p.linkReady());
+  TEST_ASSERT_FALSE(p.needsNewline());
   p.done(s);
   TEST_ASSERT_FALSE(p.linkReady());
   TEST_ASSERT_TRUE(p.pending() == PinSwitch::ToLink);
