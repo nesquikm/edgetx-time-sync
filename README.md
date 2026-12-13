@@ -340,7 +340,7 @@ To open the portal:
 - with the [Lua link](#optional-manage-it-from-the-radio-lua-link) wired: the TimeSync tool's **Open setup portal**
   button. The wire is physical access, like the two triggers above, so this makes the power trick unnecessary.
 
-The portal only opens on one of those two triggers, but the second one can happen **by accident**: any three quick
+The portal only opens on one of those triggers, but the power trick can happen **by accident**: any three quick
 power-ups in a row count, e.g. switching the radio on and off quickly three times (🟡 depends on how fast the header
 5 V follows the radio's power, not measured), or, with the CRSF build, three quick model switches (the bay power
 follows the external module). The portal then runs until 5 minutes after the last page load (10 minutes at most). A
@@ -420,11 +420,11 @@ With the Lua link wired, the radio can install a new firmware from its SD card: 
 Not tried on hardware yet.
 
 1. Get **`firmware-<env>.bin`** for your board: `firmware-xiao_esp32c3.bin` or `firmware-supermini_esp32c3.bin`,
-   from the GitHub Actions run of the commit you want (artifact *firmware*), or build it with `tools/merge_bin.sh
-   <env>` (it writes it next to `merged-<env>.bin`, with the same secrets refusals). **Not** `merged-*.bin` or
-   `update-*.bin`: those are for USB.
+   from a [release](#download-a-release) (recommended), the GitHub Actions run of the commit you want (artifact
+   *firmware*), or build it with `tools/merge_bin.sh <env>` (it writes it next to `merged-<env>.bin`, with the same
+   secrets refusals). **Not** `merged-*.bin` or `update-*.bin`: those are for USB.
 2. Copy it to the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`** (create the folder; not `/FIRMWARE`, which is
-   the radio's own). Update the tool's Lua files from the same commit too.
+   the radio's own). Update the tool's Lua files from the same release or commit too.
 3. *SYS → Apps → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
    other board, a CRSF build, a merged image or a damaged header is greyed out with the reason. Pick one: it shows
    the installed and the new version (the same version asks whether to reinstall) and the expected time.
@@ -447,8 +447,9 @@ What protects you:
   (`update-<env>.bin` at 0xe000, which keeps the settings), with the radio open as for the first install.
 - During the update Wi-Fi is off (the tool waits until a running sync is over) and the NMEA output keeps going; a
   rare slow flash erase can make the radio's GPS port re-lock (~10 s), never a wrong time.
-- Firmware from before this feature (1.0.0) can't be updated this way: the tool says *"too old"*; flash it over USB
-  once (`update-<env>.bin` at 0xe000 keeps its settings). The CRSF builds have no Lua link, so no updates from the radio either.
+- Firmware from before this feature (the first published one, which reports no version over USB) can't be updated
+  this way: the tool says *"too old"*; flash it over USB once (`update-<env>.bin` at 0xe000 keeps its settings). The
+  CRSF builds have no Lua link, so no updates from the radio either.
 
 Protocol details: [docs/lua-link.md §7](docs/lua-link.md#7-firmware-update-over-the-link). From a computer (bench):
 `tools/lua_link.py <port> update firmware-<env>.bin`.
