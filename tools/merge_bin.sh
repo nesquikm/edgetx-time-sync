@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
-# Build one PlatformIO environment and write its two published files (in the
-# repo root):
+# Build one PlatformIO environment and write its three files (in the repo
+# root):
 #   merged-<env>.bin    bootloader + partitions + app in one image, for a
 #                       browser flasher (or esptool) at address 0x0: the first
-#                       install, over USB;
+#                       install, over USB. It also covers the settings area
+#                       (NVS, 0x9000-0xDFFF) with 0xFF: it erases the saved
+#                       networks and the portal password;
+#   update-<env>.bin    boot_app0 (otadata) + app, from 0xe000 on: an update
+#                       over USB, at address 0xe000. It keeps the settings
+#                       (it starts after NVS) and resets otadata, so the next
+#                       boot is the app it brings (app0). It is byte for byte
+#                       the merged image from 0xe000 on. Never flash it at 0x0;
 #   firmware-<env>.bin  the app image alone, for an update over the Lua link
 #                       (docs/lua-link.md §7): copy it to the radio's SD card,
 #                       /SCRIPTS/TOOLS/TimeSync/update/, or send it with
 #                       tools/lua_link.py update. Never flash it at 0x0.
-#   tools/merge_bin.sh supermini_esp32c3   ->  merged-supermini_esp32c3.bin, firmware-supermini_esp32c3.bin
+#   tools/merge_bin.sh supermini_esp32c3
+#       ->  merged-supermini_esp32c3.bin, update-supermini_esp32c3.bin, firmware-supermini_esp32c3.bin
 #   tools/merge_bin.sh --allow-secrets supermini_esp32c3
-#                      ->  merged-supermini_esp32c3-PRIVATE.bin, firmware-supermini_esp32c3-PRIVATE.bin (see below)
+#       ->  the same names with -PRIVATE before .bin (see below)
 # Works from any directory. The build directory is $PLATFORMIO_BUILD_DIR if
 # set, else .pio/build (a build_dir set in platformio.ini isn't followed).
 #
@@ -27,7 +35,7 @@
 #     whenever secrets.h or TSYNC_PORTAL_PASSWORD is defined, which also
 #     catches -D flags (e.g. PLATFORMIO_BUILD_FLAGS).
 # --allow-secrets builds them anyway, for your own device only, and names them
-# merged-<env>-PRIVATE.bin and firmware-<env>-PRIVATE.bin.
+# merged-<env>-PRIVATE.bin, update-<env>-PRIVATE.bin and firmware-<env>-PRIVATE.bin.
 # Either way it refuses an app image whose TimeSync descriptor (64 bytes at
 # offset 288, docs/lua-link.md §7.1) is missing or names another board or
 # variant than the environment's (xiao_* XIAO, supermini_* SUPERMINI, else
@@ -49,6 +57,7 @@ env="${1:?usage: $0 [--allow-secrets] <pio-env>}"
 suffix=""
 [ "$allow_secrets" -eq 1 ] && suffix="-PRIVATE"
 out="merged-$env$suffix.bin"
+upd="update-$env$suffix.bin"
 app="firmware-$env$suffix.bin"
 
 if [ "$allow_secrets" -ne 1 ]; then
@@ -122,14 +131,25 @@ boot_app0="$(find "$parts_dir" -name boot_app0.bin -print -quit)"
 # dio although the board JSONs say qio: for Arduino builds the espressif32
 # platform maps qio/qout to dio itself (builder/main.py _get_board_flash_mode),
 # so this matches what 'pio run -t upload' writes. dio works on any C3 flash.
-pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o "$out" \
-  --flash_mode dio --flash_size 4MB \
+esptool() { pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 "$@"; }
+esptool merge_bin -o "$out" --flash_mode dio --flash_size 4MB \
   0x0 "$b/bootloader.bin" 0x8000 "$b/partitions.bin" 0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
+# The update image: the same two files from 0xe000 on. No --flash_mode/--flash_size: esptool only
+# patches those into an image at the bootloader's address (0x0), and there is none here.
+esptool merge_bin -o "$upd" --target-offset 0xe000 \
+  0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
+# It must be the merged image's tail, byte for byte (cmp's skip operands: GNU and BSD cmp alike).
+cmp -s "$upd" "$out" 0 $((0xe000)) && [ "$(wc -c <"$upd")" -eq $(($(wc -c <"$out") - 0xe000)) ] || {
+  rm -f "$out" "$upd"
+  die "$upd isn't the tail of $out from 0xe000 on: both removed"
+}
 cp "$b/firmware.bin" "$app"
-echo "merge_bin.sh: WARNING: $out and $app are a local build: they embed this computer's paths and local build
-  time. Flash them on your own boards, but don't share them publicly: releases are built by CI (RELEASING.md)." >&2
+echo "merge_bin.sh: WARNING: $out, $upd and $app are a local build: they embed this computer's paths and local
+  build time. Flash them on your own boards, but don't share them publicly: releases are built by CI (RELEASING.md)." >&2
 if [ "${BASH_REMATCH[2]}" = NOLINK ]; then
-  echo "wrote $out (flash it at 0x0) and $app (a build without the Lua link: never installed over it), version $version"
+  echo "wrote $out (flash it at 0x0: erases settings), $upd (flash it at 0xe000: keeps settings)"
+  echo "  and $app (a build without the Lua link: never installed over it), version $version"
 else
-  echo "wrote $out (flash it at 0x0) and $app (update over the Lua link), version $version"
+  echo "wrote $out (flash it at 0x0: erases settings), $upd (flash it at 0xe000: keeps settings)"
+  echo "  and $app (update over the Lua link), version $version"
 fi
