@@ -532,7 +532,7 @@ and the log line `[ota] confirmed with Wi-Fi off` overstated it; it now says `of
 restart (`UAPPLY`, the portal's end), which nobody can time a button press to; power-up, the RESET button, a
 USB port-open reset, a crash or a brownout still wait for it, and the quick-power-ups gesture is unchanged. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
   (no `TS` frame, no valid CRC).
-- **NTP.** Once joined, the firmware's own NTP client (since 2026-12-14; [`ntp_client.h`](../lib/tsync_core/src/ntp_client.h))
+- **NTP.** Once joined, the firmware's own NTP client (since 0.2.0; [`ntp_client.h`](../lib/tsync_core/src/ntp_client.h))
   looks up all three servers at once, `time.cloudflare.com`, `time.google.com`, `pool.ntp.org`
   (`TSYNC_NTP_SERVER_1..3`), then asks the first at once, the second 1.5 s later and the third 3 s later, and each
   of them again every 2 s, until a reply checks out (server mode, stratum 1–15, not unsynchronised, an answer to
@@ -541,7 +541,7 @@ USB port-open reset, a crash or a brownout still wait for it, and the quick-powe
   than 1 s (held up on the way, or read late) is not used, as its time could be off by up to half its round trip;
   the server is just asked again; a lost exchange costs ~2 s. A kiss-o'-death reply stops
   that server being asked in this attempt; a failed DNS lookup is retried after 1 s. The attempt still ends at 30 s
-  (`TSYNC_NTP_TIMEOUT_S`) without an answer. Before 2026-12-14 lwIP's SNTP client asked one server at a time
+  (`TSYNC_NTP_TIMEOUT_S`) without an answer. Before 0.2.0 lwIP's SNTP client asked one server at a time
   after a random 0–5 s start delay and waited 15 s before the next: on the bench (2026-12-13) about 1 exchange in 8
   with the first server was lost, each loss cost 15 s and two losses the whole 30 s attempt. The USB log names the
   server that answered (`[ntp] UTC … via <server>`); when that wasn't the first request's quick answer, an

@@ -4,8 +4,8 @@
 plugs into a serial (AUX) port and poses as a GPS receiver, or answers a small Lua script, or sits in the module bay
 and poses as a CRSF module. EdgeTX then corrects its own clock, exactly as it would from a real GPS.
 
-> ⚠️ **Project status: pre-release, untested on hardware.** It is designed from the EdgeTX source code and
-> datasheets, unit-tested, and built by CI for both ESP32 boards. **It has NOT yet been tested inside a radio.** Pin
+> ⚠️ **Project status: pre-release, not yet tested in a radio.** It is designed from the EdgeTX source code and
+> datasheets, unit-tested, built by CI for both ESP32 boards, and bench-tested on an ESP32-C3 over USB. **It has NOT yet been tested inside a radio.** Pin
 > orders come from silkscreens and forum reports and must be measured
 > ([procedure](docs/electrical.md#2-measure-before-you-plug-in)). Reports from people who try it are very welcome.
 

@@ -3,7 +3,7 @@
 // schedule of one attempt. src/main.cpp does the I/O (lwIP DNS in lwIP's
 // thread, a UDP socket polled from loop()) and feeds the results in here.
 //
-// Why not lwIP's SNTP client (used until 2026-12-14): it asks one server at a
+// Why not lwIP's SNTP client (used before 0.2.0): it asks one server at a
 // time, waits 15 s for an answer before it moves on, and starts with a
 // random 0-5 s delay that no option changes (compiled into the precompiled
 // liblwip). On the bench (2026-12-13) about 1 NTP exchange in 8 with the

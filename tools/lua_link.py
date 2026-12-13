@@ -2659,8 +2659,8 @@ def client_checks():
         check(False, "rxwin re-sent PORTAL: %s" % e)
     sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
     check(sent == [b"RXWIN", b"PORTAL", b"PORTAL"], "rxwin re-sent PORTAL: sent %r" % sent)
-    # 12. Without --rxwin (rxwin 0): RXWIN 0 first, so a window an earlier client left (B2: every
-    #     reply cut at 24 bytes) can't break plain commands; again after a timeout; an old firmware's
+    # 12. Without --rxwin (rxwin 0): RXWIN 0 first, so a window an earlier client left (bench, 2026-12-13:
+    #     every reply cut at 24 bytes) can't break plain commands; again after a timeout; an old firmware's
     #     ER UNKNOWN and the portal's ER PORTAL are ignored.
     left = [24]
 

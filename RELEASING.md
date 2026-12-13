@@ -31,9 +31,9 @@ build time.
 - No `secrets.h` (any case) in the tree. The toolchain is a fresh install: no cache, the PlatformIO version
   pinned in the workflow, the platform and library versions pinned in [platformio.ini](platformio.ini). Builds run
   in UTC.
-- [tools/package_release.sh](tools/package_release.sh): every app image's descriptor is
-  `TSYNC-IMAGE 1 <board> <variant> X.Y.Z+<commit>` for its environment (no `-dirty`, no other commit, board or
-  variant), every merged image holds exactly its build's app at 0x10000, every update image is byte for byte
+- [tools/package_release.sh](tools/package_release.sh): [CHANGELOG.md](CHANGELOG.md) has a `## X.Y.Z` section,
+  every app image's descriptor is `TSYNC-IMAGE 1 <board> <variant> X.Y.Z+<commit>` for its environment (no
+  `-dirty`, no other commit, board or variant), every merged image holds exactly its build's app at 0x10000, every update image is byte for byte
   its merged image from 0xe000 to the end of the app, no file has the private-build marker or a path from
   outside the runner, and the set is exactly the files above. The workflow re-checks the descriptors, the
   update images, the marker, a clean tree, the file list and the checksums on its own.

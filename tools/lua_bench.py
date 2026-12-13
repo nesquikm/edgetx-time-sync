@@ -486,7 +486,7 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
 # TSYNC_NTP_TIMEOUT_S (30 s; a few seconds normally), and the next STATUS poll up to ~2 s (STATUS_EVERY): 42 s, 45
 # with margin. So a sync wait fails only on an attempt that failed (it is then retried 30 s later, which is not
 # waited for). Before the join shows, the boot's sync attempt also runs its scan (up to ~8 s): 53 s from its start.
-# (Before 2026-12-14 the colour sync waited 15 s and failed on any NTP that needed lwIP's 15 s failover.)
+# (Before 0.2.0 the colour sync waited 15 s and failed on any NTP that needed lwIP's 15 s failover.)
 SYNC_DONE_AFTER_JOIN_S = 10 + 30 + 2 + 3
 SYNC_DONE_AFTER_START_S = 8 + SYNC_DONE_AFTER_JOIN_S
 SILENCE_TEXT = {"color": "Sync attempt starting", "mono": "doesn't answer while it scans"}
