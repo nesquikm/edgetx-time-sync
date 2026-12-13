@@ -44,7 +44,7 @@ never merged-*.bin (that one starts with the bootloader: flash it over USB). The
 file is checked first (ESP32-C3 app image, TimeSync descriptor, board and variant
 equal to the running firmware's, size, its appended SHA-256): nothing is sent if
 it doesn't fit. It asks before installing (add --yes to skip that). The transfer
-takes ~2-3 minutes at 115200 baud over a USB-UART adapter, about the same over the
+takes about 3 minutes at 115200 baud over a USB-UART adapter, about the same over the
 Flipper's bridge; progress goes to stderr. Ctrl-C before the end cancels (the
 running firmware is untouched). Afterwards the ESP32 restarts and the new firmware
 is on trial until a request reaches it over the link: this tool sends that request

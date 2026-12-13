@@ -11,8 +11,9 @@
 --    user leaves the Status page with RTN / the back button.
 --  * lvgl.clear()/build are never called from widget callbacks or param functions; callbacks set
 --    S.dirty / S.screen and run() rebuilds (lua_lvgl_widget.cpp:854-877).
---  * An open modal (lvgl.confirm/menu: an OPAQUE layer, libui/dialog.cpp:50) pauses run(): only
---    the topmost opaque layer gets checkEvents (libui/mainwindow.cpp:54-70). The client only
+--  * An open modal (lvgl.confirm/menu) pauses run(): the ModalWindow constructor sets OPAQUE and
+--    pushes a layer (libui/modal_window.cpp:49-55), and only the topmost opaque layer
+--    (Layer::getFirstOpaque, libui/layer.cpp:82-90) gets checkEvents (libui/mainwindow.cpp:54-70). The client only
 --    measures time in poll(), so a reply that arrived meanwhile is read before any timeout.
 --  * The text keyboard is NOT modal (keyboard_base.cpp: no layer of its own): run() and the param
 --    functions go on while it is open, and a rebuild then would delete the textEdit under it.
