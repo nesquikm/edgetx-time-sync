@@ -71,7 +71,9 @@ local function step()
   local now = getTime()
   if now < 6100 then return end -- EdgeTX ignores clock updates in the first 60 s after power-on
   if line then
-    for _ = 1, 8 do
+    -- a reply read more than 0.5 s after the deadline may have waited in the buffer while this script
+    -- didn't run (its Global Function switched off a while, Lua held up): too old to set a clock with
+    for _ = 1, now <= dl + 50 and 8 or 0 do
       local s = serialRead() -- up to the first LF or CR
       if not s or s == "" then break end
       buf = buf .. s

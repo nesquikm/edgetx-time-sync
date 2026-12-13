@@ -8,7 +8,9 @@ have GPS mode, but there the [GPS port route](../README.md#the-routes) is simple
 > ⚠️ **Simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build runs the real script,
 > `/SCRIPTS/FUNCTIONS/tsync.lua`, as a Global Function on an X10 and a Boxer target: it reads a `TIME` reply through
 > EdgeTX's Lua serial path, and EdgeTX's clock ends at the ESP32's UTC plus the time zone (✅ simulated, 2026-12-13;
-> with `utc` 0 the clock stays as it was). Its logic is also tested on a host Lua (`test/lua/test_tsync.lua`).
+> with `utc` 0 the clock stays as it was, and a reply that waited in the buffer while the script didn't run is
+> dropped, not pushed). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
+> logic is also tested on a host Lua (`test/lua/test_tsync.lua`).
 
 ## How it works
 

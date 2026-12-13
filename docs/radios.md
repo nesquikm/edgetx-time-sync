@@ -103,7 +103,7 @@ does not cover that.
 | [NV14, EL18, PL18, PL18EV, PL18U, NB4+, ST16, PA01](#flysky) | — | — | ✅ in principle | bay | medium-low |
 
 The **LUA-only** route is proven in EdgeTX 2.12.6's own test build for the X10 and the Boxer (simulated, not on
-hardware). Its code path is the same on every target (`lua/api_general.cpp:2071-2105` →
+hardware; `test/edgetx/run.sh`). Its code path is the same on every target (`lua/api_general.cpp:2071-2105` →
 `telemetry/telemetry_sensors.cpp:139-158` → `rtc.cpp:458-492` ✅). So "✅ fw" means: the firmware can do it, and
 what is left is the wiring.
 

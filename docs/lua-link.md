@@ -19,7 +19,7 @@ record kind it doesn't know:
 | Side | Code | Tests |
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), `link_pin.h` (auto mode, §1.1), glue in `src/main.cpp` | `test/test_lua_link`, `test/test_link_pin` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua`, a launcher: the colour tool `color.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) or the monochrome tool `mono.lua` (+ `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`); the LUA-only route's background clock `radio/SCRIPTS/FUNCTIONS/tsync.lua` (`TIME` only); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API); `tsync.lua` also inside EdgeTX 2.12.6's own test build (§6) |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua`, a launcher: the colour tool `color.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) or the monochrome tool `mono.lua` (+ `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`); the LUA-only route's background clock `radio/SCRIPTS/FUNCTIONS/tsync.lua` (`TIME` only); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API); `tsync.lua` also inside EdgeTX 2.12.6's own test build (`test/edgetx/run.sh`, §6.3) |
 | Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero), a client like the radio's tool: it needs a real ESP32 | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
@@ -562,11 +562,13 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
 `radio/SCRIPTS/FUNCTIONS/tsync.lua`, run as a Global Function (*Lua Script* `tsync`) for the
 [LUA-only route](lua-only-route.md); it uses only `TIME`. It does nothing for the first 61 s after power-on (EdgeTX
 ignores clock updates then), then about every 65 s: drains the port, sends `TIME`, reads the reply for 1 s (one
-re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, and with `utc` ≠ 0
-hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
+re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
+more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
+is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
 subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It sends nothing in the minutes EdgeTX
 skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0: asks again in 20 s. `ER`: 65 s. No answer: it
-backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits. Host
+backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits. EdgeTX 2.12.6's own test build runs it as a
+Global Function on an X10 and a Boxer target (`test/edgetx/run.sh`, `test/edgetx/tsync_real.cpp`). Host
 heap: 8 KB kept from source, 3 KB from stripped bytecode.
 
 ## 7. Firmware update over the link

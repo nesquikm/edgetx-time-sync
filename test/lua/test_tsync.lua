@@ -321,6 +321,59 @@ do
   count("dates")
 end
 
+do -- every day 2024-01-01 .. 2038-01-19 (the last day utc can carry), against a calendar walked day by
+  -- day with the Gregorian leap rule (no shared formula, no os.date): month ends, leap days, years
+  local function leap(y) return (y % 4 == 0 and y % 100 ~= 0) or y % 400 == 0 end
+  local ML = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+  local y, mo, d, days = 1970, 1, 1, 0
+  local n, last = 0, 2147483647
+  while true do
+    if y >= 2024 then
+      local sec = (days * 7919) % 86400 -- a different time of day each day
+      if sec < 60 then sec = sec + 60 elseif sec >= 86340 then sec = sec - 60 end -- not 00:00 or 23:59
+      if days > last // 86400 then break end -- (days * 86400 would wrap: 32-bit integers)
+      local u = days * 86400 + sec
+      if u > last then u = last end -- the last day: its last second (03:14:07)
+      local R = radio({ t0 = 6100 })
+      esp(R, { utc = u })
+      R.step(2)
+      local p1, p2 = R.pushes[1], R.pushes[2]
+      local got = p1 and p2 and string.format("%04d-%02d-%02d %02d:%02d:%02d", p1.dt.year, p1.dt.mon, p1.dt.day,
+        p2.dt.hour, p2.dt.min, p2.dt.sec)
+      local s = u % 86400
+      if not eq(got, string.format("%04d-%02d-%02d %02d:%02d:%02d", y, mo, d, s // 3600, s % 3600 // 60, s % 60),
+        "walked calendar day " .. days) then break end
+      n = n + 1
+    end
+    days = days + 1
+    d = d + 1
+    if d > ((mo == 2 and leap(y)) and 29 or ML[mo]) then d, mo = 1, mo + 1 end
+    if mo > 12 then mo, y = 1, y + 1 end
+  end
+  check(n >= 5133, "every day checked: " .. n)
+  -- the last seconds utc can carry, and every second of one day (a leap day)
+  for _, u in ipairs({ 2147483647, 2147483646, 2147483647 - 86399, 2147400000 }) do
+    local R = radio({ t0 = 6100 })
+    esp(R, { utc = u })
+    R.step(2)
+    check_push(R, 1, u, "near INT32 max " .. u)
+  end
+  local base = secs(2028, 2, 29, 0, 0, 0)
+  for k = 0, 86399, 1 do
+    local u = base + k
+    local h, mi = k // 3600, k % 3600 // 60
+    if not ((h == 0 and mi == 0) or (h == 23 and mi == 59)) and k % 7 == 0 then -- every 7th second
+      local R = radio({ t0 = 6100 })
+      esp(R, { utc = u })
+      R.step(2)
+      local p1, p2 = R.pushes[1], R.pushes[2]
+      if not eq(p1 and p2 and string.format("%d-%d-%d %d:%d:%d", p1.dt.year, p1.dt.mon, p1.dt.day, p2.dt.hour,
+        p2.dt.min, p2.dt.sec), string.format("2028-2-29 %d:%d:%d", h, mi, k % 60), "2028-02-29 +" .. k) then break end
+    end
+  end
+  count("calendar walk")
+end
+
 do -- 00:00 and 23:59 UTC: no push (EdgeTX would use up its once-a-minute check for nothing), and the
   -- next request is out of that minute
   for _, e in ipairs({ { 0, 0, 0 }, { 0, 0, 59 }, { 23, 59, 0 }, { 23, 59, 59 } }) do
@@ -529,6 +582,43 @@ do -- a monochrome radio's 32-byte ring (31 usable): the reply (<= 30 bytes) fit
     check_push(R, 1, 2147483647 - 100000, "after the retry")
   end
   count("32-byte ring")
+end
+
+do -- staleness: a reply that waited in the buffer while the script didn't run (its Global Function
+  -- switched off a while) is never pushed; the retry gets a fresh one, and that is what is pushed
+  for _, gap in ipairs({ 151, 500, 1000, 60000 }) do
+    local R = radio({ t0 = 6100 })
+    local E = esp(R, { utc = function() return 1765000000 + (R.t - 6100) // 100 end })
+    R.t = 6100 R.script.run() -- sends; the ESP32 answers at once, but nothing reads it
+    eq(#E.log, 1, "gap " .. gap .. ": one request")
+    R.t = 6100 + gap R.script.run()
+    eq(#R.pushes, 0, "gap " .. gap .. ": the reply that waited " .. gap * 10 .. " ms isn't pushed")
+    do
+      R.step(1)
+      if check(#R.pushes == 2, "gap " .. gap .. ": the fresh reply is pushed") then
+        local fresh = 1765000000 + (R.tx[#R.tx].t - 6100) // 100
+        check_push(R, 1, fresh, "gap " .. gap .. ": pushed the fresh time, not the old one")
+      end
+    end
+  end
+  -- within the deadline (+ 0.5 s slack) the reply is still taken
+  for _, gap in ipairs({ 5, 100, 150 }) do
+    local R = radio({ t0 = 6100 })
+    esp(R)
+    R.t = 6100 R.script.run()
+    R.t = 6100 + gap R.script.run()
+    eq(#R.pushes, 2, "gap " .. gap .. ": taken")
+  end
+  -- the retry's deadline: a reply to the first send read up to 1.5 s after the retry is taken
+  local R = radio({ t0 = 6100 })
+  local E = esp(R, { mode = "silent" })
+  R.t = 6100 R.script.run()
+  R.t = 6200 R.script.run()
+  eq(#E.log, 2, "retried")
+  R.deliver(L.encode_frame(E.ids[1], { "OK", "1765000000", "0" }))
+  R.t = 6350 R.script.run()
+  eq(#R.pushes, 2, "the retry's reply 1.5 s after it: taken")
+  count("stale replies")
 end
 
 do -- a run while it waits for the reply never sends; at most 2 sends per request
