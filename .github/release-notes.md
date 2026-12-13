@@ -23,8 +23,9 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 | `TimeSync-lua-{{VERSION}}.zip` | The radio's TimeSync tool, laid out as on the SD card | Unzip onto the SD card's root |
 | `SHA256SUMS` | SHA-256 of every file above | Checking the downloads |
 
-A **XIAO image never goes onto a SuperMini** and vice versa (their LED and flash settings differ). The CRSF builds
-have no Lua link, so they come as merged and update images only. Over USB:
+A **XIAO image never goes onto a SuperMini** and vice versa (the LED pin and the board identity differ; the tool
+then refuses updates meant for the real board). The CRSF builds have no Lua link, so they come as merged and update
+images only. Over USB:
 
 - **First install (or to erase everything): `merged-<env>.bin` at 0x0, which erases saved networks and the portal
   password.** It covers the settings area (NVS) with blank flash; the next setup portal is an open first setup again.
