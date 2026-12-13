@@ -785,7 +785,7 @@ def cmd_status(link, a, out):
     d = link.call(["STATUS"])
     utc, last = int(d["utc"]), int(d["last"])
     out("synced:      %s" % ("yes" if d["synced"] == "1" else "no"))
-    out("UTC time:    %s" % (WRAPPED if utc < 0 else iso(utc) if utc else "unknown (not synced)"))
+    out("UTC time:    %s" % _utc_text(utc))
     if last < 0:
         out("last sync:   " + WRAPPED)
     elif last:
@@ -909,7 +909,7 @@ def cmd_sync(link, a, out):
         final = s["state"] in ("DONE", "GAVEUP", "NONETS")
         if final and (seen_running or link.clock() - start > 3.0):
             if s["state"] == "DONE" and s["utc"] != "0":
-                out("UTC time: %s" % iso(int(s["utc"])))
+                out("UTC time: %s" % _utc_text(int(s["utc"])))
             return 0 if s["state"] == "DONE" else 1
         if not final:
             seen_running = True

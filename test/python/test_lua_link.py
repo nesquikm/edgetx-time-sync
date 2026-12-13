@@ -558,6 +558,16 @@ class Commands(unittest.TestCase):
         self.assertIn("CONNECT", self.out)
         self.assertIn("DONE", self.out)
 
+    def test_sync_wait_after_2038(self):
+        # a negative utc (past 2038 on a 32-bit time_t) is "invalid", as in status and test
+        esp = FakeESP()
+        esp.state, esp.wifi = "DONE", "OFF"
+        esp.c_STATUS = lambda: ["OK", "1", "-2147483000", "-2147483100", "DONE", "OFF", "SET", "S", "-61",
+                                h(b"home"), "pool.ntp.org", "0", "0"]
+        self.assertEqual(self.run_cli("sync", "--wait", esp=esp), 0)
+        self.assertIn("UTC time: invalid (negative", self.out)
+        self.assertNotIn("1901", self.out)
+
     def test_sync_wait_gives_up_after_200s(self):
         self.assertEqual(self.run_cli("sync", "--wait"), 1)
         self.assertIn("200 s", self.out)
