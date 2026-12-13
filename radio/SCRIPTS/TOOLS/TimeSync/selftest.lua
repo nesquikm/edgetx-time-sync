@@ -108,6 +108,9 @@ local T = {
     "Settings > GPS), and the ESP32 TX (GPIO21, XIAO D6) -> 1 kOhm -> %s RX wire.",
   prove_hint = "To prove the %s wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
     "Settings: Date / Time), then run the test again: it watches EdgeTX correct it.",
+  -- one connector on the GPS port, switched to LUA for the tool (the saved settings lag): no watch
+  visit = "One connector: %s is in LUA mode for this tool, so EdgeTX reads no time from it now. " ..
+    "Set it back to GPS after this tool: EdgeTX then corrects its clock from it (Adjust RTC on).",
   -- the LUA-only route (clock = "link"): tsync.lua sets the clock
   corrects_link = "EdgeTX corrects this when tsync (the Global Function) next sends the time, once no tool " ..
     "runs: every 65 s until the clock is right, then once an hour, and at every power-on or model change.",
@@ -371,18 +374,27 @@ function M.roles(yml, lua_port)
 end
 
 -- What to recommend from the port roles (gps, lua: port names or nil). The one place that decides
--- it: the Test page's warnings and the checklist both ask here.
--- -> { gps = the port to have in GPS mode or nil, lua = the port to have in LUA mode or nil,
+-- it: the Test page's warnings and the checklist both ask here. One connector on one AUX port is the
+-- design (docs/install.md): the ESP32 sends NMEA on its link pin until the tool talks, so the port it
+-- is on may be GPS (the GPS port route) or LUA (the tool, or the LUA-only route). Two connectors (GPS
+-- on one AUX port, LUA on the other, NMEA on GPIO21) still work.
+-- -> { gps = the port in GPS mode or nil,
+--      lua = the port the tool talks over: the LUA port, or, while GPS is on an AUX port and no AUX
+--            port is LUA, the GPS port itself (one connector: LUA while the tool runs, then back),
 --      gps_ok, lua_ok = that role is set to an AUX port,
---      clock = "gps" (EdgeTX takes the time from the GPS port) | "none" (nothing sets it) }
---      or "link" (a LUA port and no GPS port: tsync.lua sets the clock over the link; nothing then
---      asks for a GPS port) }
+--      two = GPS and LUA on two AUX ports (two connectors),
+--      visit = GPS on an AUX port and no AUX port in LUA mode,
+--      clock = "gps" (EdgeTX takes the time from the GPS port) | "none" (nothing sets it)
+--              | "link" (a LUA port and no GPS port: tsync.lua sets the clock over the link; nothing
+--              then asks for a GPS port) }
 -- unsure: the GPS role isn't known (radio.yml unread, or it lags a change): never "link" then.
 function M.plan(gps, lua, unsure)
-  local p = { gps_ok = gps ~= nil, lua_ok = OTHER[lua or ""] ~= nil }
+  local p = { gps_ok = gps ~= nil, lua_ok = PORT_NR[lua or ""] ~= nil }
   p.clock = gps and "gps" or (p.lua_ok and not unsure and "link") or "none"
-  p.gps = gps or (p.lua_ok and p.clock ~= "link" and OTHER[lua]) or nil
-  p.lua = (p.lua_ok and lua) or (gps and OTHER[gps]) or nil
+  p.gps = gps
+  p.two = gps ~= nil and p.lua_ok
+  p.visit = gps ~= nil and not p.lua_ok
+  p.lua = (p.lua_ok and lua) or gps
   return p
 end
 
@@ -587,7 +599,12 @@ function M.new_test(o)
   }
   local roles = M.roles(o.settings)
   local gps = roles.gps -- names the port in the watch's texts (nil: none is GPS)
-  t.link = M.plan(roles.gps, roles.lua, roles.stale or not roles.known).clock == "link"
+  local plan = M.plan(roles.gps, roles.lua, roles.stale or not roles.known)
+  t.link = plan.clock == "link"
+  -- The tool talks, yet the saved settings show a GPS port and no AUX port in LUA mode: one
+  -- connector, its port switched to LUA for this tool, radio.yml not written yet (up to 15 s).
+  -- EdgeTX reads no time from that port now, so there is nothing to watch.
+  if plan.visit then t.visit = gps end
   local function sensor_state()
     if not o.sensor then return nil end
     return o.sensor() or false
@@ -679,6 +696,7 @@ function M.new_test(o)
       finish()
       return
     end
+    if t.visit then t.gps = { format(T.visit, t.visit) } finish() return end
     if t.state == "delta" then
       if M.verdict(c.delta) == "fine" then
         t.gps = { M.say("prove_hint", gps) }
@@ -857,11 +875,13 @@ end
 -- get_power = serialGetPower or nil }. serialGetPower is registered only where a port has a
 -- switchable 5 V (SWSERIALPOWER: hal/serial_port.h:26-28) and never in the simulator
 -- (api_general.cpp:3241-3244); it returns nothing for a port without one (api_general.cpp:2480-2505).
--- The ESP32 is assumed to take its power from the GPS port; in the LUA-only route (plan clock
--- "link") from the LUA port, and the list is that route's: Adjust RTC, the Global Function, the
+-- The ESP32 is assumed to take its power from the port it is on: the GPS port (one connector on a
+-- GPS port, or two connectors), else the LUA port; in the LUA-only route (plan clock "link") the
+-- list is that route's: Adjust RTC, the Global Function, the
 -- Date sensor (info.sensor: find_sensor's slot, false when the model has none, nil unknown;
--- info.can_create: model.setSensor exists, EdgeTX 3.0; info.gps_mode: the radio also has GPS mode, so
--- the port may be in LUA mode only while the tool is used: the GPS port route on one connector).
+-- info.can_create: model.setSensor exists, EdgeTX 3.0; info.gps_mode: true when the radio also has GPS
+-- mode, so the port may be in LUA mode only while the tool is used: the GPS port route on one
+-- connector; false when it has none, nil unknown).
 -- -> list of { mark = "ok" | "bad" | "unknown" | nil, text = ... }
 
 local CANT = "can't check from here"
@@ -932,49 +952,84 @@ function M.howto(info)
     firmware(7, true)
     return footer()
   end
-  -- 1. the LUA port
+  -- 1. the LUA port: the one the tool talks over (M.plan; the GPS port itself on a visit)
   if p.lua_ok then mark = "ok"
-  elseif r.lua then mark, why = "bad", "LUA is on " .. r.lua .. ": the ESP32's link needs an AUX port"
+  elseif r.lua then -- EdgeTX lists LUA for no other port meanwhile (gui/gui_common.cpp:569-571)
+    mark, why = "bad", "LUA is on " .. r.lua .. ": change that first (the link needs an AUX port)"
   elseif r.live then mark, why = "bad", "no port is in LUA mode"
   elseif have then mark, why = "bad", "no port is set to LUA (" .. modes(yml) .. ")"
   else mark, why = "unknown", CANT end
-  line("1. SYS > Hardware > Serial port: " .. (p.lua or "the link's AUX port") .. " = LUA", mark)
+  local g = p.gps
+  if p.visit then
+    line("1. SYS > Hardware > Serial port: " .. g .. " = LUA while this tool runs", mark)
+  else
+    line("1. SYS > Hardware > Serial port: " .. (p.lua or "the ESP32's AUX port") .. " = LUA", mark)
+  end
   if why then detail(why) end
+  if p.visit then -- one connector on the GPS port: switch it for the tool, then back
+    line("   One connector: the ESP32 is on " .. g .. " (GPS now) and answers there")
+    line("   once " .. g .. " is LUA. Set " .. g .. " back to GPS after this tool:")
+    line("   EdgeTX takes the time from it.")
+    line("   Two connectors: set the link's AUX port (not " .. g .. ") to LUA instead.")
+  elseif p.two then -- maybe one connector on the GPS port, with a LUA port left over
+    line("   One connector, on " .. g .. "? Then set " .. lua .. " to OFF, and " .. g .. " to")
+    line("   LUA for this tool, then back to GPS.")
+  end
   line("   Only one port can be LUA; the change applies at once.")
-  -- 2. the GPS port, its power
+  -- 2. the GPS port (two connectors), or what the port goes back to; the power of the ESP32's port
   why = nil
-  if p.gps_ok then mark = "ok"
-  elseif r.stale then mark, why = "unknown", "not saved yet (still " .. modes(yml) .. "): reopen soon"
-  elseif have then mark, why = "bad", "no port is set to GPS (" .. modes(yml) .. ")"
-  else mark, why = "unknown", CANT end
-  line("2. " .. (p.gps or "The NMEA wire's AUX port") .. " = GPS: the ESP32 sends the time there.", mark)
-  if why then detail(why) end
+  if p.two then
+    line("2. " .. g .. " = GPS: the ESP32 sends the time there.", "ok")
+  elseif not p.visit then
+    if r.stale then mark, why = "unknown", "not saved yet (still " .. modes(yml) .. "): reopen soon"
+    else mark = nil end
+    if info.gps_mode == false then
+      line("2. This radio has no GPS mode: the port stays LUA (LUA-only route).", mark)
+      if why then detail(why) end
+    else
+      line("2. After this tool: " .. (p.lua or "that port") .. " = GPS where the radio offers it", mark)
+      if why then detail(why) end
+      line("   (the GPS port route); else it stays LUA: the LUA-only route.")
+    end
+  end
+  local pp = p.gps or p.lua -- the port whose 5V the ESP32 takes
   why = nil
   local pw
-  if p.gps and info.get_power then
-    pw = info.get_power(PORT_NR[p.gps])
-    if pw == nil then mark, why = "unknown", p.gps .. " has no switchable power here: check your wiring" end
-  elseif p.gps and have and yml.ports and (yml.ports[p.gps] or {}).power == 1 then
+  if pp and info.get_power then
+    pw = info.get_power(PORT_NR[pp])
+    if pw == nil then mark, why = "unknown", pp .. " has no switchable power here: check your wiring" end
+  elseif pp and have and yml.ports and (yml.ports[pp] or {}).power == 1 then
     pw = true -- saved ON; without serialGetPower that is all a script can see
-  elseif p.gps then
+  elseif pp then
     mark, why = "unknown", "not switchable on this radio (or the simulator): check your wiring"
   else
     mark, why = "unknown", CANT
   end
-  if pw == true then mark = "ok" elseif pw == false then mark, why = "bad", p.gps .. "'s Port power is OFF" end
-  if p.gps then
-    line("   " .. p.gps .. " Port power ON: the ESP32 takes its power from " .. p.gps .. ".", mark)
+  if pw == true then mark = "ok" elseif pw == false then mark, why = "bad", pp .. "'s Port power is OFF" end
+  local n = p.visit and "2. " or "   "
+  if pp then
+    line(n .. pp .. " Port power ON: the ESP32 takes its power from " .. pp .. ".", mark)
   else
-    line("   Port power ON on the GPS port: the ESP32 takes its power there.", mark)
+    line(n .. "Port power ON on the ESP32's port: it takes its power there.", mark)
   end
   if why then detail(why) end
-  line("   " .. Lua .. "'s Port power doesn't matter: its 5V pin isn't wired.")
   -- 3.-6. what no script can see
-  line("3. Wiring, at the ESP32 end:")
-  line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
-  line("   " .. Lua .. " TX -> 1 kOhm -> small Schottky (band towards the radio)")
-  line("      -> ESP32 RX (GPIO20, XIAO D7)")
-  line("   GND to GND; " .. lua .. "'s 5V (and CS, if any) stay unconnected.")
+  if p.two then
+    line("   " .. lua .. "'s Port power doesn't matter: its 5V pin isn't wired.")
+    line("3. Wiring (two connectors), at the ESP32 end:")
+    line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
+    line("   " .. lua .. " TX -> 1 kOhm -> ESP32 RX (GPIO20, XIAO D7)")
+    line("   ESP32 GPIO21 (XIAO D6) -> 1 kOhm -> " .. g .. " RX")
+    line("   GND to GND on both; " .. g .. "'s 5V to the ESP32's 5V (4.75-5.25 V);")
+    line("   " .. lua .. "'s 5V (and CS, if any) stay unconnected.")
+    line("   A small Schottky in " .. lua .. "'s TX wire (band towards the radio)")
+    line("   only if the ESP32 can be off while the radio is on.")
+  else
+    line("3. Wiring (one connector), at the ESP32 end:")
+    line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
+    line("   " .. Lua .. " TX -> 1 kOhm -> ESP32 RX (GPIO20, XIAO D7)")
+    line("   GND to GND; " .. lua .. "'s 5V to the ESP32's 5V (4.75-5.25 V only).")
+  end
   firmware(4)
   return footer()
 end

@@ -2,9 +2,11 @@
 -- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua (the launcher: it loads this file where the lvgl module
 -- exists, mono.lua otherwise) + color.lua + link.lua + update.lua + selftest.lua. EdgeTX 2.12.6+,
 -- any colour screen (800x480, 480x272, 480x320, 320x480, 320x240).
--- Set the AUX port wired to the ESP32's link = LUA in SYS -> Hardware first; the other one, wired
--- to its NMEA output, = GPS (or, on the LUA-only route, no GPS port and the background script
--- /SCRIPTS/FUNCTIONS/tsync.lua). Which port has which role is read from the radio's settings.
+-- Set the AUX port the ESP32 is wired to = LUA in SYS -> Hardware first. One connector on the GPS
+-- port route: that port is GPS, so switch it to LUA for the tool and back to GPS afterwards; on the
+-- LUA-only route it stays LUA (the background script /SCRIPTS/FUNCTIONS/tsync.lua sets the clock);
+-- with two connectors the link's port is LUA and the NMEA one GPS. Which port has which role is read
+-- from the radio's settings, never assumed.
 --
 -- EdgeTX 2.12.6 facts this file relies on (file:line in the v2.12.6 tree):
 --  * The lvgl module exists on colour radios only (lua/CMakeLists.txt:45-49 compiles
@@ -34,8 +36,8 @@
 --  * serialRead() without argument returns up to and including the first '\n' or '\r', possibly a
 --    partial line, "" when nothing waits (lua/api_general.cpp:2429-2476); serialRead(n) returns up
 --    to n bytes. serialWrite(s) returns nothing (api_general.cpp:2411-2428).
---  * serialSetPower is never called: the ESP32 is assumed powered from the GPS port, which the user
---    switches on. serialGetPower(<the GPS port's number>) (api_general.cpp:2487-2505; nothing for a
+--  * serialSetPower is never called: the ESP32 is assumed powered from the port it is on (the GPS
+--    port with two connectors), which the user switches on. serialGetPower(<that port's number>) (api_general.cpp:2487-2505; nothing for a
 --    port without a power switch) is only read for the What-to-check list, guarded: it exists only
 --    where some AUX port has a switchable 5 V, and never in the simulator (api_general.cpp:3241-3244).
 --  * The Test page (selftest.lua) reads the radio clock with getRtcTime() (RTCLOCK is defined on
@@ -1123,8 +1125,12 @@ local function wires_text()
     if has_gps_mode() then t = t .. " " .. string.format(stm.TEXT.gps_route, port_text("lua")) end
     return t
   end
-  return "The link (" .. (p.lua or "LUA port") .. ") and the GPS stream (" .. (p.gps or "GPS port") ..
-    ") are separate wires: the ESP32 keeps sending NMEA to the radio during this test."
+  if p.lua and p.gps then -- two connectors: GPS on one AUX port, LUA on the other
+    return "The link (" .. p.lua .. ") and the GPS stream (" .. p.gps ..
+      ") are separate wires: the ESP32 keeps sending NMEA to the radio during this test."
+  end
+  return "One connector: while its port is LUA, EdgeTX reads no time from it; set it back to GPS " ..
+    "after this tool if that is your route."
 end
 
 local function build_test()

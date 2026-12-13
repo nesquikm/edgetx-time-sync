@@ -3,7 +3,7 @@
 
 For the install-day check of the radio side alone, before the ESP32 goes in:
 a USB-UART adapter (or a Flipper Zero's USB-UART Bridge at a fixed 9600) feeds
-the radio's AUX1 RX pin with the same sentences the firmware sends, GGA with
+the RX pin of the radio's AUX port with the same sentences the firmware sends, GGA with
 fix quality 0 and RMC, 10 pairs a second at 9600 8N1, but with a time that is
 --offset seconds away from this computer's UTC clock (default +30 s), so a
 correction is easy to see on the radio:
@@ -12,9 +12,9 @@ correction is easy to see on the radio:
     python3 tools/send_nmea.py /dev/ttyUSB0 --offset -45 --seconds 300
     python3 tools/send_nmea.py --self-test
 
-Wiring: adapter TX -> 1 kOhm -> the header's RX, adapter GND -> the header's
-GND; nothing else (never the header's 5V, never the adapter's power pins).
-3.3 V levels only. The radio: AUX1 = GPS, Adjust RTC ON. The radio corrects
+Wiring: adapter TX -> 1 kOhm -> the port's RX, adapter GND -> the port's
+GND; nothing else (never the port's 5V, never the adapter's power pins).
+3.3 V levels only. The radio: that port = GPS, Adjust RTC ON. The radio corrects
 its clock at its next once-a-minute check, 60-120 s after boot, if it is more
 than 20 s off: so keep |offset| above 20 (it is refused otherwise).
 
@@ -130,7 +130,7 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("port", nargs="?", help="serial port of the adapter wired to the radio's AUX1 RX")
+    ap.add_argument("port", nargs="?", help="serial port of the adapter wired to the RX of the radio's GPS port")
     ap.add_argument("--offset", type=float, default=30, help="seconds added to this computer's UTC (default 30)")
     ap.add_argument("--seconds", type=float, default=300, help="how long to send (default 300; 0 = until Ctrl-C)")
     ap.add_argument("--void", type=float, default=5, help="seconds of status V first (default 5)")

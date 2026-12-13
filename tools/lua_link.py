@@ -9,9 +9,9 @@ goes into the radio.
 Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
   - an ESP32 running this firmware, powered from its own USB;
   - ESP32 link TX = GPIO6 (XIAO D4) -> 1 kOhm series resistor -> adapter RX;
-  - adapter TX -> 1 kOhm -> small-signal Schottky (BAT43/BAT85/1N5711 or a plain BAT54, band
-    towards the adapter) -> ESP32 link RX = GPIO20 (XIAO D7): the same parts as in the radio
-    (docs/electrical.md, section 3);
+  - adapter TX -> 1 kOhm (-> the small-signal Schottky, BAT43/BAT85/1N5711 or a plain BAT54,
+    band towards the adapter, if your install has one) -> ESP32 link RX = GPIO20 (XIAO D7): the
+    same parts as in the radio's cable (docs/install.md section 3, docs/bench-test.md (c));
   - GND <-> GND. Never connect the adapter's (or a Flipper's) 3.3 V / 5 V pins.
   - A Flipper Zero works as the adapter: GPIO -> USB-UART Bridge, pins 13 (TX) / 14 (RX),
     baud rate fixed at 115200 (not "Host").
