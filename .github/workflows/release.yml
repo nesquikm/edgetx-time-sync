@@ -1,8 +1,10 @@
-# Binary releases. A tag vX.Y.Z (equal to TSYNC_FW_VERSION in src/config.h) builds the four
-# environments from that commit, checks and packages them (tools/package_release.sh) and
-# publishes a GitHub pre-release with them. Run by hand (workflow_dispatch) it is a dry run:
-# the same build and checks, the files as a workflow artifact, and no release.
+# Binary releases. A tag vX.Y.Z (equal to TSYNC_FW_VERSION in src/config.h) on a commit of main
+# builds the four environments from that commit, checks and packages them
+# (tools/package_release.sh) and publishes a GitHub pre-release with them. Run by hand
+# (workflow_dispatch) it is a dry run: the same build and checks, the files as a workflow
+# artifact, and no release. How to cut a release and how to recover from a failed run: RELEASING.md.
 # Only CI builds are released: a locally built image embeds paths of the machine that built it.
+# Every action is pinned by commit SHA (the version in the comment; Dependabot updates both).
 name: Release
 
 on:
@@ -23,22 +25,23 @@ jobs:
     timeout-minutes: 60
     env:
       PIO_VERSION: "6.2.0"
+      # The build time that WiFiManager compiles in (__DATE__ __TIME__) is in UTC.
+      TZ: UTC
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
       # A shallow checkout of the tagged commit is enough for `git rev-parse --short=7 HEAD`
       # (tools/fw_version.py stamps it into the version).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/cache@v6
-        with:
-          path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ env.PIO_VERSION }}-${{ hashFiles('platformio.ini') }}
+      # No cache: the release toolchain is a fresh install of this PlatformIO version and of the
+      # platform and library versions platformio.ini pins.
       - name: Install PlatformIO
         run: pip install "platformio==$PIO_VERSION"
 
@@ -62,8 +65,26 @@ jobs:
           fi
           [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "::error::HEAD isn't $GITHUB_SHA"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "REV=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+
+      # Only a commit of main is released. The repo is public: the fetch needs no credentials.
+      - name: The commit is on main
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          rc=0
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || rc=$?
+          case "$rc:$EVENT" in
+            0:*) ;;
+            1:push)
+              echo "::error::$GITHUB_SHA isn't on main: tag a commit of main (RELEASING.md)"
+              exit 1 ;;
+            1:*) echo "::warning::$GITHUB_SHA isn't on main: fine for a dry run, never for a release" ;;
+            *) echo "::error::git merge-base failed (exit $rc)"; exit 1 ;;
+          esac
 
       - name: No secrets.h anywhere
         run: |
@@ -83,7 +104,8 @@ jobs:
                                       xiao_esp32c3_crsf supermini_esp32c3_crsf
 
       # merge_bin.sh per board (its own refusals: secrets.h, the private-build marker, board
-      # and variant), then the release set in dist/release (ignored by git).
+      # and variant), then the release set in dist/release (ignored by git). The script also
+      # refuses an image with a local path in it (anything but the runner's /home/runner/).
       - name: Package
         run: tools/package_release.sh "$VERSION" dist/release
 
@@ -112,8 +134,11 @@ jobs:
             case "$env" in xiao_*) board=XIAO ;; *) board=SUPERMINI ;; esac
             case "$env" in *_crsf) variant=CRSF ;; *) variant=NMEA ;; esac
             want="TSYNC-IMAGE 1 $board $variant $want_version"
-            # The app alone, and the app inside the merged image (at 0x10000).
-            for spec in "firmware-$env.bin:288" "merged-$env.bin:$((0x10000 + 288))"; do
+            # The app inside the merged image (at 0x10000), and the app alone where it's
+            # published (NMEA only: the CRSF builds have no Lua link to install it over).
+            specs="merged-$env.bin:$((0x10000 + 288))"
+            [ "$variant" = CRSF ] || specs="$specs firmware-$env.bin:288"
+            for spec in $specs; do
               f="dist/release/${spec%%:*}"
               got="$(dd if="$f" bs=1 skip="${spec##*:}" count=64 2>/dev/null | tr -d '\000')"
               if [ "$got" != "$want" ]; then
@@ -122,11 +147,24 @@ jobs:
               fi
             done
           done
+      - name: Exactly the asset set
+        working-directory: dist/release
+        run: |
+          want="$(printf '%s\n' SHA256SUMS release-notes.md "TimeSync-lua-$VERSION.zip" \
+                    firmware-xiao_esp32c3.bin firmware-supermini_esp32c3.bin \
+                    merged-xiao_esp32c3.bin merged-supermini_esp32c3.bin \
+                    merged-xiao_esp32c3_crsf.bin merged-supermini_esp32c3_crsf.bin | sort)"
+          got="$(find . -mindepth 1 -printf '%P\n' | sort)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::the release set isn't the expected one:"
+            diff <(echo "$want") <(echo "$got") || true
+            exit 1
+          fi
       - name: Checksums
         working-directory: dist/release
         run: sha256sum -c SHA256SUMS
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: dist/release/
@@ -139,8 +177,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ needs.build.outputs.sha }}
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release
           path: release
@@ -154,12 +197,37 @@ jobs:
             echo "::error::the files don't match SHA256SUMS"
             exit 1
           fi
+      # A re-run after a release (or the draft a failed upload leaves) exists stops here:
+      # RELEASING.md says what to delete first.
+      - name: No release for this tag yet
+        run: |
+          rc=0
+          out="$(gh release view "$TAG" --repo "$REPO" --json tagName,isDraft 2>&1)" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::a release for $TAG exists already ($out): delete it first, see RELEASING.md (Recovery)"
+            exit 1
+          fi
+          case "$out" in
+            *"release not found"*) ;;
+            *) echo "::error::could not check for a release of $TAG: $out"; exit 1 ;;
+          esac
+      # The tag may have been moved or re-created since the build: it must still name the built
+      # commit (an annotated tag is peeled to its commit).
+      - name: The tag still names the built commit
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no commit from the build: '$SHA'"; exit 1; }
+          obj="$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')"
+          for _ in 1 2 3 4 5; do
+            [ "${obj%% *}" = tag ] || break
+            obj="$(gh api "repos/$REPO/git/tags/${obj#* }" --jq '.object.type + " " + .object.sha')"
+          done
+          if [ "$obj" != "commit $SHA" ]; then
+            echo "::error::the tag $TAG now names '$obj', not the built commit $SHA: not released"
+            exit 1
+          fi
       - name: Create the pre-release
         working-directory: release
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           assets=()
