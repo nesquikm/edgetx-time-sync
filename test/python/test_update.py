@@ -1085,6 +1085,30 @@ class Update(unittest.TestCase):
         self.assertIn("ER INTERNAL", r.out)
         self.assertIn("hello", r.out)
 
+    def test_serial_port_gone_mid_transfer(self):
+        # unplugged in the middle of the UDATA stream, or while waiting for the restart: one
+        # line, exit 2 (the ESP32 drops the session by itself 15 s later)
+        for at in ("UDATA", "HELLO"):
+            esp = UpdateESP()
+            orig = esp.__call__
+
+            def responder(line, _o=orig, _at=at):
+                if (_at == "UDATA" and b" UDATA " in line and esp.cmds.count("UDATA") >= 10
+                        or _at == "HELLO" and b" HELLO*" in line and "UAPPLY" in esp.cmds):
+                    raise OSError(6, "Device not configured")
+                return _o(line)
+            port = LinePort(responder)
+            esp.port = port
+            fd, path = tempfile.mkstemp(suffix=".bin")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(make_image())
+            self.addCleanup(os.unlink, path)
+            out = []
+            rc = ll.main(["/dev/fake", "update", path, "--yes"], open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, out=out.append, log=lambda s: None)
+            self.assertEqual(rc, 2, (at, out))
+            self.assertEqual(out[-1], "error: serial port: [Errno 6] Device not configured")
+
     def test_update_did_not_take(self):
         esp = UpdateESP()
         esp.restart = lambda: setattr(esp, "sess", None)    # UAPPLY OK, but nothing changes

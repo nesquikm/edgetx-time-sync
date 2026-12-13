@@ -784,6 +784,68 @@ class Commands(unittest.TestCase):
         self.assertEqual(len(port.written), 3)
         self.assertIn("no reply", out[0])
 
+    def test_serial_port_gone(self):
+        # The USB-UART adapter is unplugged mid-command: pyserial raises SerialException (an
+        # OSError) from read(), write() or close(). One clean line and exit 2, no traceback.
+        class Gone(ll.FakePort):
+            def __init__(self, responder, where, after=0):
+                ll.FakePort.__init__(self, responder)
+                self.where, self.after, self.raised = where, after, False
+
+            def gone(self, where):
+                if self.where == where:
+                    self.raised = True
+                    raise OSError(6, "Device not configured")
+
+            def read(self, n=1):
+                if len(self.written) > self.after:
+                    self.gone("read")
+                return ll.FakePort.read(self, n)
+
+            def write(self, data):
+                if len(self.written) >= self.after:
+                    self.gone("write")
+                return ll.FakePort.write(self, data)
+
+            def close(self):
+                self.gone("close")
+
+        def run(argv, port):
+            out = []
+            rc = ll.main(["/dev/fake"] + argv, open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, out=out.append, log=lambda s: None)
+            return rc, out
+        n = 0
+        for argv in (["status"], ["hello"], ["list"], ["sync", "--wait"], ["test"], ["diag"], ["scan"],
+                     ["update", os.devnull], ["forget", "cafe"]):
+            normal_rc, _ = run(argv, ll.FakePort(FakeESP()))
+            for where, after in (("read", 0), ("write", 0), ("read", 1), ("write", 1), ("read", 2),
+                                 ("close", 0)):
+                port = Gone(FakeESP(), where, after)
+                rc, out = run(argv, port)
+                what = (argv, where, after, out)
+                if where == "close" or not port.raised:
+                    self.assertEqual(rc, normal_rc, what)    # the command's result stands
+                    continue
+                n += 1
+                self.assertEqual(rc, 2, what)
+                self.assertEqual(out[-1], "error: serial port: [Errno 6] Device not configured", what)
+                self.assertEqual(sum(1 for o in out if o.startswith("error")), 1, what)
+        self.assertGreater(n, 30)
+        # monitor: reads until Ctrl-C, or until the port goes away
+        port = Gone(FakeESP(), "read", -1)
+        rc, out = run(["monitor"], port)
+        self.assertEqual((rc, out[-1]), (2, "error: serial port: [Errno 6] Device not configured"))
+
+    def test_serial_port_wont_open(self):
+        out = []
+
+        def refuse(a):
+            raise OSError(2, "No such file or directory")
+        rc = ll.main(["/dev/nope", "hello"], open_port=refuse, out=out.append)
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, ["error: serial port: [Errno 2] No such file or directory"])
+
     def test_usage(self):
         with mock.patch.object(ll.sys, "stderr", io.StringIO()):
             with self.assertRaises(SystemExit) as cm:

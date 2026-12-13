@@ -58,10 +58,11 @@ fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an e
 adapter), and in a line that doesn't parse they mask every run of hex digits.
 
 Exit codes: 0 = OK, 1 = an ER reply, no reply, a malformed reply, or an update that
-was refused, cancelled, failed or rolled back, 2 = usage error. `test` differs: 0 =
-synced, 1 = the sync failed (or SYNC was refused, or no result within 190 s), 2 =
-no reply (also 15 s of silence in a row) or a usage error, 130 = Ctrl-C (the sync
-window goes on on the ESP32).
+was refused, cancelled, failed or rolled back, 2 = usage error, or the serial port
+can't be opened or fails mid-command (e.g. the adapter was unplugged). `test`
+differs: 0 = synced, 1 = the sync failed (or SYNC was refused, or no result within
+190 s), 2 = no reply (also 15 s of silence in a row), a usage error or a serial port
+error, 130 = Ctrl-C (the sync window goes on on the ESP32).
 """
 import argparse
 import base64
@@ -1590,8 +1591,8 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
     try:
         port = open_port(a)
     except OSError as e:      # serial.SerialException is one
-        out("error: %s" % e)
-        return 1
+        out("error: serial port: %s" % e)
+        return 2
     try:
         link = Link(port, timeout=a.timeout, verbose=a.verbose, log=log, clock=clock, sleep=sleep,
                     start_id=start_id)
@@ -1609,11 +1610,17 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
         except KeyboardInterrupt:
             out("interrupted")
             return 1
+        except OSError as e:  # the adapter went away mid-command (unplugged): SerialException
+            out("error: serial port: %s" % e)
+            return 2
         return rc or 0
     finally:
         close = getattr(port, "close", None)
         if close:
-            close()
+            try:
+                close()
+            except OSError:
+                pass          # already gone: the command's outcome stands
 
 
 # --------------------------------------------------------------------------
