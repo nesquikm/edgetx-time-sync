@@ -327,14 +327,14 @@ replay cache.
   output keeps its own higher-priority task.
 - **Changes during a sync.** The sync attempt works on a copy of the priority list. Changes are applied to the copy
   only while no attempt runs (`pend` = 1 meanwhile).
-- **Flash writes and the NMEA stream.** On the single-core ESP32-C3 a flash write disables the cache, so no task
-  runs from flash until it ends; the UART keeps sending what is already in its 128-byte hardware FIFO. EdgeTX
-  switches its GPS baud rate after ~200 ms without a byte. So a changing command waits for the NMEA task to queue a
-  sentence pair (at most ~100 ms) and starts writing right after it: the ~82 ms the pair takes on the wire then
+- **Flash writes and the NMEA stream.** On the single-core ESP32-C3 a flash write disables the cache, so no task runs
+  from flash until it ends; the UART keeps sending what is already in its 128-byte hardware FIFO. EdgeTX switches its
+  GPS baud rate after ~200 ms without a byte. So a changing command waits for the NMEA task to queue a sentence pair
+  (at most ~100 ms (120 ms timeout)) and starts writing right after it: the ~82 ms the pair takes on the wire then
   count towards the stall, and the line goes quiet only if the write takes more than ~280 ms. A typical NVS write
-  takes a few ms; one that has to erase a 4 KB sector takes typically tens of ms, rarely more (flash datasheets
-  allow a few hundred ms per sector erase). If it ever exceeds that, EdgeTX cycles its baud rates and re-locks
-  within ~10 s (`test/test_edgetx_timing`); no wrong time results. Each write's duration is logged on USB
+  takes a few ms; one that has to erase a 4 KB sector takes typically tens of ms, rarely more (flash datasheets allow
+  a few hundred ms per sector erase). If it ever exceeds that, EdgeTX cycles its baud rates and re-locks within ~10 s
+  (`test/test_edgetx_timing`); no wrong time results. Each write's duration is logged on USB
   (`[link] flash write: N ms`) and the longest is in `STATUS` (`flash`), so you can measure it on the bench.
 - **Silent during the portal**: requests get `ER PORTAL` and nothing else happens. The portal ends in a restart.
 - **The boot.** UART0 is started early in `setup()`, so its TX pin idles high from then on; replies only start once
@@ -536,10 +536,10 @@ request confirms it anyway).
   right after a sentence pair is queued (as in §5): a typical erase (~45 ms) and program (~10 ms) fit in the gap; a
   rare slow erase (datasheets allow a few hundred ms) can make EdgeTX re-lock its GPS port (~10 s), with no wrong
   time. Wi-Fi stays off for the whole session (`UBEGIN` needs it off; no sync or scan can start).
-- **Time**: two, then one 156-byte chunk per ~50 ms `run()` (the conservative FIFO estimate), and per sector the
-  NMEA wait (0–120 ms, ~50 ms on average) plus the flash write: ~4.1 KB/s, **~4 minutes** for a ~935 KB image (the
-  Lua tests' model of the radio and the ESP32: 235 s; 🟡 not measured; slower if the radio's GUI loop runs slower).
-  Over a USB-UART adapter `tools/lua_link.py` has no 511-byte FIFO in the way.
+- **Time**: two, then one 156-byte chunk per ~50 ms `run()` (the conservative FIFO estimate), and per sector the NMEA
+  wait (at most ~100 ms (120 ms timeout), ~50 ms on average) plus the flash write: ~4.1 KB/s, **~4 minutes** for a
+  ~935 KB image (the Lua tests' model of the radio and the ESP32: 235 s; 🟡 not measured; slower if the radio's GUI
+  loop runs slower). Over a USB-UART adapter `tools/lua_link.py` has no 511-byte FIFO in the way.
 
 ### 7.6 Why not faster
 
