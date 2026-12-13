@@ -48,6 +48,9 @@
 --    at most once a minute and only beyond 20 s (rtc.cpp:450-491): the Test watches for that.
 --    getTxGPS() is not used: this firmware's GGA always says fix 0, and EdgeTX takes fix and
 --    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without a GPS.
+--    It only tells whether the radio has GPS mode at all: it returns nil without INTERNAL_GPS
+--    (api_general.cpp:1464-1483). There a LUA port with no GPS port may be a one-connector GPS
+--    route user who switched the port to LUA for the tool, so the LUA-only texts say so.
 --  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
 --    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
 --    editing ends with a changed text, and gets it with trailing spaces trimmed
@@ -1108,10 +1111,17 @@ local function test_text(block)
 end
 local function test_busy() return S.test ~= nil and S.test.busy() end
 
+-- true where EdgeTX has a GPS mode (getTxGPS() is nil without INTERNAL_GPS: see the header)
+local function has_gps_mode()
+  return getTxGPS ~= nil and getTxGPS() ~= nil
+end
+
 local function wires_text()
   local p = S.ports or {}
   if S.test and S.test.link then
-    return "LUA-only route: tsync (a Global Function) sets the clock; it is paused while this tool is open."
+    local t = "LUA-only route: tsync (a Global Function) sets the clock; it is paused while this tool is open."
+    if has_gps_mode() then t = t .. " " .. string.format(stm.TEXT.gps_route, port_text("lua")) end
+    return t
   end
   return "The link (" .. (p.lua or "LUA port") .. ") and the GPS stream (" .. (p.gps or "GPS port") ..
     ") are separate wires: the ESP32 keeps sending NMEA to the radio during this test."
@@ -1152,7 +1162,7 @@ local function enter_howto()
   local slot, free = date_sensor()
   S.howto_free = (not slot and model.setSensor) and free or nil
   S.howto = stm.howto({ yml = yml, lua_port = serialGetLuaPort, get_power = serialGetPower,
-    sensor = slot or false, can_create = S.howto_free ~= nil })
+    sensor = slot or false, can_create = S.howto_free ~= nil, gps_mode = has_gps_mode() })
 end
 
 -- EdgeTX 3.0: create tsync's Date sensor in the current model (model.setSensor, api_model.cpp).

@@ -57,7 +57,11 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   its once-a-minute window is used up the tool says so: try again a minute later. The Test page warns, and *What to
   check* marks: *Adjust RTC*, a Global Function running `tsync` (from the saved settings' `customFn`: switch ON,
   enabled), and the *Date* sensor in the current model (`model.getSensor`). On EdgeTX 3.0 (`model.setSensor`) *What
-  to check* has a **Create the Date sensor** button; on 2.12 it says how to discover or add it.
+  to check* has a **Create the Date sensor** button; on 2.12 it says how to discover or add it. `tsync` asks with
+  `TIME`, which v0.1.0 lacks: with such a firmware the Test page says to update it instead of promising a
+  correction. On a radio that also has GPS mode (`getTxGPS()` is not nil there), a LUA port without a GPS port may
+  just be a one-connector GPS port route switched to LUA for the tool: both pages then add that on that route you
+  switch the port back to GPS afterwards and need neither `tsync` nor the sensor.
 - **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have *Up*,
   *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
   Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
@@ -90,7 +94,8 @@ widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet ru
   **Forget** (asks first), **Back**.
 - **Setup portal**: opens the phone setup portal (asks first).
 - **Setup check**: what the [LUA-only route](lua-only-route.md) needs: a port in LUA mode, *Adjust RTC*, the Global
-  Function running `tsync`, the *Date* sensor in this model (*ENTER* creates it on EdgeTX 3.0).
+  Function running `tsync` (and the radio's Global Functions not turned off), the *Date* sensor in this model
+  (*ENTER* creates it on EdgeTX 3.0).
 
 It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out: `ENABLE_LUA_POPUP_INPUT` is
 never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone [setup portal](wifi-setup.md). It has
@@ -112,7 +117,8 @@ LUA-only route's background script pauses.
 The monochrome tool asks for them: `RXWIN 24` before its first request and again after any timeout (the ESP32 may
 have restarted meanwhile), then it puts each longer reply together from 24-byte pieces with `+<offset>`
 ([lua-link.md §3.1](lua-link.md)). It empties the port before each request. A firmware without `RXWIN` answers
-`ER UNKNOWN`: the tool asks you to update the firmware (*Test clock* still works: `TIME` replies are short).
+`ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
+so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.
 
 ## Updating the firmware from the radio
 

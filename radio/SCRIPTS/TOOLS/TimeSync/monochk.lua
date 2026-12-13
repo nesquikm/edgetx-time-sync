@@ -20,7 +20,8 @@ local function settings()
       blk = k
       if k == "timezone" then r.h = T.int(v)
       elseif k == "timezoneMinutes" then r.m = T.int(v)
-      elseif k == "adjustRTC" then r.adj = v end
+      elseif k == "adjustRTC" then r.adj = v
+      elseif k == "radioGFDisabled" then r.gfoff = v end
     elseif v == "" then
       ent = k
       if blk == "customFn" then r[#r + 1] = {} end
@@ -39,9 +40,11 @@ local function settings()
   io.close(f)
   line(buf)
   r.tz = (r.h or 0) * 3600 + (r.m or 0) * 900
+  local best = 0 -- the best tsync entry: on with switch ON (3), on (2), disabled (1)
   for _, e in ipairs(r) do
     local on = e.func == "PLAY_SCRIPT" and match(e.def or "", "^tsync,([01])")
-    if on then r.gf = { on = on == "1", sw = e.swtch } end
+    local rank = on and (on == "0" and 1 or e.swtch == "ON" and 3 or 2) or 0
+    if rank > best then best, r.gf = rank, { on = on == "1", sw = e.swtch } end
   end
   return r
 end
@@ -73,7 +76,8 @@ function setup.lines(o)
     item(c.lua == "AUX1" or c.lua == "AUX2", "LUA port: " .. (c.lua or "none"), "SYS > Hardware: AUX = LUA")
     item(c.adj == "1", "Adjust RTC", "Radio setup: Adjust RTC ON")
     local g = c.gf
-    item(g and g.on and g.sw == "ON", "Global Function tsync",
+    item(c.gfoff ~= "1" and g and g.on and g.sw == "ON", "Global Function tsync", c.gfoff == "1" and
+      "the radio's Global Functions are off: turn them on" or
       g and (g.on and ("its switch is " .. tostring(g.sw) .. ": set ON") or "enable it")
       or "SYS > Global Functions: ON, Lua Script, tsync")
   end

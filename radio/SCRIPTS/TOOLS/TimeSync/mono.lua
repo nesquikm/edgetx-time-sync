@@ -170,7 +170,8 @@ end
 local ERR = { TIMEOUT = "No answer from the ESP32: check the LUA port and wiring (Setup check).",
   BADREPLY = "Garbled reply: check the wiring.", PORTAL = "The setup portal is open: the ESP32 " ..
   "answers again after it restarts.", BUSY = "Wi-Fi is busy (a sync or scan): try again soon.",
-  NONETS = "No network saved: add one in the setup portal." }
+  NONETS = "No network saved: add one in the setup portal.",
+  UNKNOWN = "The ESP32 firmware doesn't know this command (v0.1.0 has no TIME): update it over USB." }
 
 local T = { request = request, int = int, wrap = wrap, COLS = COLS,
   idle = function() return cur == nil end, oldfw = function() return oldfw end,

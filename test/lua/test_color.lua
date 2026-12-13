@@ -459,6 +459,8 @@ local function new_world(opts)
     getRtcTime = (opts.rtc and not opts.no_rtc_fn) and radio_secs or nil,
     serialGetPower = opts.power,
     serialGetLuaPort = opts.lua_port,
+    -- always there in 2.12.6; nil without INTERNAL_GPS (api_general.cpp:1464-1483); nil = no GPS mode
+    getTxGPS = function() if opts.gps_mode then return { fix = false, numsat = 0 } end end,
     model = W.model,
     UNIT_DATETIME = 39,
     setTelemetryValue = function(id, sub, inst, v, unit, prec, name)
@@ -1477,7 +1479,7 @@ local function test_world(o)
   o = o or {}
   local Tw = new_world({ rtc = o.rtc or (1765000000 + 3600), yml = o.yml, power = o.power, lua_port = o.lua_port,
     no_rtc_fn = o.no_rtc_fn, no_selftest = o.no_selftest, files = o.files, sensors = o.sensors,
-    set_sensor = o.set_sensor, adjust_rtc = o.adjust_rtc })
+    set_sensor = o.set_sensor, adjust_rtc = o.adjust_rtc, gps_mode = o.gps_mode })
   local E = Tw.esp
   E.utc_live = true
   for k, v in pairs(o.esp or {}) do E[k] = v end
@@ -1843,6 +1845,7 @@ do -- LUA only, all set up: the Test page reads TIME, says what tsync will do, s
   check(has(s, "Difference: -3 min 05 s") and has(s, ST.TEXT.corrects_link), "LUA only: the verdict")
   check(not has(s, "GPS (") and not has(s, "Watching") and not has(s, "GPS stream"), "LUA only: no GPS port asked or watched")
   check(has(s, "LUA-only route: tsync"), "LUA only: the route said")
+  check(not has(s, "GPS port route on one connector"), "LUA only, no GPS mode: no GPS-route note")
   local n = #Tw.esp.log
   Tw.press("Set the clock now")
   check(wait_for(Tw, ST.TEXT.pushed), "LUA only: EdgeTX set its clock: " .. Tw.screen_text())
@@ -1875,6 +1878,28 @@ do -- LUA only, nothing set up: the warnings, the checklist, and the push refuse
   check(has(h, BAD .. " 5. This model: a Date sensor") and has(h, "Discover new sensors"), "LUA only 2.12: discovery")
   check(not has(h, "Create the Date sensor"), "LUA only 2.12: no create button")
   check(not has(h, "Port power is OFF"), "LUA only: no false power alarm")
+  count("ports")
+end
+
+do -- a radio with GPS mode (the TX16S MK3) and its one connector switched to LUA for the tool: the
+  -- LUA-only texts say how the GPS port route differs
+  local Tw = test_world({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), script = SUCCESS, rtc = 1765000000 + 3600 - 185,
+    gps_mode = true })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.can_push), "GPS mode, LUA port: done")
+  check(has(Tw.screen_text(), string.format(ST.TEXT.gps_route, "AUX1")), "GPS mode, LUA port: the GPS route's way out: " ..
+    Tw.screen_text())
+  local h = howto_text({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), gps_mode = true })
+  check(has(h, "GPS port route on one connector? Set AUX1 back to GPS"), "GPS mode, LUA port: What to check says it")
+  count("ports")
+end
+
+do -- a firmware without TIME (v0.1.0): tsync can't work, the Test page says to update
+  local Tw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA", 1) .. GF_YML, script = SUCCESS,
+    rtc = 1765000000 + 3600 - 185, sensors = DATE, esp = { notime = true } })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.no_time_link), "no TIME: update said: " .. Tw.screen_text())
+  check(not has(Tw.screen_text(), "Set the clock now"), "no TIME: nothing to push with")
   count("ports")
 end
 

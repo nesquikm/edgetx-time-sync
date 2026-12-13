@@ -112,6 +112,11 @@ local T = {
   corrects_link = "EdgeTX corrects this when tsync (the Global Function) next sends the time: about " ..
     "once a minute, while no tool runs.",
   fine_link = "Fine: EdgeTX leaves it alone (it only corrects more than 20 s).",
+  no_time_link = "This ESP32 firmware has no TIME command, which tsync needs: EdgeTX never gets the time " ..
+    "until you update it (Update firmware; v0.1.0 lacks it).",
+  -- a radio that also has GPS mode (getTxGPS() not nil): the port may be in LUA mode only for the tool
+  gps_route = "Using the GPS port route on one connector instead? Then set %s back to GPS after this " ..
+    "tool: EdgeTX takes the time from it, and tsync and the Date sensor aren't needed.",
   can_push = "Or set it now (below).",
   pushing = "Sending the ESP32's time to EdgeTX...",
   pushed = "EdgeTX set its clock: the Date sensor, Adjust RTC and the time zone work.",
@@ -469,7 +474,9 @@ function M.delta_lines(c, yml)
   t[#t + 1] = format(T.esp_utc, L.fmt_utc(c.esp_utc))
   if c.delta then
     t[#t + 1] = format(T.delta, M.fmt_delta(c.delta), M.ERROR_S)
-    if c.link then
+    if c.link and c.no_time then
+      t[#t + 1] = T.no_time_link
+    elseif c.link then
       t[#t + 1] = M.verdict(c.delta) == "fine" and T.fine_link or T.corrects_link
     else
       t[#t + 1] = M.say(M.verdict(c.delta), M.roles(yml).gps)
@@ -599,7 +606,7 @@ function M.new_test(o)
     if (res.synced or (num(res.utc) > 0 and "1")) ~= "1" or num(res.utc) <= 0 then return nil end
     local tz = t.yml and t.yml.ok and t.yml.tz or nil
     local c = M.compare(o.clock(), tz, num(res.utc))
-    c.link = t.link
+    c.link, c.no_time = t.link, t.no_time
     return c
   end
 
@@ -853,7 +860,8 @@ end
 -- The ESP32 is assumed to take its power from the GPS port; in the LUA-only route (plan clock
 -- "link") from the LUA port, and the list is that route's: Adjust RTC, the Global Function, the
 -- Date sensor (info.sensor: find_sensor's slot, false when the model has none, nil unknown;
--- info.can_create: model.setSensor exists, EdgeTX 3.0).
+-- info.can_create: model.setSensor exists, EdgeTX 3.0; info.gps_mode: the radio also has GPS mode, so
+-- the port may be in LUA mode only while the tool is used: the GPS port route on one connector).
 -- -> list of { mark = "ok" | "bad" | "unknown" | nil, text = ... }
 
 local CANT = "can't check from here"
@@ -879,9 +887,10 @@ function M.howto(info)
     if not have then line("Can't read " .. M.YML .. ": " .. tostring(yml and yml.why or "not read") .. ".") end
     return out
   end
-  local function firmware(n)
+  local function firmware(n, link)
     line(n .. ". Firmware: an NMEA build (the *_crsf and NOLINK builds have no link);")
     line("   the board runs (the SuperMini's LED blips every 3 s).")
+    if link then line("   tsync asks with TIME: a firmware newer than v0.1.0 (Test says if not).") end
     line(n + 1 .. ". 115200 baud 8N1: EdgeTX's default for a LUA port (nothing to set).")
     line(n + 2 .. ". Still nothing? README \"Bench test before installing\" checks the")
     line("   link from a computer: tools/lua_link.py hello")
@@ -890,6 +899,10 @@ function M.howto(info)
   if p.clock == "link" then -- the LUA-only route (docs/lua-only-route.md)
     line("1. SYS > Hardware > Serial port: " .. lua .. " = LUA", "ok")
     line("   No port is GPS: the LUA-only route (tsync.lua sets the clock).")
+    if info.gps_mode then -- this radio also has GPS mode: maybe a one-connector GPS route
+      line("   GPS port route on one connector? Set " .. lua .. " back to GPS after this")
+      line("   tool; EdgeTX then reads the time there, and 4 and 5 don't apply.")
+    end
     local pw
     if info.get_power then pw = info.get_power(PORT_NR[lua])
     elseif have and (yml.ports[lua] or {}).power == 1 then pw = true end
@@ -916,7 +929,7 @@ function M.howto(info)
     line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
     line("   " .. lua .. " TX -> 1 kOhm -> ESP32 RX (GPIO20, XIAO D7)")
     line("   GND to GND; " .. lua .. "'s 5V to the ESP32's 5V (4.75-5.25 V only).")
-    firmware(7)
+    firmware(7, true)
     return footer()
   end
   -- 1. the LUA port

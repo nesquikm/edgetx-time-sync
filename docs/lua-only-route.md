@@ -36,8 +36,9 @@ The same code exists at v2.11.9 (`lua/api_general.cpp:1999-2019`, `telemetry/tel
   except the iFlight Commando 8 (`targets/taranis/CMakeLists.txt:379` ✅).
 - The ESP32 wired to that port with the [one-connector wiring](install.md#3-the-wiring): GND, power, and both signal
   wires. This route needs both directions.
-- An NMEA build of the firmware (`xiao_esp32c3` or `supermini_esp32c3`, [firmware.md](firmware.md)). The CRSF builds
-  have no Lua link.
+- An NMEA build of the firmware (`xiao_esp32c3` or `supermini_esp32c3`, [firmware.md](firmware.md)) **newer than
+  v0.1.0**: the script asks with the `TIME` command, which v0.1.0 lacks (it answers `ER UNKNOWN`, and the clock is
+  never set; the radio tool's Test page says so). The CRSF builds have no Lua link.
 - The script on the SD card: `/SCRIPTS/FUNCTIONS/tsync.lua`, in every release's `TimeSync-lua-<version>.zip`
   ([radio-tools.md](radio-tools.md#install-the-scripts)). It is small (about 3 KB of Lua heap once compiled) and runs
   on monochrome radios too.

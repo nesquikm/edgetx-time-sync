@@ -1039,6 +1039,14 @@ do
     has(s, "-> 1 kOhm -> AUX2 RX") and has(s, "AUX2's 5V to the ESP32's 5V"), "howto LUA only: one connector, power from AUX2")
   check(has(s, "4. SYS > Global Functions: switch ON, Lua Script, tsync.") and has(s, "none found"), "howto LUA only: the GF")
   short_lines(ST.howto({ yml = lua_only }), "LUA only")
+  check(not has(s, "GPS port route on one connector"), "howto LUA only, no GPS mode: no GPS-route note")
+  check(has(s, "tsync asks with TIME: a firmware newer than v0.1.0"), "howto LUA only: the TIME firmware said")
+  -- a radio that also has GPS mode: the port may be in LUA mode only for the tool (GPS route, one connector)
+  m, s = marks(ST.howto({ yml = lua_only, gps_mode = true }))
+  eq(table.concat(m, ","), "ok,unknown,unknown,bad,unknown", "howto LUA only, GPS mode: the same marks")
+  check(has(s, "GPS port route on one connector? Set AUX2 back to GPS") and has(s, "4 and 5 don't apply"),
+    "howto LUA only, GPS mode: the GPS route's way out said")
+  short_lines(ST.howto({ yml = lua_only, gps_mode = true }), "LUA only, GPS mode")
   local all_set = read(yml({ adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = GF_OK }))
   m, s = marks(ST.howto({ yml = all_set, sensor = 4 }))
   eq(table.concat(m, ","), "ok,ok,ok,ok,ok", "howto LUA only: all set")
@@ -1259,7 +1267,8 @@ do -- the Test run in the LUA-only route: TIME, no GPS watch, set the clock now
   check(not t.push(), "link run: fine: push refused")
   -- a firmware without TIME: STATUS, no push (it needs TIME's fresh value)
   Wd, t = link_world({ notime = true })
-  check(has(t.text("clock"), T.corrects_link) and not t.can_push, "link run: no TIME: STATUS, nothing offered")
+  check(has(t.text("clock"), T.no_time_link) and not has(t.text("clock"), T.corrects_link) and not t.can_push,
+    "link run: no TIME: STATUS, nothing offered, and tsync can't work: update said")
   -- the skipped minutes: 23:59 UTC
   Wd = world({ utc0 = 1765065545, radio0 = 1765065545 + 3600 - 100 })
   success_script(Wd.E)

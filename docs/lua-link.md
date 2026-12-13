@@ -489,7 +489,10 @@ role from the radio's settings (below) and names the real ports; it assumes neit
   now** (shown when the clock is more than 20 s off and the firmware has `TIME`): a fresh `TIME`, then the two
   values `tsync.lua` sends, on the same *Date* sensor (id `0x5453`, subId 0, instance 1; date then time,
   `UNIT_DATETIME`), skipped in the minutes EdgeTX skips; 1.5 s later another `TIME` and the page says whether EdgeTX
-  took it (|Δ| ≤ 3 s). Pushing from the tool is safe: the background script is paused, so nothing else uses
+  took it (|Δ| ≤ 3 s). With a firmware without `TIME` (v0.1.0) it says that `tsync.lua` can't work until the
+  firmware is updated, instead of the verdict. On a radio that has GPS mode (`getTxGPS()` returns a table; nil
+  without `INTERNAL_GPS`, `lua/api_general.cpp:1464-1483` @v2.12.6 ✅) the page and *What to check* add that a
+  one-connector GPS port route user switches the port back to GPS and needs neither the script nor the sensor. Pushing from the tool is safe: the background script is paused, so nothing else uses
   EdgeTX's once-a-minute window meanwhile, and EdgeTX's own rules still decide; a push that lands while the window is
   closed is ignored and the page says to try again in a minute. The warnings: *Adjust RTC* off; no Global Function
   running `tsync` (from `radio.yml`'s `customFn`: `func: PLAY_SCRIPT`, `def: "tsync,<enabled>,<repeat>"`, switch
@@ -553,7 +556,7 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
   sensor must exist), and a check 1.5 s later, as on the colour tool.
 - **Setup check**: from `radio.yml` (a small reader of its own: top-level keys, `serialPort`'s modes and
   `customFn`'s entries) and the model: a port in LUA mode, *Adjust RTC*, the Global Function running `tsync` (switch
-  `ON`, enabled), the *Date* sensor (*ENTER* creates it with `model.setSensor` on EdgeTX 3.0). Nothing is sent.
+  `ON`, enabled; any enabled entry counts; not with `radioGFDisabled: 1`), the *Date* sensor (*ENTER* creates it with `model.setSensor` on EdgeTX 3.0). Nothing is sent.
 - **No text entry** (`popupInput` is compiled out) and **no firmware update** (USB only): add networks in the setup
   portal.
 

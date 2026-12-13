@@ -363,6 +363,7 @@ local function yml(o)
   if o.tz ~= false then t[#t + 1] = "timezone: " .. (o.tz or 2) end
   if o.tzm then t[#t + 1] = "timezoneMinutes: " .. o.tzm end
   t[#t + 1] = "adjustRTC: " .. (o.adj or 1)
+  if o.gfoff then t[#t + 1] = "radioGFDisabled: " .. o.gfoff end
   t[#t + 1] = "serialPort: "
   t[#t + 1] = "   AUX1: "
   t[#t + 1] = "      mode: " .. (o.aux1 or "LUA")
@@ -373,6 +374,12 @@ local function yml(o)
     t[#t + 1] = "      swtch: \"" .. (o.sw or "ON") .. "\""
     t[#t + 1] = "      func: " .. (o.func or "PLAY_SCRIPT")
     t[#t + 1] = "      def: \"" .. (o.def or "tsync,1,On") .. "\""
+    if o.extra then -- a second tsync entry after the first
+      t[#t + 1] = "   1: "
+      t[#t + 1] = "      swtch: \"ON\""
+      t[#t + 1] = "      func: PLAY_SCRIPT"
+      t[#t + 1] = "      def: \"" .. o.extra .. "\""
+    end
   end
   t[#t + 1] = "antennaMode: INTERNAL"
   return table.concat(t, "\r\n") .. "\r\n"
@@ -495,9 +502,14 @@ do -- a firmware without pacing: RXWIN answered ER UNKNOWN; whole replies overfl
   W.tick(100)
   check(W.lost > 0, "old firmware: the long replies overflowed the ring")
   check(has(W.text(), "Garbled reply") or has(W.text(), "No answer"), "old firmware: the overflow said: " .. W.text())
-  -- TIME needs no pacing: the Test page works
+  -- TIME needs no pacing: the Test page works with a firmware that has TIME
   W.open(2)
   check(W.wait("ESP32 UTC"), "old firmware: Test clock still works")
+  -- but RXWIN and TIME came in the same firmware: v0.1.0 has neither, and the Test clock says so
+  W.E.force = { TIME = "UNKNOWN" }
+  W.menu() W.open(2)
+  check(W.wait("update it over USB"), "v0.1.0: Test clock asks for a firmware update: " .. W.text())
+  check(not has(W.text(), "error UNKNOWN"), "v0.1.0: not a bare error code")
   count("old firmware")
 end
 
@@ -729,6 +741,10 @@ local SETUPS = {
   { o = { def = "other,1,On" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
   { o = { func = "PLAY_TRACK", def = "tsync,1,1x" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
   { o = { aux1 = "GPS" }, sensor = false, want = { lua = false, adj = true, gf = true, sensor = false } },
+  -- every radio Global Function off (radioGFDisabled), and a working entry followed by a disabled one
+  { o = { gfoff = 1 }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true }, says = "are off" },
+  { o = { extra = "tsync,0,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
+  { o = { def = "tsync,0,On", extra = "tsync,1,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
 }
 
 for k, c in ipairs(SETUPS) do
@@ -743,6 +759,7 @@ for k, c in ipairs(SETUPS) do
   eq(mark("Adjust RTC"), c.want.adj and "ok" or "!!", "setup " .. k .. ": Adjust RTC")
   eq(mark("Global Function tsync"), c.want.gf and "ok" or "!!", "setup " .. k .. ": GF")
   eq(mark("Date sensor"), c.want.sensor and "ok" or "!!", "setup " .. k .. ": sensor")
+  if c.says then check(has(s, c.says), "setup " .. k .. ": says " .. c.says .. ": " .. s) end
   -- the colour tool decides the same from the same file
   local F = C.new_fs({ ["/RADIO/radio.yml"] = yml(c.o) })
   local r = ST.read_settings(F.fs)

@@ -122,7 +122,7 @@ local BASE = { "assert", "collectgarbage", "error", "getmetatable", "ipairs", "n
 --   serialGetLuaPort: EdgeTX 3.0 only
 --   getRtcTime: only where RTCLOCK is defined (it is on the TX16S MK3)
 --   lvgl: colour radios only (lua/CMakeLists.txt:45-49); nil on a B&W radio
-C.OPTIONAL = { serialGetPower = true, serialGetLuaPort = true, getRtcTime = true, lvgl = true }
+C.OPTIONAL = { serialGetPower = true, serialGetLuaPort = true, getRtcTime = true, lvgl = true, getTxGPS = true }
 
 -- A fresh global table: standard library + extra, and an error for any other global read or
 -- any global write.
