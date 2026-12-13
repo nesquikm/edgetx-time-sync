@@ -296,7 +296,8 @@ std::string unescape(const std::string& s) {
 
 // Every record kind the vectors' header defines; each test below consumes
 // some, and test_vectors_every_kind_used checks that none is left out.
-const char* const kKinds[] = {"crc", "hex", "badhex", "int", "badint", "frame", "reject", "x", "decode", "baddecode"};
+const char* const kKinds[] = {"crc",    "hex",    "badhex", "int",       "badint", "frame",
+                              "reject", "x",      "decode", "baddecode", "resend"};
 std::set<std::string> g_kindsUsed;
 
 bool knownKind(const std::string& k) {
@@ -487,7 +488,8 @@ static void test_vectors_exchanges() {
 // The reply shapes of docs/lua-link.md §4, as the clients check them: a
 // reply line (with its LF) to cmd that a client accepts. Each shape is a
 // list of field forms: i = integer, n = integer >= 0, f = flag, t = text,
-// a = any field, or a literal word list "W:A|B|C".
+// a = any field, or a literal word list "W:A|B|C". Only utc, last and rssi
+// are signed (§2).
 static bool fieldFits(const std::string& form, const std::string& v) {
   if (form == "i") {
     int32_t x = 0;
@@ -510,17 +512,17 @@ static bool fieldFits(const std::string& form, const std::string& v) {
 
 static bool replyFits(const std::string& cmd, const std::string& line) {
   static const std::map<std::string, std::vector<std::vector<std::string>>> kShapes = {
-      {"HELLO", {{"i", "a", "W:XIAO|SUPERMINI|OTHER", "i"}}},
+      {"HELLO", {{"n", "a", "W:XIAO|SUPERMINI|OTHER", "n"}}},
       {"STATUS",
        {{"f", "i", "i", "W:IDLE|CONNECT|NTP|DONE|GAVEUP|NONETS", "W:OFF|SYNC|SCAN", "W:COMPILED|SET|OPEN|LOCKED",
-         "W:S|P|-", "i", "t", "a", "i", "f"}}},
-      {"NET", {{"i", "i", "W:S|P", "i", "f", "f", "t"}}},
+         "W:S|P|-", "i", "t", "a", "n", "f"}}},
+      {"NET", {{"n", "n", "W:S|P", "n", "f", "f", "t"}}},
       {"SCAN", {{"W:RUN"}}},
-      {"SCANR", {{"W:RUN"}, {"i"}, {"i", "i", "i", "f", "t"}}},
-      {"ADD", {{"W:ADDED|UPDATED|SAME", "i"}}},
+      {"SCANR", {{"W:RUN"}, {"n"}, {"n", "n", "i", "f", "t"}}},
+      {"ADD", {{"W:ADDED|UPDATED|SAME", "n"}}},
       {"FORGET", {{}}},
-      {"UP", {{"i"}}},
-      {"DOWN", {{"i"}}},
+      {"UP", {{"n"}}},
+      {"DOWN", {{"n"}}},
       {"SYNC", {{"W:STARTED|RUNNING"}}},
       {"DIAG",
        {{"n", "W:-|RUN|OK|FAIL", "n", "n", "n", "n", "n", "i", "t", "W:-|RADIO|NONE|JOIN|NTP|WINDOW",
@@ -529,7 +531,8 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       {"PPWCLR", {{}}},
       {"WIPE", {{}}},
       {"PORTAL", {{}}},
-      {"UINFO", {{"a", "W:XIAO|SUPERMINI|OTHER", "W:NMEA|CRSF", "n", "W:NEW|RB|-", "W:IDLE|RECV|READY"}}},
+      // variant: only an NMEA build runs the link (config.h refuses CRSF + link)
+      {"UINFO", {{"a", "W:XIAO|SUPERMINI|OTHER", "W:NMEA", "n", "W:NEW|RB|-", "W:IDLE|RECV|READY"}}},
       {"UBEGIN", {{"n", "n"}}},
       {"UDATA", {{"n"}}},
       {"UEND", {{}}},
@@ -546,6 +549,10 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
     if (fields.empty() || fields.size() > 2) return false;
     for (char c : fields[0]) {
       if (c < 'A' || c > 'Z') return false;
+    }
+    // ER GAP <next>, ER SIZE <max>, ER VERSION <v>: the number, >= 0 (§2)
+    if (fields[0] == "GAP" || fields[0] == "SIZE" || fields[0] == "VERSION") {
+      return fields.size() == 2 && fieldFits("n", fields[1]);
     }
     return true;
   }
@@ -590,6 +597,41 @@ static void test_vectors_exchange_replies_fit() {
     const std::string cmd = p == Parse::Ok ? std::string(f.word, f.wordLen) : "";
     TEST_ASSERT_TRUE_MESSAGE(replyFits(cmd, reply), reply.c_str());
   }
+}
+
+// The resend records are client behaviour (§3); the ESP32's side: each
+// request is one it parses, and every reply listed is one it may send for
+// that command (and fits a client's shape for it).
+static void test_vectors_resend_replies_fit() {
+  int n = 0;
+  for (const auto& r : records("resend")) {
+    char head[16];
+    snprintf(head, sizeof head, "TS1 %04X ", 0x0100);
+    const std::string body = head + r[1];
+    char tail[8];
+    snprintf(tail, sizeof tail, "*%04X", crc16(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+    const std::string req = body + tail;
+    Frame f;
+    TEST_ASSERT_TRUE_MESSAGE(parseLine(req.data(), req.size(), kMaxRequestLine, kMaxRequestFields, f) == Parse::Ok,
+                             req.c_str());
+    const std::string cmd(f.word, f.wordLen);
+    size_t start = 0;
+    for (;;) {
+      const size_t bar = r[2].find('|', start);
+      const std::string a = r[2].substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+      if (a != "-") {
+        const std::string rb = head + a;
+        char rt[8];
+        snprintf(rt, sizeof rt, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(rb.data()), rb.size()));
+        TEST_ASSERT_TRUE_MESSAGE(replyFits(cmd, rb + rt), (rb + rt).c_str());
+      }
+      if (bar == std::string::npos) break;
+      start = bar + 1;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(r[4].compare(0, 3, "ok=") == 0, r[4].c_str());
+    ++n;
+  }
+  TEST_ASSERT_TRUE(n > 10);
 }
 
 // After every other vectors test: no record kind went unread.
@@ -2128,6 +2170,7 @@ int main(int, char**) {
   RUN_TEST(test_vectors_exchanges);
   RUN_TEST(test_vectors_decode_shapes);
   RUN_TEST(test_vectors_exchange_replies_fit);
+  RUN_TEST(test_vectors_resend_replies_fit);
   RUN_TEST(test_vectors_every_kind_used);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);

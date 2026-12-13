@@ -19,6 +19,15 @@
 #   decode     REPLY  CMD  KV     what a client decodes from REPLY to CMD: "k=v;k=v" (values unescaped, ';' and '='
 #                                 inside values written as \x3B and \x3D); an ER reply is ok=0;err=CODE[;detail=...]
 #   baddecode  REPLY  CMD         a reply a client must refuse for CMD
+#   resend     REQUEST  ANSWERS  DELAYS  RESULT
+#                                 a client's re-sends of one request (spec §3). REQUEST: its command and fields.
+#                                 ANSWERS: what each send of the line gets, '|'-separated: "-" = no reply within 1 s,
+#                                 else the reply's word and fields (with the request's id); sends past the list get no
+#                                 reply. DELAYS: seconds from each send to the next, space-separated ("-": one send
+#                                 only). RESULT: what the client reports, as in decode; ok=0;err=TIMEOUT after 3 tries
+#                                 without a reply; ok=1;already=1 for ER PORTAL to a re-sent PORTAL OPEN and ER NOSESS
+#                                 to a re-sent UAPPLY (the first send worked). The ESP32 tests check that every reply
+#                                 here is one it may send for that command.
 #
 # The fixture for the "x" records (test/test_lua_link builds it):
 #   firmware "1.0.0", board XIAO, 5 portal slots
@@ -290,3 +299,80 @@ baddecode	TS1 0060 OK -1 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15*7F86\n	DIAG
 baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS -15*7FE6\n	DIAG
 baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686f6d65 JOIN PASS 15*A44A\n	DIAG
 baddecode	TS1 0060 OK 2 RUN 2 3 1 2 1 -61 686F6D65 JOIN PASS 15 0*2BF8\n	DIAG
+
+# ---- integer ranges and word sets (spec §2): utc/last/rssi signed, every other integer >= 0;
+# ---- ER GAP/SIZE/VERSION carry a number >= 0; HELLO board and UINFO variant from their lists only
+decode	TS1 0002 OK 1 -2147483000 -2147483648 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*2ECB\n	STATUS	ok=1;synced=1;utc=-2147483000;last=-2147483648;state=DONE;wifi=OFF;ppw=SET;src=S;rssi=-61;ssid=home;ntp=pool.ntp.org;flash=0;pend=0
+decode	TS1 0002 OK 1 2147483647 -1 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*CD91\n	STATUS	ok=1;synced=1;utc=2147483647;last=-1;state=DONE;wifi=OFF;ppw=SET;src=S;rssi=-61;ssid=home;ntp=pool.ntp.org;flash=0;pend=0
+decode	TS1 0052 ER GAP 0*84D6\n	UDATA	ok=0;err=GAP;detail=0
+decode	TS1 0053 ER GAP 7*9B74\n	UEND	ok=0;err=GAP;detail=7
+decode	TS1 0051 ER SIZE 0*4CEE\n	UBEGIN	ok=0;err=SIZE;detail=0
+decode	TS1 0001 OK 1 1.0.0 SUPERMINI 5*3693\n	HELLO	ok=1;proto=1;fw=1.0.0;board=SUPERMINI;maxnets=5
+decode	TS1 0001 OK 1 1.0.0 OTHER 5*3B7A\n	HELLO	ok=1;proto=1;fw=1.0.0;board=OTHER;maxnets=5
+baddecode	TS1 0001 OK 1 1.0.0 PICO 5*034A\n	HELLO
+baddecode	TS1 0001 OK 1 1.0.0 xiao 5*6F54\n	HELLO
+baddecode	TS1 0001 OK -1 1.0.0 XIAO 5*E66F\n	HELLO
+baddecode	TS1 0001 OK 1 1.0.0 XIAO -5*4161\n	HELLO
+baddecode	TS1 0002 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org -1 0*C32A\n	STATUS
+baddecode	TS1 0002 OK 1 2147483648 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*C00A\n	STATUS
+baddecode	TS1 0002 OK 1 1765000000 -2147483649 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*8604\n	STATUS
+baddecode	TS1 0003 OK -1 5 P 0 0 1 686F6D65*B50B\n	NET
+baddecode	TS1 0003 OK 0 -5 P 0 0 1 686F6D65*1E23\n	NET
+baddecode	TS1 0003 OK 0 5 P -1 0 1 686F6D65*9672\n	NET
+baddecode	TS1 000E OK -3*B0E1\n	SCANR
+baddecode	TS1 000D OK 3 -1 -80 1 63616665*21ED\n	SCANR
+baddecode	TS1 000D OK -3 0 -80 1 63616665*EB5D\n	SCANR
+baddecode	TS1 000F OK ADDED -1*8E93\n	ADD
+baddecode	TS1 0018 OK -1*B91B\n	UP
+baddecode	TS1 001F OK -1*0FF2\n	DOWN
+baddecode	TS1 0050 OK 1.1.0 XIAO CRSF 1310720 - IDLE*6C77\n	UINFO
+baddecode	TS1 0050 OK 1.1.0 XIAO NOLINK 1310720 - IDLE*B33D\n	UINFO
+baddecode	TS1 0051 OK -156 5994*8397\n	UBEGIN
+baddecode	TS1 0052 ER GAP -1*5451\n	UDATA
+baddecode	TS1 0052 ER GAP*0443\n	UDATA
+baddecode	TS1 0052 ER GAP 01*217E\n	UDATA
+baddecode	TS1 0053 ER GAP -1*8C18\n	UEND
+baddecode	TS1 0051 ER SIZE -1*3415\n	UBEGIN
+baddecode	TS1 0051 ER SIZE*A19D\n	UBEGIN
+baddecode	TS1 0038 ER VERSION -1*5F35\n	HELLO
+baddecode	TS1 0038 ER VERSION*083E\n	HELLO
+
+# ---- re-sends (spec §3): timeouts and ER CRC/FORMAT are tries (3), ER RATE/WAIT wait and re-send (5 times)
+resend	HELLO	-|OK 1 1.0.0 XIAO 5	1	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
+resend	HELLO	-|-|-	1 1	ok=0;err=TIMEOUT
+resend	HELLO	ER CRC|OK 1 1.0.0 XIAO 5	0	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
+resend	HELLO	ER FORMAT|OK 1 1.0.0 XIAO 5	0	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
+resend	HELLO	ER CRC|ER FORMAT|ER CRC	0 0	ok=0;err=CRC
+resend	HELLO	ER FORMAT|ER FORMAT|ER FORMAT	0 0	ok=0;err=FORMAT
+resend	HELLO	-|ER FORMAT|-	1 0	ok=0;err=TIMEOUT
+resend	HELLO	-|-|ER FORMAT	1 1	ok=0;err=FORMAT
+resend	FORGET 1 63616665	ER WAIT|ER RATE|OK	0.5 1	ok=1
+resend	HELLO	ER RATE|ER RATE|ER RATE|ER RATE|ER RATE|ER RATE	1 1 1 1 1	ok=0;err=RATE
+resend	HELLO	ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT	0.5 0.5 0.5 0.5 0.5	ok=0;err=WAIT
+resend	PPWCLR	-|ER WAIT|-|-	1 0.5 1	ok=0;err=TIMEOUT
+resend	HELLO	ER RATE|ER CRC|ER CRC|ER CRC	1 0 0	ok=0;err=CRC
+resend	HELLO	ER RATE|-|-|OK 1 1.0.0 XIAO 5	1 1 1	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
+resend	HELLO	ER BUSY	-	ok=0;err=BUSY
+resend	HELLO	ER VERSION 1	-	ok=0;err=VERSION;detail=1
+resend	PORTAL OPEN	OK	-	ok=1
+resend	PORTAL OPEN	ER PORTAL	-	ok=0;err=PORTAL
+resend	PORTAL OPEN	-|ER PORTAL	1	ok=1;already=1
+resend	PORTAL OPEN	ER CRC|ER PORTAL	0	ok=1;already=1
+resend	PORTAL OPEN	ER FORMAT|ER PORTAL	0	ok=1;already=1
+resend	PORTAL OPEN	ER FORMAT|ER FORMAT|ER PORTAL	0 0	ok=1;already=1
+resend	PORTAL OPEN	ER RATE|ER PORTAL	1	ok=0;err=PORTAL
+resend	PORTAL OPEN	ER WAIT|ER PORTAL	0.5	ok=0;err=PORTAL
+resend	PORTAL OPEN	-|ER RATE|ER PORTAL	1 1	ok=1;already=1
+resend	PORTAL OPEN	-|ER BUSY	1	ok=0;err=BUSY
+resend	UAPPLY	OK	-	ok=1
+resend	UAPPLY	ER NOSESS	-	ok=0;err=NOSESS
+resend	UAPPLY	-|ER NOSESS	1	ok=1;already=1
+resend	UAPPLY	ER CRC|ER NOSESS	0	ok=1;already=1
+resend	UAPPLY	ER FORMAT|ER NOSESS	0	ok=1;already=1
+resend	UAPPLY	ER RATE|ER NOSESS	1	ok=0;err=NOSESS
+resend	UAPPLY	ER WAIT|ER NOSESS	0.5	ok=0;err=NOSESS
+resend	UAPPLY	-|ER PORTAL	1	ok=0;err=PORTAL
+resend	UAPPLY	-|ER STATE	1	ok=0;err=STATE
+resend	STATUS	-|ER PORTAL	1	ok=0;err=PORTAL
+resend	UEND	ER FORMAT|ER NOSESS	0	ok=0;err=NOSESS
+resend	UABORT	-|-|OK	1 1	ok=1

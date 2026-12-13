@@ -138,7 +138,7 @@ for _, r in ipairs(recs) do
       check(fr == nil, where .. " only malformed requests go unanswered")
       count("x no reply")
     end
-  else
+  elseif r.kind ~= "resend" then -- resend: with the client, below
     check(false, where .. ": unknown record kind")
   end
 end
@@ -355,6 +355,58 @@ local function new(t0)
 end
 
 local function idof(line) return tonumber(string.sub(line, 5, 8), 16) end
+
+-- The resend vectors (spec §3): the same records tools/lua_link.py checks. Every send is answered
+-- at once as listed (a missing answer: no reply); the clock moves one tick at a time, and a poll
+-- that sends something is followed by another one at the same tick.
+local function split_bar(s)
+  local t, pos = {}, 1
+  while true do
+    local b = string.find(s, "|", pos, true)
+    t[#t + 1] = string.sub(s, pos, (b or 0) - 1)
+    if not b then return t end
+    pos = b + 1
+  end
+end
+
+for _, r in ipairs(recs) do
+  if r.kind == "resend" then
+    local f, where = r.f, "vectors line " .. r.line .. " (resend " .. r.f[1] .. " / " .. r.f[2] .. ")"
+    local tokens, answers = split_spaces(f[1]), split_bar(f[2])
+    local want = {}
+    if f[3] ~= "-" then
+      for _, d in ipairs(split_spaces(f[3])) do want[#want + 1] = math.tointeger(tonumber(d) * 100) end
+    end
+    local p, c, res, req = new(1000)
+    local cmd = table.remove(tokens, 1)
+    req(cmd, tokens)
+    local answered, sent_at = 0, {}
+    for _ = 1, 2000 do
+      while answered < #p.tx do
+        answered = answered + 1
+        sent_at[answered] = p.now
+        local a = answers[answered]
+        if a and a ~= "-" then p.rx = p.rx .. L.encode_frame(idof(p.tx[answered]), split_spaces(a)) end
+      end
+      if #res > 0 then break end
+      local before = #p.tx
+      c.poll()
+      if #p.tx == before and #res == 0 then p.now = p.now + 1 end
+    end
+    local got = res[1] and res[1].res
+    local wantres = kv_parse(r.raw[4])
+    check(#res == 1 and same_table(got, wantres), where .. ": got " .. show(got) .. " want " .. show(wantres))
+    local gaps = {}
+    for i = 2, #sent_at do gaps[#gaps + 1] = sent_at[i] - sent_at[i - 1] end
+    check(same_list(gaps, want), where .. ": sends " .. table.concat(gaps, " ") .. " ticks apart, want " ..
+      table.concat(want, " "))
+    local same = true
+    for i = 2, #p.tx do if p.tx[i] ~= p.tx[1] then same = false end end
+    check(same, where .. ": the same line every time")
+    count("resend")
+  end
+end
+check((C.counts.resend or 0) > 0, "vectors contain resend")
 
 do -- basic exchange, id from clock
   local p, c, res, req = new(1234)

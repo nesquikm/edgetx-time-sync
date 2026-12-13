@@ -1739,10 +1739,46 @@ def check_record(kind, f):
         except ProtocolError as e:
             return "x %r -> %r: refused: %s" % (req, rep, e)
         return None if pid == rid else "x %r: reply id %s" % (req, pid)
+    if kind == "resend":
+        return check_resend(*[x.decode("latin-1") for x in u])
     raise ValueError("unknown record kind %r" % kind)
 
 
-KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x")
+def check_resend(request, answers, delays, result):
+    """One resend record: Link.call against a port that answers each send as listed."""
+    script = [None if a == "-" else a.split(" ") for a in answers.split("|")]
+    want_delays = [] if delays == "-" else [float(x) for x in delays.split(" ")]
+    sends = []
+    port = None
+
+    def respond(req):
+        sends.append(port.clock())
+        tokens = script[len(sends) - 1] if len(sends) <= len(script) else None
+        return reply_to(req, tokens) if tokens else None
+    port = FakePort(respond)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100)
+    try:
+        got = link.call(request.split(" "))
+    except ErReply as e:
+        got = {"ok": "0", "err": e.err}
+        if e.detail is not None:
+            got["detail"] = e.detail
+    except LinkError:
+        got = {"ok": "0", "err": "TIMEOUT"}
+    what = "resend %s / %s" % (request, answers)
+    if got != _kv(result.encode("latin-1")):
+        return "%s: got %r, want %s" % (what, got, result)
+    if len(set(port.written)) != 1:
+        return "%s: not the same line every time" % what
+    gaps = [b - a for a, b in zip(sends, sends[1:])]
+    # the fake port's idle read moves the clock in 50 ms steps
+    off = [not w - 1e-9 <= g < w + 0.06 for g, w in zip(gaps, want_delays)]
+    if len(gaps) != len(want_delays) or any(off):
+        return "%s: sends %s s apart, want %s" % (what, ["%.2f" % g for g in gaps], delays)
+    return None
+
+
+KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x", "resend")
 
 
 def check_vectors(path=VECTORS):
