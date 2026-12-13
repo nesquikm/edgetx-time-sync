@@ -1348,17 +1348,22 @@ def _after_restart(link, old, new):
 
     Updated: the new version and boot NEW. Rolled back: the old version and boot RB. Anything else
     (also the old firmware answering just before its restart) is polled again until 30 s, then
-    reported as "still runs <fw>: the update didn't take"."""
+    reported as "still runs <fw>: the update didn't take". An ER reply to HELLO or UINFO (ER CRC:
+    the line arrived damaged, so it confirmed nothing) is no answer either: HELLO again a second
+    later, as long as the 30 s last."""
     end = link.clock() + REBOOT_WAIT_S
-    last = None
+    last = er = None
     link.sleep(1.0)               # let the old firmware restart first
     while True:
+        start = link.clock()
         try:
             link.call(["HELLO"], tries_max=1)
-            last = link.call(["UINFO"])
+            last, er = link.call(["UINFO"]), None
         except LinkError:
             pass
-        if last is not None:
+        except ErReply as e:
+            er = e
+        if last is not None and er is None:
             if last["boot"] == "NEW" and last["fw"] == new:
                 return "updated: %s -> %s" % (old, new), 0
             if last["boot"] == "RB" and last["fw"] == old:
@@ -1366,7 +1371,11 @@ def _after_restart(link, old, new):
                         % last["fw"]), 1
         if link.clock() >= end:
             break
-        link.sleep(max(0.0, 1.0 - link.timeout) if last is None else 1.0)
+        link.sleep(max(0.0, start + 1.0 - link.clock()))
+    if er is not None:
+        return ("no usable answer after the restart (%d s; the last: ER %s%s): run `hello` now to confirm the "
+                "new firmware, else the ESP32 rolls back by itself within 5 minutes"
+                % (REBOOT_WAIT_S, er.err, " " + er.detail if er.detail else "")), 1
     if last is None:
         return ("no answer after the restart (%d s): if the new firmware's link doesn't work, the ESP32 "
                 "rolls back by itself within 5 minutes or at its next power cycle" % REBOOT_WAIT_S), 1

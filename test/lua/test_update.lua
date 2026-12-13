@@ -951,6 +951,61 @@ do -- engine-level: UINFO answers that tell "not activated"
   count("transfer: after restart")
 end
 
+do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply that confirmed
+  -- nothing ends the wait before its 30 s
+  local function run(answer)
+    -- answer(word, n) -> reply tokens for the n-th HELLO/UINFO line after UAPPLY, or nil (normal)
+    local now, rx, applied, n, confirmed = 0, "", false, { HELLO = 0, UINFO = 0 }, false
+    local port = { time = function() return now end, read = function()
+      local s = rx rx = "" return s end, write = function(s)
+      local fr = L.parse(s, "request")
+      local w, rep = fr.word, nil
+      if applied and (w == "HELLO" or w == "UINFO") then
+        n[w] = n[w] + 1
+        rep = answer(w, n[w])
+      end
+      if rep then
+        if rep[2] ~= "CRC" and rep[2] ~= "FORMAT" then confirmed = true end
+      elseif w == "UBEGIN" then rep = { "OK", "156", "1" }
+      elseif w == "UDATA" then rep = { "OK", "1" }
+      elseif w == "UEND" then rep = { "OK" }
+      elseif w == "UAPPLY" then rep, applied = { "OK" }, true
+      elseif w == "HELLO" then rep, confirmed = { "OK", "1", "x", "XIAO", "5" }, applied
+      elseif w == "UINFO" then
+        confirmed = confirmed or applied
+        rep = { "OK", confirmed and "2.0.0" or "1.0.0", "XIAO", "NMEA", "1310720", confirmed and "NEW" or "-", "IDLE" }
+      end
+      rx = rx .. L.encode_frame(fr.id, rep)
+    end }
+    local fs = new_fs({ ["/f"] = string.rep("\1", 150) }).fs
+    local t = U.new_transfer({ link = L, port = port, fs = fs, id = 1, old = "1.0.0",
+      file = { path = "/f", size = 150, hash = string.rep("\1", 32), version = "2.0.0" } })
+    local applied_at
+    for _ = 1, 20000 do
+      if not t.busy() then break end
+      if applied and not applied_at then applied_at = now end
+      t.step() now = now + 5
+    end
+    return t.result, confirmed, now - (applied_at or now), n
+  end
+  local crc = { "ER", "CRC" }
+  -- every try of the first UINFO arrives damaged (3 tries): HELLO again, then UINFO again
+  local r, conf, took, n = run(function(w, k) if w == "UINFO" and k <= 3 then return crc end end)
+  eq(r.kind, "updated", "UINFO: ER CRC x3 after the restart, then fine: updated")
+  check(conf, "UINFO: ER CRC x3: confirmed in the end")
+  eq(n.HELLO, 2, "UINFO: ER CRC x3: a second HELLO")
+  -- ER CRC to HELLO and UINFO, many times over
+  r, conf = run(function(w, k) if k <= 7 then return crc end end)
+  eq(r.kind, "updated", "HELLO and UINFO: ER CRC x7 each: updated")
+  -- ER FORMAT to UINFO for ever: 30 s of HELLO/UINFO, then the code shown
+  r, conf, took, n = run(function(w) if w == "UINFO" then return { "ER", "FORMAT" } end end)
+  eq(r.kind, "noanswer", "UINFO: ER FORMAT for ever: no answer")
+  check(has(r.text, "FORMAT"), "UINFO: ER FORMAT for ever: code shown")
+  check(took >= U.REBOOT_WAIT, "UINFO: ER FORMAT for ever: waited the whole 30 s (" .. took .. ")")
+  check(n.HELLO >= 8 and n.HELLO <= 31, "UINFO: ER FORMAT for ever: about a HELLO a second, " .. n.HELLO)
+  count("transfer: after restart")
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- 10. engine details with a scripted port
 

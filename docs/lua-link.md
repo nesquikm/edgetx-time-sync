@@ -496,7 +496,11 @@ UABORT                        -> OK                 (discard, any time)
    30 s) until the ESP32 answers, then `UINFO`: **updated** = the new version and `boot` = `NEW`; **rolled back** =
    `boot` = `RB` and the old version (the new firmware crashed or was reset before it was confirmed; an `RB` from an
    earlier failed update reads the same, and the old firmware runs either way); anything else = the update didn't
-   take (e.g. every `UAPPLY` was lost): the ESP32 still runs what `UINFO` says.
+   take (e.g. every `UAPPLY` was lost): the ESP32 still runs what `UINFO` says. An `ER` reply to that `HELLO` or
+   `UINFO` (e.g. `ER CRC`: the line arrived damaged, so it confirmed nothing) doesn't end the wait: the radio tool
+   goes on with `UINFO` after an `ER` to `HELLO`; after an `ER` to `UINFO` both clients send `HELLO` again a second
+   later (`tools/lua_link.py` after any `ER`), until the 30 s are over. Giving up early would leave a firmware nothing
+   confirmed, which rolls back after 5 minutes.
 6. Cancel = `UABORT`, at any point before `UAPPLY`.
 
 ### 7.4 Trial boot and rollback

@@ -463,15 +463,24 @@ function M.new_transfer(o)
 
   on_hello = function(res)
     hello_busy = false
-    if res.err == "TIMEOUT" then hello_at = now return end
+    if res.err == "TIMEOUT" then hello_at, t.uinfo_err = now, nil return end
     t.phase = "info"
     c.request("UINFO", {}, on_uinfo)
   end
 
+  local function uinfo_failed(err)
+    finish("noanswer", "The ESP32 restarted but didn't answer UINFO (" .. tostring(err) ..
+      "): check its version on the Status page.")
+  end
+
   on_uinfo = function(res)
     if res.ok ~= "1" then
-      finish("noanswer", "The ESP32 restarted but didn't answer UINFO (" .. tostring(res.err) ..
-        "): check its version on the Status page.")
+      -- e.g. ER CRC: the line arrived damaged and confirmed nothing. HELLO again a second later
+      -- while the 30 s last (spec §7.3 rule 5): giving up now could leave the new firmware
+      -- unconfirmed (it rolls back after 5 minutes).
+      if now - t.reboot_t >= M.REBOOT_WAIT then uinfo_failed(res.err) return end
+      t.phase, t.uinfo_err = "reboot", res.err
+      hello_at = now + M.HELLO_EVERY
       return
     end
     t.info = res
@@ -513,6 +522,7 @@ function M.new_transfer(o)
     elseif ph == "reboot" then
       if not hello_busy and now >= hello_at then
         if now - t.reboot_t >= M.REBOOT_WAIT then
+          if t.uinfo_err then uinfo_failed(t.uinfo_err) return end
           finish("noanswer", "No answer after the restart. Keep this tool open: the ESP32 answers " ..
             "once it is up, and if the new firmware's link doesn't work it rolls back by itself " ..
             "within 5 minutes.")

@@ -1007,6 +1007,84 @@ class Update(unittest.TestCase):
         self.assertTrue(28 <= len(hellos) <= 32, len(hellos))
         self.assertEqual(len(set(hellos)), len(hellos))     # a fresh HELLO every second
 
+    @staticmethod
+    def after_apply(esp, cmd, answers):
+        """A fault: after UAPPLY, the first len(answers) <cmd> requests get answers[i] instead of
+        being handled ("damage_req" = ER CRC, the line arrived damaged; or reply tokens)."""
+        left = list(answers)
+
+        def fault(c, fields):
+            if c == cmd and "UAPPLY" in esp.cmds and left:
+                return left.pop(0)
+            return None
+        return fault
+
+    def hellos_after_apply(self, r):
+        i = max(k for k, w in enumerate(r.port.written) if b" UAPPLY*" in w)
+        return [(t, w) for t, w in zip(r.port.times[i + 1:], r.port.written[i + 1:]) if b" HELLO*" in w]
+
+    def test_er_crc_to_the_first_hello_after_the_restart(self):
+        # The new firmware's first answer is ER CRC (the HELLO was damaged on the way): nothing
+        # confirmed it yet. The tool keeps sending HELLO until one gets through.
+        for times in (1, 3, 8):
+            esp = UpdateESP()
+            esp.fault = self.after_apply(esp, "HELLO", ["damage_req"] * times)
+            r = Run(self, make_image(), "--yes", esp=esp)
+            self.assertEqual(r.rc, 0, (times, r.out))
+            self.assertIn("updated: 1.0.0 -> 1.2.0", r.out)
+            self.assertEqual((esp.fw, esp.boot, esp.pending), ("1.2.0", "NEW", None))
+            self.assertNotIn("error", r.out)
+            self.assertEqual(esp.cmds.count("UABORT"), 0)
+
+    def test_any_er_to_hello_or_uinfo_after_the_restart_is_retried(self):
+        cases = [("HELLO", ["damage_req"] * 2 + [["ER", "FORMAT"]] * 2),
+                 ("HELLO", [["ER", "INTERNAL"]]),
+                 ("UINFO", ["damage_req"] * 3),                # all 3 tries of one UINFO: ER CRC
+                 ("UINFO", [["ER", "FORMAT"]] * 4),
+                 ("UINFO", [["ER", "INTERNAL"], ["ER", "PORTAL"]])]
+        for cmd, answers in cases:
+            esp = UpdateESP()
+            fault = self.after_apply(esp, cmd, [a if isinstance(a, str) else None for a in answers])
+            replies = [a for a in answers if not isinstance(a, str)]
+            if replies:
+                orig = esp.handle
+
+                def handle(c, f, _cmd=cmd, _o=orig, _r=replies):
+                    if c == _cmd and "UAPPLY" in esp.cmds and _r:
+                        return _r.pop(0)
+                    return _o(c, f)
+                esp.handle = handle
+            esp.fault = fault
+            r = Run(self, make_image(), "--yes", esp=esp)
+            self.assertEqual(r.rc, 0, (cmd, answers, r.out))
+            self.assertIn("updated: 1.0.0 -> 1.2.0", r.out)
+            self.assertEqual((esp.fw, esp.boot), ("1.2.0", "NEW"))
+
+    def test_er_after_the_restart_for_ever(self):
+        # Every HELLO after the restart arrives damaged: one a second for the whole 30 s, then a
+        # message that says the trial is not confirmed and how to confirm it.
+        esp = UpdateESP()
+        esp.fault = self.after_apply(esp, "HELLO", ["damage_req"] * 1000)
+        r = Run(self, make_image(), "--yes", esp=esp)
+        self.assertEqual(r.rc, 1)
+        self.assertIn("ER CRC", r.out)
+        self.assertIn("hello", r.out)
+        self.assertIn("5 minutes", r.out)
+        self.assertNotEqual(esp.pending, None)               # still on trial: nothing confirmed it
+        hellos = self.hellos_after_apply(r)
+        self.assertTrue(28 <= len(hellos) <= 32, len(hellos))
+        gaps = [b[0] - a[0] for a, b in zip(hellos, hellos[1:])]
+        self.assertTrue(all(0.95 <= g <= 1.1 for g in gaps), gaps)   # about one a second, no flood
+        self.assertGreaterEqual(r.elapsed, 30.0)
+        # the same when only UINFO fails: HELLO confirmed the new firmware, but which one runs?
+        esp = UpdateESP()
+        orig = esp.handle
+        esp.handle = lambda c, f: ["ER", "INTERNAL"] if c == "UINFO" and "UAPPLY" in esp.cmds else orig(c, f)
+        r = Run(self, make_image(), "--yes", esp=esp)
+        self.assertEqual(r.rc, 1)
+        self.assertIn("ER INTERNAL", r.out)
+        self.assertIn("hello", r.out)
+
     def test_update_did_not_take(self):
         esp = UpdateESP()
         esp.restart = lambda: setattr(esp, "sess", None)    # UAPPLY OK, but nothing changes
