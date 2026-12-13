@@ -349,7 +349,7 @@ The list the ESP32 tries, top first: the `secrets.h` networks (file order), then
 ### `SCAN`, `SCANR <i>`: what the ESP32 can hear
 
 `SCAN` starts a Wi-Fi scan (Wi-Fi on at the capped transmit power; the sync attempt's scan, the same scan made
-blocking, took 3.0–7.3 s on the bench with 31–42 networks in range, round 2, 2026-12-13, and 6.8–7.8 s on all 29
+blocking, took 3.0–7.3 s on the bench with 31–42 networks in range, round 2, 2026-12-13, and 6.8–7.8 s on all 29 sync scans (26–51 networks)
 in round 3; link scans 6.2–7.2 s, and 7.0–7.4 s in round 3; the
 firmware ends a link scan after **12 s** at most)
 → `OK RUN`, also when one already runs. The `OK` comes once Wi-Fi has started, up to ~1 s after the request (a
@@ -529,7 +529,7 @@ isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in 
 client that re-sent the same line during the hold-up gets one reply for the copies that queued back to back (the
 firmware skips a request identical to the one it just answered from the same backlog), and one reply per different
 line. Before 2026-12-13 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
-(round 2). Measured on the bench (rounds 1–3, 2026-12-13, XIAO ESP32-C3, 28–48 networks in range) where
+(round 2). Measured on the bench (rounds 1–3, 2026-12-13, XIAO ESP32-C3, 26–51 networks in range) where
 marked, else from the code:
 
 | When | Silent for | Why |

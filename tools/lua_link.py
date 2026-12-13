@@ -940,12 +940,13 @@ class Link:
             if not got and now - heard < self.silence:
                 # Silent: the ESP32 is busy (a sync attempt's scan, section 5). It keeps a half-sent reply
                 # and answers what queued afterwards: one identical copy (never SYNC, nor while a piece
-                # is pending), no RXWIN, no second "+".
+                # is pending), no RXWIN, no second "+". The copy is one of the tries, as in mono.lua.
                 if self.on_quiet is not None and not told:
                     told = True
                     self.on_quiet()
                 if not (once or partial or tokens[0] == "SYNC"):
                     once = True
+                    tries += 1
                     self.resent = True
                     self._send_line(line, shown)
                 continue
@@ -2778,6 +2779,100 @@ def client_checks():
         check(sum(1 for _, l in esp.lines if l.startswith(b"+")) == 3,
               "stall %.1f s: '+' lines %r" % (stall_s, [l for _, l in esp.lines if l.startswith(b"+")]))
         check(quiet == [1], "stall %.1f s: on_quiet %r" % (stall_s, quiet))
+
+    # 14. --rxwin, the rest of mono.lua's timeouts (section 6.2).
+    def sent_cmds(lines):
+        return [parse_line(l, request=True)[1][0] for l in lines if l.startswith(b"TS1")]
+
+    def stall_link(stall_s=7.0, esp_cls=StallEsp):
+        clock = FakeClock()
+        esp = esp_cls(clock, stall_s)
+        port = StallPort(esp, clock)
+        link = Link(port, clock=clock, sleep=clock.sleep, start_id=0x0300, rxwin=24, log=lambda m: None)
+        link.call(["STATUS"])           # the window is set
+        return clock, esp, port, link
+    # a. SYNC sent into a stall is never sent again (a copy would be a second start if the first was answered).
+    clock, esp, port, link = stall_link()
+    esp.until = clock() + 7.0
+    try:
+        check(link.call(["SYNC"])["result"] == "STARTED", "SYNC into a stall: result")
+    except (LinkError, ErReply) as e:
+        check(False, "SYNC into a stall: %s" % e)
+    check(sent_cmds(l for _, l in esp.lines) == ["RXWIN", "STATUS", "SYNC"],
+          "SYNC into a stall: sent %r" % sent_cmds(l for _, l in esp.lines))
+    # b. RXWIN never answered (no ESP32, or one that stays silent): NoReply after the silence, and the
+    #    request itself never goes out behind the unanswered RXWIN; RXWIN once more at most (the copy).
+    port = FakePort(lambda req: None)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    t0 = port.clock()
+    try:
+        link.call(["STATUS"])
+        check(False, "silent ESP32: no NoReply")
+    except NoReply:
+        pass
+    check(sent_cmds(port.written) == ["RXWIN", "RXWIN"], "silent ESP32: sent %r" % sent_cmds(port.written))
+    check(port.clock() - t0 >= SILENCE_S, "silent ESP32: gave up after %.1f s" % (port.clock() - t0))
+    # c. RXWIN's answer damaged once: RXWIN again (it has the request's 3 tries), then the request.
+    garble = [1]
+    pacer = FakePacer(lambda req: reply_to(req, st))
+
+    def bad_rxwin(req):
+        if b" RXWIN " in req and garble[0]:
+            garble[0] -= 1
+            return b"TS1 0100 OK 2\x00\xff\n"
+        return pacer(req)
+    port = FakePort(bad_rxwin)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        check(link.call(["STATUS"]).get("ntp") == "pool.ntp.org", "damaged RXWIN reply: STATUS")
+    except (LinkError, ErReply) as e:
+        check(False, "damaged RXWIN reply: %s" % e)
+    check(sent_cmds(port.written) == ["RXWIN", "RXWIN", "STATUS"],
+          "damaged RXWIN reply: sent %r" % sent_cmds(port.written))
+
+    # d. A piece lost after a stall: "lost" counts 12 s from the reply's last bytes, not from the request
+    #    (mono.lua's cur.heard), so the stall doesn't eat into it.
+    class LosePiece(StallEsp):
+        def __call__(self, line):
+            if line == b"+48\n" and getattr(self, "armed", False):
+                self.armed = False
+                self.lines.append((self.clock(), line))
+                return None
+            return StallEsp.__call__(self, line)
+    clock, esp, port, link = stall_link(esp_cls=LosePiece)
+    esp.until, esp.armed, esp.lines = clock() + 7.0, True, []
+    try:
+        check(link.call(["STATUS"]).get("ntp") == "pool.ntp.org", "piece lost after a stall: STATUS")
+    except (LinkError, ErReply) as e:
+        check(False, "piece lost after a stall: %s" % e)
+    t48 = [t for t, l in esp.lines if l == b"+48\n"]
+    t_rx = [t for t, l in esp.lines if b" RXWIN " in l]
+    check(len(t48) >= 1 and len(t_rx) == 1 and t_rx[0] - t48[0] >= Link.LOST_S - 0.2,
+          "piece lost after a stall: RXWIN again %.1f s after the lost piece's '+' (want >= %d)"
+          % ((t_rx[0] - t48[0]) if len(t48) and len(t_rx) == 1 else -1, Link.LOST_S))
+    # e. The silent copy is one of the 3 tries, as in mono.lua: silence, the copy, then bytes without a
+    #    reply: RXWIN and the request once more, then NoReply (not a 4th send).
+    n_st = [0]
+
+    def silent_then_garbled(req):
+        if b" STATUS" in req:
+            n_st[0] += 1
+            if n_st[0] == 1:
+                return reply_to(req, st)        # the window is set: a STATUS that works
+            if n_st[0] == 2:
+                return None                     # silent: the copy goes 1 s later
+            return b"TS1 0000 OK \x00\xff\n"    # then bytes, never a reply
+        return reply_to(req, ["OK", "24"]) if b" RXWIN " in req else None
+    port = FakePort(silent_then_garbled)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    link.call(["STATUS"])
+    try:
+        link.call(["STATUS"])
+        check(False, "silence, then garbled: no NoReply")
+    except NoReply:
+        pass
+    check(sent_cmds(port.written) == ["RXWIN", "STATUS", "STATUS", "STATUS", "RXWIN", "STATUS"],
+          "silence, then garbled: sent %r" % sent_cmds(port.written))
 
     # An RXWIN answered with another window is an error, not a silent "no reply".
     port = FakePort(lambda req: reply_to(req, ["OK", "32"]) if b"RXWIN" in req else reply_to(req, ["OK"]))
