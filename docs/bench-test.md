@@ -86,7 +86,75 @@ Stop with Ctrl-C (it stops after 300 s anyway) and set the clock back, or let th
 the port's RX pin, the port settings and *Adjust RTC* before anything is soldered. (`--self-test` checks its output
 against `check_nmea.py`.)
 
-**(f) PASS list.** Install only when all of these hold:
+**(f) The radio's own Lua against the real ESP32, without a radio.** (d) needs Companion and clicks; these two
+bridges run the tool's **real** code unattended against the ESP32 wired as in (c) (any 3.3 V USB-UART adapter, or
+the Flipper bridge at a **fixed 115200**), and model what the radio's serial hardware does, in real time:
+`getTime()` follows the wall clock, `run()` comes every 50 ms (the colour GUI's pace), what the script writes goes
+through EdgeTX's 512-byte LUA-port transmit FIFO (511 usable; overflow is **dropped and counted**) drained at 115200
+baud, and what arrives lands in the radio's receive ring (512 bytes on colour radios, 32 on monochrome ones; a lap
+over unread bytes is counted). Every update scenario fails if a byte was dropped or the ring overran once the
+tool had drained it at start (before that, auto mode's NMEA junk laps it, as on a radio: harmless).
+
+- **Host Lua** (`tools/lua_bench.py`, [`test/hw/`](../test/hw)): a Lua 5.3 built like EdgeTX's (`-DLUA_32BITS`) runs
+  `link.lua` and `update.lua` exactly as `color.lua` does (`test/hw/lbench.lua`: drain, `HELLO`, `UINFO`, the file
+  list, the transfer one `step()` per `run()`, then `HELLO`/`UINFO` again), with the EdgeTX API from
+  `test/hw/edgetx_shim.lua` and the files of a scratch "SD card". Each scenario is a fresh run of the tool and ends
+  in `PASS`/`FAIL` from the tool's own result plus a follow-up `HELLO`/`UINFO`:
+
+  ```sh
+  LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py run /dev/cu.usbserial-XXXX \
+      --image firmware-xiao_esp32c3.bin --old-image firmware-xiao_esp32c3-previous.bin
+  # one scenario at a time: --scenario normal (cancel, cut-short, cut-long, flip, trunc, wrong-board,
+  # wrong-board-esp, downgrade, upgrade, no-confirm); WORK=/tmp/lua-bench keeps the scratch SD card
+  ```
+
+  `--old-image` must itself be a build with the update session and the trial (v0.1.0 or later, same board and
+  variant), or `downgrade` leaves an ESP32 only USB can update. Both bridges take the port exclusively (an
+  advisory lock plus `TIOCEXCL`): close `lua_link.py`, terminals and the simulator first. They send nothing but
+  what the Lua writes: no `WIPE`, no esptool (opening the port raises DTR/RTS as any terminal does: wire
+  only TX, RX and GND to the link, never an adapter's auto-reset lines).
+  `normal`/`upgrade` install `--image`, `downgrade` `--old-image` (default: `--image` again, a reinstall);
+  `cancel` presses *Cancel* at 30 %; `cut-short`/`cut-long` stop relaying bytes both ways at 40 % for 3 s (the
+  transfer recovers) / 20 s (it gives up after 5 restarts; the ESP32 ends its session itself); `flip`/`trunc`
+  damage the file on the SD (`ER HASH` at `UEND`); `wrong-board` is refused by the tool before anything is sent,
+  `wrong-board-esp` sends it anyway (a driver override the tool doesn't have) to see the ESP32's own `ER IMAGE
+  BOARD`; `no-confirm` leaves the tool the moment `UAPPLY` is answered, sends nothing for 310 s and expects the
+  ESP32 to have **rolled back** by itself (`UINFO` boot `RB`, the version from before). An install on the
+  untouched line must need no restart of the data pipeline (`restarts 0`): restarts there mean lines lost to
+  pacing, which they would otherwise hide at a lower rate. A full-size image takes
+  ~4 minutes per install, so all eleven take about 45 minutes; the run ends on `--image`'s version. Watch the USB
+  log meanwhile: `[ota] receiving`, `[link] flash write: N ms (update, ...)`, `[ota] the link works: new firmware …
+  confirmed`, and for `no-confirm` `[ota] rolling back to the previous firmware`.
+- **EdgeTX's own Lua** (`test/edgetx/bridge.sh`, `test/edgetx/bridge_serial.cpp`): the scripts inside EdgeTX
+  v2.12.6's test build, over EdgeTX's real Lua serial path (`serialInit(SP_AUX1, UART_MODE_LUA)`), with a driver
+  for the AUX UART that forwards to the serial device. Needs the EdgeTX tree and builds of `test/edgetx/run.sh`
+  (same `WORK`; run that once first). `tsync` runs `tsync.lua` as a Global Function (the X10 and the Boxer build)
+  until EdgeTX's RTC holds the ESP32's `TIME` plus the time zone (`TSYNC_TZ`, hours, default 2; the ESP32 must
+  have synced: `lua_link.py … status`); `update` installs a file from the simulated SD card with `update.lua` in a
+  Lua state made the way EdgeTX makes one for a tool (X10 build only: there is no update on monochrome radios):
+
+  ```sh
+  test/edgetx/bridge.sh /dev/cu.usbserial-XXXX tsync
+  test/edgetx/bridge.sh /dev/cu.usbserial-XXXX update firmware-xiao_esp32c3.bin   # TSYNC_SHOW_LINES=1: every frame
+  ```
+
+No ESP32 at hand: `python3 tools/lua_bench.py emu` builds and starts `test/hw/esp32_emu.cpp` (the firmware's own
+link handler and update session from `lib/tsync_core`, with a model of the board's UART, auto mode, flash-write
+stalls with its 128-byte receive FIFO, restart, trial and rollback; a 20 s trial instead of 300 s) and prints the
+pseudo-terminal to use as the port; `python3 tools/lua_bench.py run --emu` runs every scenario against it with
+synthetic images. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
+
+What the bridges do **not** reproduce: the radio's CPU (a `run()` of the transfer takes ~0.2 ms, at most
+~1.5 ms, in the EdgeTX debug build on a computer; on an STM32 it is slower, and a GUI loop slower than 50 ms slows
+the transfer, §7.5 of [lua-link.md](lua-link.md)), the SD card's read speed, EdgeTX's Lua memory limit and
+instruction-count preemption (the host Lua has neither; the EdgeTX bridge runs the tool's state without the GUI
+and its modal windows), the actual DMA and UART interrupt timing (the TX FIFO is drained in ~1 ms steps), and the
+radio's own pin levels: the adapter stands in for the radio's TX/RX. A USB-UART adapter adds latency the radio
+doesn't have (an FTDI chip's latency timer is 16 ms by default; the Flipper's USB bridge a few ms): it can make a
+bench run slower. A pass here proves the Lua against the firmware over a real serial line;
+the radio itself still has to show the same in (d) or on the bench with the radio.
+
+**(g) PASS list.** Install only when all of these hold:
 
 - [ ] (a) USB log: `[ntp] UTC …, Wi-Fi off` with the right UTC time; no password in the log.
 - [ ] (b) `check_nmea.py` exits 0: status V first, then A with the computer's UTC (±5 s), no gap over 200 ms.
@@ -101,6 +169,8 @@ against `check_nmea.py`.)
       after the restart: after 5 minutes the log shows the rollback and `hello` reports the previous version.
 - [ ] (c) With the link wires **unplugged** the NMEA output on GPIO21 in (b) is unchanged (run (b) again).
 - [ ] (d) *(optional)* The TimeSync tool in the simulator shows the same status and list.
+- [ ] (f) *(optional, before trusting a firmware update from the radio)* `lua_bench.py run` ends with every
+      scenario `PASS`, and `bridge.sh … tsync` (both builds) and `bridge.sh … update` pass.
 - [ ] (e) The radio clock moves 30 s with `send_nmea.py`.
 - [ ] *(if you fit the diode)* Before the heat-shrink goes on: the diode test of
       [electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed) reads ~0.15–0.45 V one way, OL

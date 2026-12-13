@@ -1652,14 +1652,15 @@ do -- What to check: the marks from radio.yml, serialGetPower, serialGetLuaPort
   Hw.tick(400)
   Hw.press("What to check") Hw.tick(2)
   local s = Hw.screen_text()
-  check(has(s, ST.MARK.bad .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: no LUA port: AUX2 (not GPS) asked, marked bad")
+  check(has(s, ST.MARK.bad .. " 1. SYS > Hardware > Serial port: AUX1 = LUA while this tool runs"),
+    "howto: no LUA port: the GPS port itself asked for the tool (one connector), marked bad")
   check(has(s, "no port is set to LUA (AUX1: GPS, AUX2: GPS)"), "howto: why")
-  check(has(s, ST.MARK.ok .. " 2. AUX1 = GPS"), "howto: AUX1 GPS ok")
-  check(has(s, ST.MARK.ok .. "    AUX1 Port power ON"), "howto: live power ok (over radio.yml's 0)")
+  check(has(s, "Set AUX1 back to GPS after this tool") and not has(s, "AUX2 = LUA"), "howto: and back to GPS, never AUX2")
+  check(has(s, ST.MARK.ok .. " 2. AUX1 Port power ON"), "howto: live power ok (over radio.yml's 0)")
   check(has(s, "EdgeTX 2.12 can't tell a script which port is in LUA mode"), "howto: the 2.12 limit")
-  local bad = Hw.find("label", "AUX2 = LUA")
+  local bad = Hw.find("label", "AUX1 = LUA")
   eq(bad and bad.cur.color, 10, "howto: a bad mark in the warning colour")
-  dump("What to check (2.12, AUX2 wrong)", Hw)
+  dump("What to check (2.12, one connector on the GPS port)", Hw)
   local H3 = test_world({ lua_port = function() return 1, "AUX2" end })
   H3.esp.online = false
   H3.tick(400)
@@ -1823,12 +1824,15 @@ do -- GPS on AUX2, LUA on AUX1: no false alarm anywhere, every text names the re
   count("ports")
 end
 
-do -- GPS only (no port in LUA mode): the other AUX port is asked for
+do -- GPS only (no port in LUA mode): one connector on the GPS port: that port goes to LUA for the tool
   local h = howto_text({ yml = yml(1, 0, 1, "NONE", 0, "GPS", 1) })
-  check(has(h, BAD .. " 1. SYS > Hardware > Serial port: AUX1 = LUA"), "GPS only: AUX1 = LUA asked")
+  check(has(h, BAD .. " 1. SYS > Hardware > Serial port: AUX2 = LUA while this tool runs"), "GPS only: AUX2 itself to LUA")
   check(has(h, "no port is set to LUA (AUX1: NONE, AUX2: GPS)"), "GPS only: why")
-  check(has(h, OK .. " 2. AUX2 = GPS"), "GPS only: GPS fine")
-  check(has(h, OK .. "    AUX2 Port power ON"), "GPS only: radio.yml's power ON (no serialGetPower)")
+  check(has(h, "Set AUX2 back to GPS after this tool") and has(h, "Two connectors: set the link's AUX port (not AUX2)"),
+    "GPS only: back to GPS afterwards; two connectors still served")
+  check(not has(h, "AUX1 = LUA") and not has(h, "AUX1 RX"), "GPS only: the other port never asked for")
+  check(has(h, OK .. " 2. AUX2 Port power ON"), "GPS only: radio.yml's power ON (no serialGetPower)")
+  check(has(h, "Wiring (one connector)") and has(h, "-> 1 kOhm -> AUX2 RX"), "GPS only: one connector on AUX2")
   count("ports")
 end
 
@@ -1881,7 +1885,7 @@ do -- LUA only, nothing set up: the warnings, the checklist, and the push refuse
   count("ports")
 end
 
-do -- a radio with GPS mode (the TX16S MK3) and its one connector switched to LUA for the tool: the
+do -- a radio with GPS mode (e.g. the TX16S MK3) and its one connector switched to LUA for the tool: the
   -- LUA-only texts say how the GPS port route differs
   local Tw = test_world({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), script = SUCCESS, rtc = 1765000000 + 3600 - 185,
     gps_mode = true })

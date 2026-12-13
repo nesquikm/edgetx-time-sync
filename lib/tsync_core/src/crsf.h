@@ -61,8 +61,9 @@ class CrsfFrameScanner {
 };
 
 // Finds the model's CRSF baud rate. EdgeTX offers several rates per model
-// (115200 is the TX16S MK3 default, 400000 the recommended one); a UART at the
-// wrong rate sees garbage. Starts at `primary`; while no valid frame has
+// (its default is 115200 or 400000 depending on the radio, docs/crsf-bay.md;
+// 400000 is the recommended one); a UART at the wrong rate sees garbage.
+// Starts at `primary`; while no valid frame has
 // arrived for `switchAfterMs`, it alternates between `primary` and
 // `alternate` (0 = never switch). Pure logic: the caller changes the UART.
 //

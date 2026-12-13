@@ -45,9 +45,11 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   port keeps running while the tool is open, and the tool watches for that correction for about two minutes. With
   one connector the port is in LUA mode while the tool runs, so the correction comes after you switch it back to GPS.
 - **What to check**: a short checklist for when the ESP32 doesn't answer (it opens by itself the first time): the
-  port modes, *Port power*, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. Settings a script can see
-  are marked (from the saved settings; on EdgeTX 3.0 also which port is in LUA mode). The tool keeps asking meanwhile
-  and says when it finds the ESP32.
+  port modes, *Port power*, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. With a port in GPS mode and
+  none in LUA mode it says to switch **that** port to LUA for the tool and back to GPS afterwards (one connector), and
+  only as the alternative a second connector's port; with GPS on one AUX port and LUA on the other it shows the
+  two-connector wiring. Settings a script can see are marked (from the saved settings; on EdgeTX 3.0 also which port
+  is in LUA mode). The tool keeps asking meanwhile and says when it finds the ESP32.
 - **The LUA-only route** (a port in LUA mode, none in GPS mode): the Test page reads the ESP32's time with `TIME` and
   says whether EdgeTX will correct the radio's clock (more than 20 s off) when `tsync` next sends it (every 65 s
   until the clock is right, then hourly, and at every power-on or model change); it doesn't
@@ -155,8 +157,8 @@ What protects you:
 - A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing
   (`update-<env>.bin` at 0xe000, which keeps the settings), with the ESP32 taken out of the radio or its cable
   unplugged.
-- During the update Wi-Fi is off (the tool waits until a running sync is over) and the NMEA output on GPIO21 keeps
-  going; a rare slow flash erase can make a radio's GPS port re-lock (~10 s), never a wrong time.
+- During the update Wi-Fi is off (the tool waits until a running sync is over). With two connectors the NMEA output
+  on GPIO21 keeps going to the GPS port; a rare slow flash erase can make it re-lock (~10 s), never a wrong time.
 - Firmware from before this feature (the first published one, which reports no version over USB) can't be updated
   this way: the tool says *"too old"*; flash it over USB once (`update-<env>.bin` at 0xe000 keeps its settings). The
   CRSF builds have no Lua link, so no updates from the radio either.

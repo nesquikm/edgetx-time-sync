@@ -1,10 +1,10 @@
 // edgetx-time-sync: get UTC from NTP over Wi-Fi and feed it to an EdgeTX
 // radio so the radio sets its own clock.
 //
-// Default route: pose as an NMEA GPS on the radio's internal AUX serial
-// header (AUX port mode = GPS, "Adjust RTC" = ON).
+// Default route: pose as an NMEA GPS on one of the radio's AUX serial
+// ports (AUX port mode = GPS, "Adjust RTC" = ON).
 // Experimental route (-DTSYNC_MODE_CRSF): pose as an external CRSF module in
-// the back bay and send a CRSF GPS-time frame (0x03). See docs/crsf-bay.md.
+// the module bay and send a CRSF GPS-time frame (0x03). See docs/crsf-bay.md.
 //
 // Protocol logic lives in lib/tsync_core (pure C++, unit-tested natively).
 
@@ -936,7 +936,7 @@ void EspSyncHal::onEvent(SyncEvent e) {
 }
 
 // --------------------------------------------------------------- Lua link --
-// The optional link to the radio's AUX2 (docs/lua-link.md). Everything runs
+// The link to the LUA-mode AUX port (docs/lua-link.md). Everything runs
 // in the loop() task, which also runs the sync schedule and the portal and
 // owns g_nets: no other task touches the list, so no mutex is needed.
 #if TSYNC_LUA_LINK
