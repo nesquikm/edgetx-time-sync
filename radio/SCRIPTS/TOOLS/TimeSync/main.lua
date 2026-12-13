@@ -221,9 +221,12 @@ local PPW_TEXT = {
 
 local function st(k) return S.status and S.status[k] end
 
+-- utc and last are 32-bit signed: negative after 2038-01-19 03:14:07 UTC (spec §4, Year 2038)
+local WRAPPED = "invalid (the ESP32's 32-bit clock wrapped after 2038-01-19)"
+
 local function esp_now()
   local utc = int(st("utc"))
-  if utc == 0 then return 0 end
+  if utc <= 0 then return utc end -- 0: not synced; negative: wrapped
   return utc + (getTime() - S.status_t) // 100 -- tick on between polls
 end
 
@@ -234,11 +237,13 @@ local STATUS_ROWS = {
   end,
   function()
     local t = esp_now()
+    if t < 0 then return "ESP32 time: " .. WRAPPED end
     return "ESP32 time: " .. (t > 0 and (link.fmt_utc(t) .. " UTC") or "-")
   end,
   function()
     local last = int(st("last"))
     if last == 0 then return "Last sync: never" end
+    if last < 0 then return "Last sync: " .. WRAPPED end
     local ago = esp_now() - last
     local s = "Last sync: " .. link.fmt_utc(last) .. " UTC"
     if ago >= 0 then s = s .. string.format(" (%d min ago)", ago // 60) end

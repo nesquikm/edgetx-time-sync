@@ -240,8 +240,11 @@ do
 end
 -- update replies: every shape, ER for each update command, CRSF variant
 do
-  local u = L.decode("UINFO", L.encode_frame(5, { "OK", "2.0.0", "XIAO", "CRSF", "1310720", "-", "IDLE" }))
-  eq(u and u.variant, "CRSF", "UINFO: variant CRSF decodes")
+  -- only an NMEA build has the link (spec §7.2): any other variant is a malformed reply
+  for _, v in ipairs({ "CRSF", "NOLINK", "nmea", "NMEAX" }) do
+    eq(L.decode("UINFO", L.encode_frame(5, { "OK", "2.0.0", "XIAO", v, "1310720", "-", "IDLE" })), nil,
+      "UINFO: variant " .. v .. " refused")
+  end
   eq(L.decode("UINFO", L.encode_frame(5, { "OK", "2.0.0", "XIAO", "NMEA", "1310720", "-", "idle" })), nil,
     "UINFO: lowercase sess refused")
   for _, cmd in ipairs({ "UINFO", "UBEGIN", "UDATA", "UEND", "UAPPLY", "UABORT" }) do

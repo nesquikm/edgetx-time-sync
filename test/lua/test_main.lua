@@ -622,6 +622,23 @@ check(polls >= 4 and polls <= 6, "status: polled about every 2 s (" .. polls .. 
 W.esp.utc = 1765000000 + 100
 W.tick(41)
 check(has(W.screen_text(), "ESP32 time: 2025-12-06 05:48:2"), "status: new utc shown")
+-- after 2038-01-19 the ESP32's 32-bit utc/last go negative (spec §4): shown as invalid, the reply is
+-- not refused (no "versions differ?"), and the rest of the page stays
+W.esp.utc, W.esp.last = -2147483000, math.mininteger -- -2^31 (a literal would be a float here)
+W.tick(41)
+s = W.screen_text()
+check(has(s, "ESP32 time: invalid"), "status: negative utc shown as invalid")
+check(has(s, "Last sync: invalid"), "status: negative last shown as invalid")
+check(has(s, "Network: home (secrets.h), -61 dBm"), "status: negative utc: the rest still shown")
+check(not has(s, "versions differ"), "status: negative utc is not a bad reply")
+W.esp.utc, W.esp.last = 1765000000 + 100, -1
+W.tick(41)
+s = W.screen_text()
+check(has(s, "ESP32 time: 2025-12-06 05:4"), "status: valid utc with a negative last")
+check(has(s, "Last sync: invalid"), "status: negative last alone shown as invalid")
+W.esp.last = 1764999000
+W.tick(41)
+check(has(W.screen_text(), "Last sync: 2025-12-06 05:30:00 UTC"), "status: last sync back")
 -- pend
 W.esp.pend = "1" W.tick(41)
 check(has(W.screen_text(), "Changes wait for the running sync attempt"), "status: pending shown")

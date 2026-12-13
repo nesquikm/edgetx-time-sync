@@ -407,7 +407,8 @@ function M.new_test(o)
 
   -- the clock block from a STATUS reply read just now
   local function reading(res)
-    if res.synced ~= "1" then return nil end
+    -- a negative utc: the ESP32's 32-bit clock wrapped after 2038 (spec §4): nothing to compare
+    if res.synced ~= "1" or num(res.utc) < 0 then return nil end
     local tz = t.yml and t.yml.ok and t.yml.tz or nil
     return M.compare(o.clock(), tz, num(res.utc))
   end

@@ -231,11 +231,13 @@ local function lit(w, v)
   return function(f) if f == w then return v end end
 end
 
--- cmd -> list of alternative layouts; each layout is a list of {key, checker}.
+-- cmd -> list of alternative layouts; each layout is a list of {key, checker}. Integers are >= 0
+-- (T.uint) except utc, last (negative after 2038-01-19: shown as invalid) and rssi (spec §2).
+local BOARD = enum("XIAO", "SUPERMINI", "OTHER")
 local SCHEMA = {
-  HELLO = { { { "proto", T.uint }, { "fw", T.field }, { "board", T.word }, { "maxnets", T.uint } } },
+  HELLO = { { { "proto", T.uint }, { "fw", T.field }, { "board", BOARD }, { "maxnets", T.uint } } },
   STATUS = { {
-    { "synced", T.flag }, { "utc", T.uint }, { "last", T.uint },
+    { "synced", T.flag }, { "utc", T.int }, { "last", T.int },
     { "state", enum("IDLE", "CONNECT", "NTP", "DONE", "GAVEUP", "NONETS") },
     { "wifi", enum("OFF", "SYNC", "SCAN") },
     { "ppw", enum("COMPILED", "SET", "OPEN", "LOCKED") },
@@ -269,7 +271,7 @@ local SCHEMA = {
   PORTAL = { {} }, -- PORTAL OPEN -> OK; the ESP32 then opens its setup portal
   -- firmware update (spec §7.2)
   UINFO = { {
-    { "fw", T.field }, { "board", enum("XIAO", "SUPERMINI", "OTHER") }, { "variant", enum("NMEA", "CRSF") },
+    { "fw", T.field }, { "board", BOARD }, { "variant", enum("NMEA") }, -- only an NMEA build has the link
     { "max", T.uint }, { "boot", enum("NEW", "RB", "-") }, { "sess", enum("IDLE", "RECV", "READY") },
   } },
   UBEGIN = { { { "chunk", T.uint }, { "count", T.uint } } },
@@ -279,12 +281,15 @@ local SCHEMA = {
   UABORT = { {} },
 }
 M.COMMANDS = SCHEMA
+local ER_NUMBER = { GAP = true, SIZE = true, VERSION = true }
 
 -- Decodes a parsed reply frame for cmd: a table of strings, or nil + reason.
 function M.decode_frame(cmd, fr)
   local f = fr.fields
   if fr.word == "ER" then
     if #f < 1 or #f > 2 or not T.word(f[1]) then return nil, "er" end
+    -- ER GAP <next>, ER SIZE <max>, ER VERSION <v>: the number is there and >= 0 (spec §2)
+    if ER_NUMBER[f[1]] and not T.uint(f[2]) then return nil, "er" end
     return { ok = "0", err = f[1], detail = f[2] }
   end
   local alts = SCHEMA[cmd]
@@ -352,13 +357,17 @@ end
 -- Ids: pseudo-random start from the clock, then +1 per request, FFFF -> 0001 (0000 unused).
 -- Timeout 1 s: re-send the same line, MAX_TRIES sends in all. ER CRC/FORMAT: re-send at once
 -- (counts as a try). ER RATE/WAIT: re-send the same line after 1 s/0.5 s (MAX_WAITS times).
--- PORTAL OPEN answered ER PORTAL after a re-send: success (the lost OK had opened the portal).
+-- A re-send (spec §3): an earlier send of the line got no reply, ER CRC or ER FORMAT (req.tries > 1;
+-- RATE/WAIT re-sends don't count). PORTAL OPEN answered ER PORTAL, or UAPPLY answered ER NOSESS, to
+-- a re-send: success {ok="1", already="1"} (the lost OK had opened the portal / restarted the ESP32).
 -- Lines that don't parse, and replies with another id, are ignored.
 
 function M.next_id(id)
   if id >= 0xFFFF then return 1 end
   return id + 1
 end
+
+local RESENT_OK = { PORTAL = "PORTAL", UAPPLY = "NOSESS" }
 
 function M.new_client(port)
   local c = {
@@ -404,8 +413,9 @@ function M.new_client(port)
     if fr.word == "ER" then
       local code = fr.fields[1]
       -- PORTAL OPEN whose OK got lost: the re-sent line finds the portal open and gets ER PORTAL.
-      -- That is the success we asked for.
-      if code == "PORTAL" and req.cmd == "PORTAL" and req.tries > 1 then
+      -- UAPPLY whose OK got lost: the re-sent line reaches the restarted ESP32, no session. That
+      -- is the success we asked for.
+      if code ~= nil and code == RESENT_OK[req.cmd] and req.tries > 1 then
         finish({ ok = "1", already = "1" })
         return
       end

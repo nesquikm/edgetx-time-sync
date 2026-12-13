@@ -144,7 +144,16 @@ do
   check(has(why({ patch = { [24] = le32(0xBC000020) } }), "merged-*.bin"), "head: address >= 2^31")
   check(has(why({ patch = { [28] = le32(319) } }), "merged-*.bin"), "head: first segment 319 bytes")
   eq(why({ patch = { [28] = le32(320) } }), "OK", "head: first segment 320 bytes")
-  check(has(why({ patch = { [28] = le32(0x80000000) } }), "merged-*.bin"), "head: segment length >= 2^31")
+  -- the length is unsigned 32-bit, as on the ESP32 and in tools/lua_link.py (spec §7.1): a 32-bit
+  -- Lua integer reads 2^31 and up as negative, which must not refuse it
+  eq(why({ patch = { [28] = le32(0x80000000) } }), "OK", "head: segment length 2^31")
+  eq(why({ patch = { [28] = le32(0xFFFFFFFF) } }), "OK", "head: segment length 2^32 - 1")
+  eq(why({ patch = { [28] = le32(0x00010000) } }), "OK", "head: segment length 2^16 (low half 0)")
+  eq(why({ patch = { [28] = le32(0x0001013F) } }), "OK", "head: segment length 2^16 + 319")
+  check(has(why({ patch = { [28] = le32(0) } }), "merged-*.bin"), "head: first segment 0 bytes")
+  check(has(why({ patch = { [24] = le32(0x3C80FFFF) } }), "merged-*.bin"), "head: segment at 0x3C80FFFF")
+  check(has(why({ patch = { [24] = le32(0x7C000000) } }), "merged-*.bin"), "head: address, high bit of the top half")
+  check(has(why({ patch = { [24] = le32(0x3D000000) } }), "merged-*.bin"), "head: segment at 0x3D000000")
   check(has(why({ patch = { [32] = "\x32\x54\xCD\xAC" } }), "merged-*.bin"), "head: app desc magic")
   check(has(why({ patch = { [32] = "\x33" } }), "merged-*.bin"), "head: app desc magic, first byte")
   check(has(why({ desc = string.rep("\0", 64) }), "no TimeSync descriptor"), "head: no descriptor")
@@ -1128,6 +1137,45 @@ do -- GAP beyond what was sent: ignored
   P.step()
   eq(P.t.stats.restarts, 1, "GAP n = next: a (harmless) restart from n")
   eq(P.t.base, 2, "GAP n: everything below n is done")
+  count("engine")
+end
+
+do -- ER GAP with a negative or malformed number (spec §2: >= 0): a bad reply, never chunk -1
+  for _, bad in ipairs({ "-1", "-2147483648", "01", "x" }) do
+    local P = scripted(5000)
+    local n = #P.written
+    P.replies[#P.replies + 1] = "TS1 0101 ER GAP " .. bad .. "*" .. L.hex4(L.crc16("TS1 0101 ER GAP " .. bad)) .. "\n"
+    P.step()
+    eq(P.t.stats.restarts, 0, "GAP " .. bad .. ": no restart")
+    eq(P.t.phase, "data", "GAP " .. bad .. ": still sending")
+    eq(P.t.base, 0, "GAP " .. bad .. ": nothing done")
+    for i = n + 1, #P.written do
+      local fr = L.parse(P.written[i], "request")
+      check(fr and L.dec_int(fr.fields[1], 0) ~= nil, "GAP " .. bad .. ": no negative chunk sent")
+    end
+  end
+  -- ER GAP without its number
+  local P = scripted(5000)
+  P.reply(0x101, "ER", "GAP")
+  P.step()
+  eq(P.t.stats.restarts, 0, "GAP without a number: no restart")
+  count("engine")
+end
+
+do -- UEND answered ER GAP -1: a bad reply ends the transfer (no restart from chunk -1)
+  local P = scripted(300) -- 2 chunks
+  P.reply(0x101, "OK", "1")
+  P.reply(0x102, "OK", "2")
+  P.step()
+  local uend = P.last()
+  eq(uend and uend.word, "UEND", "UEND GAP -1: UEND sent")
+  P.reply(uend.id, "ER", "GAP", "-1")
+  P.step()
+  eq(P.t.stats.restarts, 0, "UEND GAP -1: no restart")
+  eq(P.t.result and P.t.result.kind, "failed", "UEND GAP -1: failed")
+  for _, l in ipairs(P.written) do
+    check(not string.find(l, "UDATA -", 1, true), "UEND GAP -1: no UDATA -1")
+  end
   count("engine")
 end
 

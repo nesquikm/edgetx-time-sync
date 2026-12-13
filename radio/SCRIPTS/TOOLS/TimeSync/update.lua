@@ -77,8 +77,6 @@ function M.is_sector(k, count)
 end
 
 local function u16(s, o) return byte(s, o + 1) | (byte(s, o + 2) << 8) end
--- Negative for values >= 2^31 (32-bit integers): out of every range checked below.
-local function u32(s, o) return u16(s, o) | (u16(s, o + 2) << 16) end
 
 local BOARDS = { XIAO = true, SUPERMINI = true, OTHER = true }
 local VARIANTS = { NMEA = true, CRSF = true, NOLINK = true } -- NOLINK: built without the Lua link
@@ -112,8 +110,11 @@ function M.check_head(head, size, info)
   if segs < 1 or segs > 16 then return bad("not an ESP32 firmware image (segment count)") end
   if u16(head, 12) ~= 0x0005 then return bad("not for an ESP32-C3 (chip id " .. u16(head, 12) .. ")") end
   if byte(head, 24) ~= 1 then return bad("no SHA-256 appended (not a release build)") end
-  local addr, len = u32(head, 24), u32(head, 28)
-  if addr < 0x3C000000 or addr > 0x3C7FFFFF or len < 320 then return bad(M.MERGED) end
+  -- The first segment's load address and length, unsigned 32-bit (§7.1). Compared as 16-bit
+  -- halves: a 32-bit Lua integer is signed (LUA_32BITS), so a length >= 2^31 would read negative.
+  local addr_hi, len_lo, len_hi = u16(head, 26), u16(head, 28), u16(head, 30)
+  if addr_hi < 0x3C00 or addr_hi > 0x3C7F then return bad(M.MERGED) end -- 0x3C000000-0x3C7FFFFF
+  if len_hi == 0 and len_lo < 320 then return bad(M.MERGED) end
   if sub(head, 33, 36) ~= "\x32\x54\xCD\xAB" then return bad(M.MERGED) end
   local d = M.parse_desc(sub(head, M.DESC_AT + 1, M.DESC_AT + 64))
   if not d then return bad("not a TimeSync image (no TimeSync descriptor)") end
@@ -357,7 +358,7 @@ function M.new_transfer(o)
     end
     local err = res.err
     if err == "GAP" then
-      local n = L.dec_int(res.detail or "")
+      local n = L.dec_int(res.detail or "", 0) -- >= 0 (decode_frame checks it too)
       if n and n <= t.next then restart(n) end
     elseif err == "CRC" or err == "FORMAT" then
       -- like a lost reply: the next ER GAP or the oldest line's 1 s timeout restarts. Not at
@@ -422,10 +423,10 @@ function M.new_transfer(o)
     if res.ok == "1" then
       t.phase, t.applying = "apply", true
       c.request("UAPPLY", {}, on_uapply)
-    elseif res.err == "GAP" and L.dec_int(res.detail or "") then
+    elseif res.err == "GAP" and L.dec_int(res.detail or "", 0) then
       t.phase = "data"
       asm = L.assembler() -- a fragment left from the data phase would spoil the next reply
-      restart(L.dec_int(res.detail))
+      restart(L.dec_int(res.detail, 0))
     elseif res.err == "HASH" then
       fail("The file is damaged (its SHA-256 doesn't match): copy it to the SD card again.")
     elseif res.err == "VERIFY" then
@@ -445,10 +446,11 @@ function M.new_transfer(o)
     hello_at, hello_busy = now + M.HELLO_EVERY, false
   end
 
-  on_uapply = function(res, req)
+  on_uapply = function(res)
     if t.phase ~= "apply" then return end
-    -- a re-sent UAPPLY reaches the restarted ESP32, which has no session: the first one worked
-    if res.ok == "1" or (res.err == "NOSESS" and req.tries > 1) then
+    -- ok also when a re-sent UAPPLY found the restarted ESP32 without a session (link.lua: the
+    -- first one worked)
+    if res.ok == "1" then
       to_reboot()
     elseif res.err == "TIMEOUT" then
       to_reboot() -- it may have restarted: what runs after the restart tells
