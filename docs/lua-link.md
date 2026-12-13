@@ -56,8 +56,9 @@ signal, never cut in the middle of a byte.
   move the pin; while it carries NMEA the ESP32 sends no reply to them at all. A radio whose port is in *GPS* mode
   sends UBX and `$PUBX` configuration messages (EdgeTX's GPS auto-detection, at each baud rate it tries): none of it
   is a `TS1` frame with a valid CRC, so a GPS-mode radio never takes the pin.
-- **Back to NMEA:** after **90 s** without a valid request (`TSYNC_LINK_AUTO_HOLD_S`; the background `TIME` poll of
-  a monochrome radio runs every ~65 s, so it keeps the link), once the last reply is out the pin goes back to NMEA
+- **Back to NMEA:** after **90 s** without a valid request (`TSYNC_LINK_AUTO_HOLD_S`; the background `TIME` poll
+  keeps the link only while it asks every ~65 s: once the radio's clock is right it asks hourly, and the pin goes
+  back to NMEA in between), once the last reply is out the pin goes back to NMEA
   at the next sentence pair: whole sentences, with the stream's usual timing.
 - **No gap over 200 ms** on the pin while it carries NMEA (EdgeTX's GPS driver changes its baud rate after 200 ms of
   silence): it is the 100 ms stream of GPIO21; the switch back starts with a whole pair.
@@ -564,15 +565,22 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
 
 `radio/SCRIPTS/FUNCTIONS/tsync.lua`, run as a Global Function (*Lua Script* `tsync`) for the
 [LUA-only route](lua-only-route.md); it uses only `TIME`. It does nothing for the first 61 s after power-on (EdgeTX
-ignores clock updates then), then about every 65 s: drains the port, sends `TIME`, reads the reply for 1 s (one
+ignores clock updates then), then about every 65 s until the radio's clock is confirmed right, then once an hour
+(below): drains the port, sends `TIME`, reads the reply for 1 s (one
 re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
 more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
 is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
 subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It sends nothing in the minutes EdgeTX
 skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0: asks again in 20 s. `ER`: 65 s. No answer: it
-backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits. EdgeTX 2.12.6's own test build runs it as a
+backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits.
+**Confirmed:** right after each push it takes `d` = `getRtcTime()` (the radio's local clock, whole seconds) −
+(`utc` + the seconds since the request); the clock is right when −50420 ≤ `d` ≤ 50420 and (`d` + 20) mod 900 ≤ 40 (a time
+zone, ±14 h in 15 min steps, ±20 s) and `model.getSensor` shows the *Date* sensor. Then it asks next an hour after
+its last request (whatever the answer: a timeout, `ER` or `utc` 0 doesn't make the clock wrong); a push that fails
+the check puts it back on the 65 s pace. Every load starts unconfirmed, so it always pushes once
+([lua-only-route.md](lua-only-route.md#when-it-stops-asking)). EdgeTX 2.12.6's own test build runs it as a
 Global Function on an X10 and a Boxer target (`test/edgetx/run.sh`, `test/edgetx/tsync_real.cpp`). Host
-heap: 8 KB kept from source, 3 KB from stripped bytecode.
+heap: 9 KB kept from source, 3 KB from stripped bytecode.
 
 ## 7. Firmware update over the link
 

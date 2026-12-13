@@ -49,7 +49,8 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   are marked (from the saved settings; on EdgeTX 3.0 also which port is in LUA mode). The tool keeps asking meanwhile
   and says when it finds the ESP32.
 - **The LUA-only route** (a port in LUA mode, none in GPS mode): the Test page reads the ESP32's time with `TIME` and
-  says whether EdgeTX will correct the radio's clock (more than 20 s off) when `tsync` next sends it; it doesn't
+  says whether EdgeTX will correct the radio's clock (more than 20 s off) when `tsync` next sends it (every 65 s
+  until the clock is right, then hourly, and at every power-on or model change); it doesn't
   watch a GPS port. If the clock is off, **Set the clock now** asks `TIME` again and hands that fresh value to EdgeTX
   exactly as `tsync.lua` would (the same *Date* sensor, date then time), then reads the clock 1.5 s later and says
   whether EdgeTX took it. That is safe while the tool is open: `tsync.lua` is paused then, and EdgeTX applies its

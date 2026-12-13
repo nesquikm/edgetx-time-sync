@@ -26,9 +26,12 @@ do
   local code = string.gsub(string.gsub(SRC, "%-%-[^\n]*", ""), "\"[^\"\n]*\"", "\"\"") -- no comments, no strings
   check(not string.find(code, "[^/]/[^/]"), "tsync: no float division '/' (only '//')")
   check(not string.find(code, "%^"), "tsync: no '^' (a float power)")
-  for _, bad in ipairs({ "math.floor", "math.ceil", "2^", "os.", "io.", "lcd.", "lvgl", "model.", "%f[%w]print%(" }) do
+  for _, bad in ipairs({ "math.floor", "math.ceil", "2^", "os.", "io.", "lcd.", "lvgl", "%f[%w]print%(" }) do
     check(not string.find(code, bad, 1, bad ~= "%f[%w]print%("), "tsync: doesn't use " .. bad)
   end
+  local _, nmodel = string.gsub(code, "model%.", "")
+  local _, ngs = string.gsub(code, "model%.getSensor%(", "")
+  check(nmodel == 1 and ngs == 1, "tsync: of model.* only model.getSensor, once")
   check(string.find(SRC, "^%-%- TimeSync background clock") ~= nil, "tsync: header")
   check(string.find(SRC, "0x5453, subId 0, instance 1", 1, true) ~= nil, "tsync: the header names the sensor")
   check(#"tsync" <= 8, "a Global Function script name has at most 8 characters (LEN_FUNCTION_NAME)")
@@ -49,12 +52,40 @@ local function decode_dt(v)
   return { time = true, hour = (u >> 24) & 0xFF, min = (u >> 16) & 0xFF, sec = (u >> 8) & 0xFF }
 end
 
+local function secs(y, mo, d, h, mi, s)
+  -- days from civil (H. Hinnant), independent of the script
+  if mo <= 2 then y = y - 1 end
+  local era = y // 400
+  local yoe = y - era * 400
+  local mp = mo > 2 and mo - 3 or mo + 9
+  local doy = (153 * mp + 2) // 5 + d - 1
+  local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+  return (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + s
+end
+
 -- o: ring = n (a receive ring of n bytes, n-1 usable, silent overwrite as on the STM32 DMA ring;
 -- default: unlimited), noport = true (no LUA port: reads "", writes vanish), nilread = true
--- (serialRead returns nil), esp = fake ESP32 options
+-- (serialRead returns nil), esp = fake ESP32 options.
+-- The clock: without o.rtc the radio has no getRtcTime (as without RTCLOCK) and nothing reacts to the
+-- pushes. With o.rtc = the radio's clock (local Unix seconds) at o.t0, it ticks with getTime, and the
+-- pushes reach EdgeTX's rtcAdjust as in rtc.cpp:458-494 when the model has the sensor (o.nosensor: it
+-- hasn't) and Adjust RTC is on (o.adjust == false: off): the time zone o.tz (seconds), a 60 s window that
+-- starts closed at boot and is used up by every evaluated push, the skipped minutes, the 20 s threshold.
 local function radio(o)
   o = o or {}
-  local R = { t = o.t0 or 0, rx = "", tx = {}, pushes = {}, reads = 0, sets = 0, lost = 0 }
+  local R = { t = o.t0 or 0, rx = "", tx = {}, pushes = {}, reads = 0, sets = 0, lost = 0, adjusts = 0, scans = 0,
+    last_adj = 0 }
+  R.base, R.bt = o.rtc, R.t
+  function R.rtc() return R.base + (R.t - R.bt) // 100 end
+  function R.set_rtc(v) R.base, R.bt = v, R.t end
+  local function rtc_adjust(dt, tm)
+    if R.t - R.last_adj <= 6000 then return end
+    R.last_adj = R.t
+    if not dt or (tm.hour == 0 and tm.min == 0) or (tm.hour == 23 and tm.min == 59) then return end
+    local new = secs(dt.year, dt.mon, dt.day, tm.hour, tm.min, tm.sec) + (o.tz or 0)
+    local diff = R.rtc() - new
+    if diff > 20 or diff < -20 then R.set_rtc(new) R.adjusts = R.adjusts + 1 end
+  end
   local function deliver(bytes)
     if o.noport then return end
     R.rx = R.rx .. bytes
@@ -90,13 +121,29 @@ local function radio(o)
     end,
     setTelemetryValue = function(id, sub, inst, value, unit, prec, name)
       R.sets = R.sets + 1
+      local dt = decode_dt(value)
       R.pushes[#R.pushes + 1] = { t = R.t, id = id, sub = sub, inst = inst, v = value, unit = unit, prec = prec,
-        name = name, dt = decode_dt(value) }
+        name = name, dt = dt }
+      if o.rtc and not o.nosensor and o.adjust ~= false and id == ID and sub == SUB and inst == INST and
+        unit == UNIT_DATETIME then
+        if dt.date then R.date = dt else rtc_adjust(R.date, dt) end
+      end
       return false -- what EdgeTX returns for a stored value (true only when a sensor was just created)
     end,
     UNIT_DATETIME = UNIT_DATETIME,
+    getRtcTime = o.rtc and function() return R.rtc() end,
+    model = { getSensor = function(i) -- 60 slots (MAX_TELEMETRY_SENSORS), the Date sensor in slot 5
+      check(math.type(i) == "integer" and i >= 0, "model.getSensor(i): i a non-negative integer")
+      R.scans = R.scans + 1
+      if i >= 60 then return nil end
+      if i == 5 and not o.nosensor then return { type = 0, name = "Date", unit = 39, prec = 0, id = ID, instance = INST } end
+      if i == 2 then return { type = 0, name = "Othr", unit = 0, prec = 0, id = ID, instance = 2 } end
+      if i == 3 then return { type = 1, name = "Calc", unit = 0, prec = 0, formula = 0 } end
+      return { type = 0, name = "", unit = 0, prec = 0, id = 0, instance = 0 }
+    end },
   })
   R.script = C.loadfile_in(PATH, env)()
+  function R.reload() R.script = C.loadfile_in(PATH, env)() end -- EdgeTX reloads it on a model load
   function R.step(n, dt)
     for _ = 1, n or 1 do
       R.t = R.t + (dt or 5)
@@ -141,17 +188,6 @@ local function esp(R, o)
     R.deliver((E.junk or "") .. rep)
   end
   return E
-end
-
-local function secs(y, mo, d, h, mi, s)
-  -- days from civil (H. Hinnant), independent of the script
-  if mo <= 2 then y = y - 1 end
-  local era = y // 400
-  local yoe = y - era * 400
-  local mp = mo > 2 and mo - 3 or mo + 9
-  local doy = (153 * mp + 2) // 5 + d - 1
-  local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-  return (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + s
 end
 
 -- the two pushes of one reply, checked against utc
@@ -628,6 +664,230 @@ do -- a run while it waits for the reply never sends; at most 2 sends per reques
   R.step(19, 5)
   eq(#E.log, 1, "no second send within 1 s")
   count("one in flight")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. every 65 s only until the clock is confirmed right, then once an hour
+
+local U0 = secs(2026, 12, 13, 10, 20, 30)
+local OLD = secs(2020, 1, 1, 12, 0, 0)
+
+-- a radio with a clock (o: radio's options; o.rtc defaults to 2020) and an ESP32 whose UTC ticks with it
+local function live(o)
+  o.t0, o.rtc = o.t0 or 6100, o.rtc or OLD
+  local R = radio(o)
+  local E = esp(R, { utc = function() return U0 + (R.t - 6100) // 100 end })
+  return R, E
+end
+local function utc_now(R) return U0 + (R.t - 6100) // 100 end
+-- the ticks from each new request (not a retry) to the next
+local function gaps(R)
+  local g, last = {}, nil
+  for i, x in ipairs(R.tx) do
+    if i == 1 or x.line ~= R.tx[i - 1].line then
+      if last then g[#g + 1] = x.t - last end
+      last = x.t
+    end
+  end
+  return g
+end
+-- after the first reply: was it confirmed (nothing asked in the next 70 s)?
+local function quiet_after_first(R, E)
+  R.step(2)
+  R.step(1400, 5)
+  return #E.log == 1
+end
+
+do -- set, confirmed, quiet for an hour; then one TIME, one push (a no-op), quiet again
+  local o = { tz = 7200 }
+  local R, E = live(o)
+  R.step(2)
+  eq(#R.pushes, 2, "pushed")
+  eq(R.adjusts, 1, "EdgeTX set its clock")
+  eq(R.rtc(), utc_now(R) + 7200, "to UTC + the time zone")
+  local t_ask = R.tx[1].t
+  R.step(59 * 60 * 20, 5)
+  eq(#E.log, 1, "confirmed: no request for 59 min")
+  for _ = 1, 3 * 60 * 20 do if #E.log >= 2 then break end R.step(1, 5) end
+  eq(#E.log, 2, "one request about an hour later")
+  local dt = R.tx[2].t - t_ask
+  check(dt >= 360000 and dt <= 360005, "... 60 min after the last one: " .. dt)
+  R.step(2)
+  eq(#R.pushes, 4, "the hourly check pushes too")
+  eq(R.adjusts, 1, "a no-op: the clock is right")
+  R.step(59 * 60 * 20, 5)
+  eq(#E.log, 2, "confirmed again: quiet for another hour")
+  R.step(2 * 60 * 20, 5)
+  eq(#E.log, 3, "and the next hourly check")
+  count("confirmed: hourly")
+end
+
+do -- unconfirmed: keeps the 65 s pacing. No sensor (EdgeTX ignores the push): the clock stays wrong
+  for _, c in ipairs({
+    { o = { tz = 7200, nosensor = true }, what = "no sensor, clock 2020" },
+    { o = { tz = 7200, nosensor = true, rtc = U0 + 7200 }, what = "no sensor, the clock already right" },
+    { o = { tz = 7200, adjust = false }, what = "Adjust RTC off, clock 2020" },
+    { o = { tz = 7200, adjust = false, rtc = U0 + 7200 + 21 }, what = "Adjust RTC off, the clock 21 s off" },
+  }) do
+    local R, E = live(c.o)
+    R.step(1)
+    R.step(10 * 60 * 20, 5) -- 10 min
+    eq(R.adjusts, 0, c.what .. ": the clock never set")
+    local g = gaps(R)
+    check(#E.log >= 9 and #g >= 8, c.what .. ": still asking: " .. #E.log)
+    local good = true
+    for _, x in ipairs(g) do if x < 6500 or x > 6510 then good = false end end
+    check(good, c.what .. ": every 65 s (" .. table.concat(g, " ") .. ")")
+    eq(#R.pushes, 2 * #E.log, c.what .. ": every reply pushed")
+  end
+  -- the sensor scan only runs once the clock check passes: never for a clock in 2020
+  local R = live({ tz = 7200, nosensor = true })
+  R.step(1) R.step(3000, 5)
+  eq(R.scans, 0, "clock 2020: no sensor scan")
+  R = live({ tz = 7200, nosensor = true, rtc = U0 + 7200 })
+  R.step(2)
+  eq(R.scans, 61, "clock right, no sensor: one scan of the 60 slots per reply")
+  R = live({ tz = 7200 })
+  R.step(2)
+  eq(R.scans, 6, "the sensor in slot 5: the scan stops there")
+  count("unconfirmed: 65 s")
+end
+
+do -- a time zone it cannot know: every EdgeTX zone (-12:00 .. +14:00 in 15 min steps) is confirmed
+  local n = 0
+  for q = -48, 56 do
+    local R, E = live({ tz = q * 900 })
+    if not check(quiet_after_first(R, E), "zone " .. q * 15 .. " min: confirmed") then break end
+    eq(R.rtc(), utc_now(R) + q * 900, "zone " .. q * 15 .. " min: the clock set")
+    n = n + 1
+  end
+  eq(n, 105, "all 105 zones")
+  -- Adjust RTC off, so the push changes nothing: the clock as it is decides. d = clock - UTC
+  for _, c in ipairs({ { 0, true }, { 20, true }, { -20, true }, { 21, false }, { -21, false }, { 300, false },
+    { 1800, true }, { 1800 + 21, false }, { 2700 - 20, true }, { 50400, true }, { 50400 + 20, true },
+    { -43200 - 20, true }, { -50400, true }, { 50400 + 900, false }, { -50400 - 900, false }, { 50400 + 21, false },
+    { 3600, true }, { -3600, true }, { 5 * 3600 + 30 * 60, true }, { 5 * 3600 + 45 * 60 + 19, true },
+    { 9 * 3600 + 30 * 60 - 25, false }, { 86400, false } }) do
+    local R, E = live({ tz = 0, adjust = false, rtc = U0 + c[1] })
+    eq(quiet_after_first(R, E), c[2], "clock - UTC = " .. c[1] .. " s, push ignored")
+  end
+  count("time zones")
+end
+
+do -- the reply's age counts: read 1.5 s after the request, utc is a second older than now
+  for _, c in ipairs({ { 19, true }, { 20, false } }) do
+    local R = radio({ t0 = 6100, rtc = U0 + c[1], tz = 0, adjust = false })
+    local E = esp(R, { mode = "silent", utc = U0 })
+    R.t = 6100 R.script.run()
+    R.t = 6200 R.script.run() -- the retry
+    R.deliver(L.encode_frame(E.ids[1], { "OK", tostring(U0), "0" }))
+    R.t = 6350 R.script.run() -- read 1.5 s after the retry: the clock reads U0 + c[1] + 2
+    eq(#R.pushes, 2, "late reply: pushed")
+    E.mode = "ok"
+    R.step(1400, 5)
+    eq(#E.log == 2, c[2], "late reply, clock " .. c[1] + 2 .. " s ahead of utc (" .. c[1] + 1 .. " s of now): confirmed")
+  end
+  count("reply age")
+end
+
+do -- a clock a whole hour off (DST, a time zone changed): still pushed first, EdgeTX corrects it
+  for _, off in ipairs({ 3600, -3600, 2 * 3600, 900 }) do
+    local R, E = live({ tz = 3600, rtc = U0 + 3600 + off })
+    check(quiet_after_first(R, E), "off by " .. off .. " s: confirmed")
+    eq(#R.pushes, 2, "off by " .. off .. " s: pushed")
+    eq(R.adjusts, 1, "off by " .. off .. " s: EdgeTX corrected it")
+    eq(R.rtc(), utc_now(R) + 3600, "off by " .. off .. " s: now UTC + the time zone")
+  end
+  count("an hour off")
+end
+
+do -- the hourly check finds the clock wrong (changed by hand meanwhile)
+  local o = { tz = -18000 }
+  local R, E = live(o)
+  R.step(2)
+  R.step(30 * 60 * 20, 5)
+  R.set_rtc(R.rtc() + 300) -- 5 min off
+  R.step(31 * 60 * 20, 5)
+  eq(#E.log, 2, "the hourly check")
+  eq(R.adjusts, 2, "it pushed, EdgeTX corrected the clock")
+  check(math.abs(R.rtc() - (utc_now(R) - 18000)) <= 1, "right again")
+  R.step(10 * 60 * 20, 5)
+  eq(#E.log, 2, "confirmed again: quiet")
+  -- the same, but the push can't land (the sensor gone): back to every 65 s
+  R, E = live(o)
+  R.step(2)
+  R.step(30 * 60 * 20, 5)
+  o.nosensor = true
+  R.set_rtc(R.rtc() + 300)
+  R.step(31 * 60 * 20, 5)
+  eq(#E.log, 2, "the hourly check")
+  R.step(10 * 60 * 20, 5)
+  local g = gaps(R)
+  check(#g >= 9 and g[#g] >= 6500 and g[#g] <= 6510, "the check failed: every 65 s again (" .. table.concat(g, " ") .. ")")
+  count("hourly check fails")
+end
+
+do -- confirmed, the hourly check unanswered, ER or utc 0: the clock is still right, ask in an hour
+  for _, mode in ipairs({ "silent", "er", "zero" }) do
+    local R, E = live({ tz = 0 })
+    R.step(2)
+    if mode == "zero" then E.utc = 0 else E.mode = mode end
+    R.step(60 * 60 * 20 + 20, 5)
+    eq(#E.log, mode == "silent" and 3 or 2, mode .. ": the hourly check (+ one retry)")
+    R.step(58 * 60 * 20, 5)
+    eq(#E.log, mode == "silent" and 3 or 2, mode .. ": then quiet for an hour, no 65 s back-off")
+    R.step(2 * 60 * 20, 5)
+    eq(#E.log, mode == "silent" and 5 or 3, mode .. ": asked again an hour later")
+  end
+  count("confirmed: no answer")
+end
+
+do -- a model load reloads the script (storage/storage_common.cpp:310): it asks and pushes again at once
+  local R, E = live({ tz = 3600 })
+  R.step(2)
+  R.step(20 * 60 * 20, 5)
+  eq(#E.log, 1, "confirmed, quiet")
+  R.set_rtc(R.rtc() + 3600) -- wrong by an hour meanwhile
+  R.reload()
+  R.step(2)
+  eq(#E.log, 2, "reloaded: asks at once")
+  eq(#R.pushes, 4, "and pushes")
+  eq(R.rtc(), utc_now(R) + 3600, "EdgeTX corrected the clock")
+  R.step(1400, 5)
+  eq(#E.log, 2, "confirmed again")
+  -- a reload before 61 s after power-on still waits for EdgeTX's first minute
+  R = live({ tz = 0, t0 = 0 })
+  E = esp(R, { utc = U0 })
+  R.reload()
+  R.step(1219, 5)
+  eq(#E.log, 0, "nothing in the first 61 s")
+  count("reload")
+end
+
+do -- the skipped minutes: confirmed, an hourly check at 23:59 UTC pushes nothing and waits another hour
+  local R = radio({ t0 = 6100, rtc = OLD, tz = 0 })
+  local base = secs(2026, 12, 13, 22, 59, 30)
+  local E = esp(R, { utc = function() return base + (R.t - 6100) // 100 end })
+  R.step(2)
+  eq(R.adjusts, 1, "set at 22:59:30")
+  R.step(61 * 60 * 20, 5)
+  eq(#E.log, 2, "the hourly check at 23:59:30")
+  eq(#R.pushes, 2, "nothing pushed at 23:59")
+  R.step(58 * 60 * 20, 5)
+  eq(#E.log, 2, "quiet for another hour")
+  R.step(2 * 60 * 20, 5)
+  eq(#E.log, 3, "asked at 00:59")
+  eq(#R.pushes, 4, "pushed")
+  count("confirmed: skipped minute")
+end
+
+do -- no getRtcTime (a radio without RTCLOCK): as before, every 65 s, no sensor scan
+  local R = radio({ t0 = 6100 })
+  local E = esp(R)
+  R.step(1) R.step(10 * 60 * 20, 5)
+  check(#E.log >= 9, "no RTC: every 65 s: " .. #E.log)
+  eq(R.scans, 0, "no RTC: no sensor scan")
+  count("no RTC")
 end
 
 C.report("test_tsync")
