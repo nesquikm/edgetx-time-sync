@@ -204,9 +204,16 @@ strain relief, antenna placement) follow step 6, *Mount the board*, of the READM
 pio run -e supermini_esp32c3_crsf -t upload   # or xiao_esp32c3_crsf
 ```
 
-Without a toolchain: take `merged-supermini_esp32c3_crsf.bin` (or `merged-xiao_esp32c3_crsf.bin`) from a
-[release](../README.md#download-a-release) and flash it at **0x0** with the browser flasher. The CI artifact only
-holds the NMEA images; to build a merged CRSF image yourself, run `tools/merge_bin.sh supermini_esp32c3_crsf` (or
-`xiao_esp32c3_crsf`). It also writes a `firmware-*_crsf.bin` app image: that one isn't for USB. Always flash the
-merged image at 0x0, especially on a board that ran the NMEA build and was updated over the Lua link: an app image
-at 0x10000 can leave the old firmware running ([troubleshooting](../README.md#troubleshooting)).
+`-t upload` keeps the saved settings (networks, portal password). Without a toolchain, take the images from a
+[release](../README.md#download-a-release) and use the browser flasher:
+- first install (or to erase everything): `merged-supermini_esp32c3_crsf.bin` (or `merged-xiao_esp32c3_crsf.bin`)
+  at **0x0**, which erases saved networks and the portal password (the next portal is an open first setup);
+- update over USB, keeping settings: `update-supermini_esp32c3_crsf.bin` (or `update-xiao_esp32c3_crsf.bin`) at
+  **0xe000**. Never at 0x0: that stops the board booting until a merged image is flashed at 0x0 (nothing is
+  damaged).
+
+The CI artifact only holds the NMEA images; to build the CRSF images yourself, run
+`tools/merge_bin.sh supermini_esp32c3_crsf` (or `xiao_esp32c3_crsf`). It also writes a `firmware-*_crsf.bin` app
+image: that one isn't for USB. On a board that ran the NMEA build and was updated over the Lua link, flash the
+merged or the update image, never the app image: at 0x10000 it can leave the old firmware running
+([troubleshooting](../README.md#troubleshooting)).

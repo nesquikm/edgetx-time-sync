@@ -10,29 +10,45 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
 | File | What it is | Use it for |
 |---|---|---|
-| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (GPS on AUX1, Lua link on AUX2): bootloader + partitions + app | Any install over USB, at address **0x0** |
-| `merged-supermini_esp32c3.bin` | ESP32-C3 SuperMini, NMEA: bootloader + partitions + app | Any install over USB, at address **0x0** |
-| `merged-xiao_esp32c3_crsf.bin` | XIAO, [CRSF route]({{REPO_URL}}/blob/{{TAG}}/docs/crsf-bay.md): bootloader + partitions + app | Any install over USB, at address **0x0** |
-| `merged-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: bootloader + partitions + app | Any install over USB, at address **0x0** |
+| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (GPS on AUX1, Lua link on AUX2): bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
+| `merged-supermini_esp32c3.bin` | ESP32-C3 SuperMini, NMEA: bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
+| `merged-xiao_esp32c3_crsf.bin` | XIAO, [CRSF route]({{REPO_URL}}/blob/{{TAG}}/docs/crsf-bay.md): bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
+| `merged-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
+| `update-xiao_esp32c3.bin` | XIAO, NMEA: boot selection + app | Update over USB keeping the settings, at address **0xe000** (never 0x0) |
+| `update-supermini_esp32c3.bin` | SuperMini, NMEA: boot selection + app | Update over USB keeping the settings, at address **0xe000** (never 0x0) |
+| `update-xiao_esp32c3_crsf.bin` | XIAO, CRSF route: boot selection + app | Update over USB keeping the settings, at address **0xe000** (never 0x0) |
+| `update-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: boot selection + app | Update over USB keeping the settings, at address **0xe000** (never 0x0) |
 | `firmware-xiao_esp32c3.bin` | XIAO, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
 | `firmware-supermini_esp32c3.bin` | SuperMini, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
 | `TimeSync-lua-{{VERSION}}.zip` | The radio's TimeSync tool, laid out as on the SD card | Unzip onto the SD card's root |
 | `SHA256SUMS` | SHA-256 of every file above | Checking the downloads |
 
 A **XIAO image never goes onto a SuperMini** and vice versa (their LED and flash settings differ). The CRSF builds
-have no Lua link, so they come as merged images only. Over USB always flash the **merged** image at **0x0**, also
-when updating: it resets the boot selection, so the new firmware boots even after updates over the Lua link. A
-`firmware-*.bin` is not for USB (at 0x10000 it may leave the old firmware running; at 0x0 it doesn't boot).
+have no Lua link, so they come as merged and update images only. Over USB:
 
-## Flash over USB (first install, or any update over USB)
+- **First install (or to erase everything): `merged-<env>.bin` at 0x0, which erases saved networks and the portal
+  password.** It covers the settings area (NVS) with blank flash; the next setup portal is an open first setup again.
+- **Update over USB, keeping settings: `update-<env>.bin` at 0xe000.** It starts after the settings area and resets
+  the boot selection, so the new firmware boots even after updates over the Lua link. `pio run -t upload` and an
+  update over the Lua link keep the settings too.
+
+> ⚠️ **`update-<env>.bin` at 0x0 stops the board booting** (it overwrites the bootloader). Nothing is damaged: flash
+> `merged-<env>.bin` at **0x0** and it boots again (with the settings erased).
+
+A `firmware-*.bin` is not for USB (at 0x10000 it may leave the old firmware running; at 0x0 it doesn't boot).
+
+## Flash over USB
 
 XIAO: **attach the U.FL antenna before the first USB power-up**, flashing included.
 
 - In the browser (Chrome or Edge): Espressif's web flasher (esptool-js), **https://espressif.github.io/esptool-js/**.
   Connect the board (if it doesn't connect: hold **BOOT**, tap **RESET**, release **BOOT**), then flash
-  `merged-<env>.bin` at address **0x0**.
-- Or from a terminal: `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin` (esptool v5 spells it
-  `esptool --chip esp32c3 write-flash 0x0 merged-<env>.bin`).
+  `merged-<env>.bin` at address **0x0** (first install; erases the settings) or `update-<env>.bin` at address
+  **0xe000** (update; keeps them).
+- Or from a terminal, first install: `esptool.py --chip esp32c3 write_flash 0x0 merged-<env>.bin`; update:
+  `esptool.py --chip esp32c3 write_flash 0xe000 update-<env>.bin` (esptool v5 spells them
+  `esptool --chip esp32c3 write-flash 0x0 merged-<env>.bin` and
+  `esptool --chip esp32c3 write-flash 0xe000 update-<env>.bin`).
 
 ## Update from the radio (NMEA builds with the Lua link wired)
 
