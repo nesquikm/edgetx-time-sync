@@ -138,8 +138,9 @@ esptool merge_bin -o "$out" --flash_mode dio --flash_size 4MB \
 # patches those into an image at the bootloader's address (0x0), and there is none here.
 esptool merge_bin -o "$upd" --target-offset 0xe000 \
   0xe000 "$boot_app0" 0x10000 "$b/firmware.bin"
-# It must be the merged image's tail, byte for byte (cmp's skip operands: GNU and BSD cmp alike).
-cmp -s "$upd" "$out" 0 $((0xe000)) && [ "$(wc -c <"$upd")" -eq $(($(wc -c <"$out") - 0xe000)) ] || {
+# It must be the merged image's tail, byte for byte, and as long (GNU and BSD cmp alike take the
+# skip operands, and both fail at the end of either file).
+cmp -s "$upd" "$out" 0 $((0xe000)) || {
   rm -f "$out" "$upd"
   die "$upd isn't the tail of $out from 0xe000 on: both removed"
 }
