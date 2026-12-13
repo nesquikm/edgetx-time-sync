@@ -80,10 +80,11 @@ own pull-up makes the high level.
 When can the ESP32 be off with the radio on?
 - **Its supply is a switched port** (*Port power* in EdgeTX) and that switch is turned off: by hand, by the
   power-toggle portal trick, or because the ESP32 takes its power from a **different** port than the one whose TX it
-  listens to. Switched ports: AUX1 on TX16S MK3, TX15, GX15, H17, TX16S, F16, V16, GX10, T15 H7, V15; AUX2 on TX16S
-  MK3, TX15, GX15, H17, TX16S, T16 ([radios.md](radios.md)).
-- **Not** when the supply is on whenever the radio is on: an always-on 5 V header, a 3.3 V pad, or a separate supply
-  that is off only when the radio is off. Then the diode is optional; keep both resistors.
+  listens to. Ports with a *Port power* switch in the firmware: AUX1 on TX16S MK3, TX15, GX15, H17, TX16S, F16, V16,
+  GX10, T15 H7, V15; AUX2 on TX16S MK3, TX15, GX15, H17, TX16S, T16 (on the T16 it probably drives a module-enable
+  pad, not the supply, 🟡) ([radios.md](radios.md)).
+- **Not** when the supply is on whenever the radio is on: an always-on 5 V header, or a separate supply that is off
+  only when the radio is off. Then the diode is optional; keep both resistors.
 
 If you keep a switched port's *Port power* **ON** and open the setup portal with the radio tool's **Portal**
 button instead of the power-toggle trick, the diode is optional there too. That is the recommended one-connector
@@ -139,7 +140,7 @@ regulate it down (§1.5). What the radio's connector offers decides how you powe
 
 | The connector offers | Radios (see [radios.md](radios.md)) | Power the ESP32 from | Diode (§1.3) |
 |---|---|---|---|
-| **5 V, switched by *Port power*** | TX16S MK3, TX16S MK1/MK2, TX15, GX15, H17, F16, V16, GX10, T15 H7, V15 (EXT port) | the connector's 5V pin; keep its *Port power* ON | only if that 5 V can be off while the radio is on |
+| **5 V, switched by *Port power*** | TX16S MK3, TX16S MK1/MK2, TX15, V15 (EXT port) (🟡 silkscreen or reports). The firmware also has a *Port power* switch on GX15, H17, F16, V16, GX10 and T15 H7, but what their connector carries is ❓: measure | the connector's 5V pin; keep its *Port power* ON | only if that 5 V can be off while the radio is on |
 | **5 V, always on** | Boxer "BLE" header, MT12 "+" (🟡 both) | the connector's 5V pin; check that it is **off with the radio off**, or the ESP32 keeps running and drains the battery | optional |
 | **3.3 V only** | Jumper T16 and T18 AUX1 pads, T15 (F429) header, FrSky X10 P2, maybe Zorro | a **separate supply** (below). Do not run Wi-Fi from the radio's MCU rail: its current budget is unknown | optional if that supply is off whenever the radio is off |
 | **no power pin** | HelloRadioSky V12 | a separate supply | as above |

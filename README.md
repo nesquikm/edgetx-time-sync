@@ -35,8 +35,9 @@ device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cp
 
 1. At power-up the ESP32 joins a known Wi-Fi network at **8.5 dBm** transmit power, asks NTP for the time, and
    **switches Wi-Fi off**. That normally takes a few seconds.
-2. From then on it hands the radio UTC from its own clock: as an NMEA GPS (status `V` until it has synced, then `A`),
-   as an answer to a Lua script, or as a CRSF frame.
+2. From then on it hands the radio UTC from its own clock: as an NMEA GPS (status `V` until it has synced, then `A`;
+   GGA always carries fix quality 0, so the radio never shows a fake position), as an answer to a Lua script, or as
+   a CRSF frame.
 3. EdgeTX, with *Adjust RTC* on, calls `rtcAdjust()`. That function checks at most once a minute and only corrects
    the clock if it is **more than 20 s off**. It adds your *Time zone* setting.
 

@@ -49,6 +49,8 @@ flashing included.
 - **Power:** from the port's 5 V pin only if it reads 4.75–5.25 V. A 3.3 V pad or no power pin: a separate 5 V supply
   that is off whenever the radio is off. A pack voltage: a buck converter
   ([electrical.md §1.4](electrical.md#14-where-the-esp32-gets-its-power)). Take 5 V from exactly one connector.
+- **Never plug USB into the ESP32 while it is wired to the radio:** its 5V pad is USB VBUS. Unplug it from the radio
+  first ([electrical.md §1.6](electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 
 <!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
 These four wires serve every port mode: **GPS** (the ESP32 sends NMEA on GPIO6 until the radio's Lua script talks to

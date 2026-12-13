@@ -98,7 +98,7 @@ does not cover that.
 | [Horus X12S](#horus-x12s) | built-in GPS | ✅ fw (AUX1) | ✅ JR | **buck from the 9.6 V NiMH pack** | medium |
 | [X10 Express, X9D+ 2019, X7 ACCESS](#frsky-radios-with-the-crsf-bay-route-only) | — | — | ✅ JR | bay | high (source) |
 | [Taranis X9E / X9E Hall](#taranis-x9e--x9e-hall) | custom | ✅ fw | ✅ JR | ❓ | high (source), location ❓ |
-| [Taranis X9D / X9D+ (2014)](#taranis-x9d--x9d-2014) | — | ❓ (EdgeTX 2.11 only) | — | battery-bay port | high |
+| [Taranis X9D / X9D+ (2014)](#taranis-x9d--x9d-2014) | — | ❓ (EdgeTX 2.11 only) | — | buck from VMAIN (pack) | high |
 | [QX7, X9 Lite, X-Lite](#radios-that-cannot-be-done) | — | — | — | — | high |
 | **FlySky** | | | | | |
 | [NV14, EL18, PL18, PL18EV, PL18U, NB4+, ST16, PA01](#flysky) | — | — | ✅ in principle | bay | medium-low |
@@ -161,7 +161,7 @@ Target `tx16s` (the same firmware for MK1, MK2, the Max editions and the Eachine
   belongs to the gimbals, and its power is always on (same issue, a user 🟡). Connector type ❓.
 - **Firmware:** the same pins and power switches as the MK3: AUX1 = UART5 PB6/PB5, power PB7; AUX2 = USART3, power
   PC13 (`targets/tx15/hal.h:495-519` ✅). So the MK3 install probably carries over (🟡), but measure.
-- **Reports:** a BN-220 GPS on AUX1 in GPS mode works
+- **Reports:** a Beitian BE-220 GPS on AUX1 in GPS mode works
   ([EdgeTX #6988](https://github.com/EdgeTX/edgetx/issues/6988) 🟡).
 - **Caveat:** the TX15 manual V1.5 says "EdgeTX (requires version 3.0.0 or later)"
   ([PDF](https://cdn.shopify.com/s/files/1/0701/8066/7584/files/TX15_manual_V1.5_bee3e99d-7e1e-4d5b-bbe6-d559712e03cd.pdf) ✅).
@@ -402,7 +402,8 @@ New on main (EdgeTX 3.0), not in 2.12 (main `fw.json:3`). No AUX port, nano bay
 ### Taranis X9E / X9E Hall
 
 - **Firmware:** AUX1 = USART3 (`targets/taranis/CMakeLists.txt:35` ✅). Bluetooth uses USART6, so they coexist.
-- **Port: ❓** where USART3 lands and at what level is unknown. The manual shows no such port.
+- **Port: ❓** where USART3 lands and at what level is unknown. The manual's panel drawing shows no such port (🟡
+  search summary of the manual).
 - **3.0:** the X9E Hall has no prebuilt firmware on main (dropped from `fw.json`); a self-build is still possible.
 - **Bay:** JR.
 
@@ -412,8 +413,9 @@ New on main (EdgeTX 3.0), not in 2.12 (main `fw.json:3`). No AUX port, nano bay
   ([EdgeTX notice](https://hackmd.io/@edgetx/B12oQyQKye) ✅). So no CRSF route (it needs 2.12.1).
 - **Port:** an external JST-PH 2 mm 4-pin port in the battery bay: GND, VMAIN ("battery voltage, software
   switched"), UART_T, UART_R. It uses **RS-232 polarity**: logic 0 = 3.3 V, logic 1 = 0 V, idle 0 V
-  ([OpenTX wiki, Taranis IO ports](https://github.com/opentx/opentx/wiki/Taranis-IO-ports) 🟡). The ESP32's TX would
-  have to be inverted, which this firmware does not do ❓.
+  ([OpenTX wiki, Taranis IO ports](https://github.com/opentx/opentx/wiki/Taranis-IO-ports) 🟡). Both directions
+  are inverted, and this firmware does not invert its link: not supported. VMAIN is the pack voltage: a buck, never
+  the ESP32's 5V pad.
 - **LUA-only route on 2.11: ❓ untested.** The same Lua and sensor code exists at v2.11.9
   (`lua/api_general.cpp:1999-2019`, `telemetry/telemetry_sensors.cpp:139-152` @v2.11.9, checked 2026-12-13).
 

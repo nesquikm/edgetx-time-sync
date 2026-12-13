@@ -20,6 +20,11 @@ power and both signals. Each signal wire has a 1 kΩ resistor at the ESP32 end. 
   to GPS. The ESP32 answers the tool on the same wires, and goes back to sending NMEA about 90 s after the tool's
   last request.
 
+<!-- PENDING: LUA-only route (background Lua script) -->
+The same cable also serves the [LUA-only route](lua-only-route.md): leave AUX1 in **LUA** for good. The tool is then
+always available, but every model needs a *Date* sensor and the Global Function must run. GPS mode needs only
+*Adjust RTC*, so it stays the simpler choice.
+
 Two alternatives: [two connectors](#alternative-two-connectors) (GPS and the tool at the same time), and the
 [back module bay](#alternative-the-back-module-bay) (no case opening).
 
