@@ -132,6 +132,8 @@ local function world(o)
     else
       queue[#queue + 1] = { at = W.t + 1, bytes = string.sub(line, 1, w) }
       E.pending, E.pend_t = line, W.t
+      E.pieces = (E.pieces or 0) + 1
+      if E.deaf_after_piece then E.deaf_until, E.deaf_after_piece = W.t + E.deaf_after_piece, nil end
     end
   end
   local function list()
@@ -182,10 +184,34 @@ local function world(o)
     return { "ER", "UNKNOWN" }
   end
   local inbuf = ""
-  local function esp_line(line)
-    if not E.online then return end
+  -- A hold-up (a sync attempt's blocking scan): E.blind = {from, to} ticks after SYNC, or E.deaf_until.
+  -- As in the firmware (spec §5), what arrives meanwhile waits in the receive buffer and is handled
+  -- afterwards, in order: a request identical to the one just handled from that backlog gets no reply,
+  -- a "+" line gets its piece each time, and a pending reply survives the hold-up (§3.1 step 4).
+  local function deaf()
+    if E.deaf_until and W.t < E.deaf_until then return true end
     local since = E.sync_t0 and W.t - E.sync_t0
-    if E.blind and since and since >= E.blind[1] and since < E.blind[2] then E.unheard = (E.unheard or 0) + 1 return end
+    return E.blind ~= nil and since ~= nil and since >= E.blind[1] and since < E.blind[2]
+  end
+  W.deaf = deaf
+  local esp_line
+  function E.resume()
+    if not E.backlog or #E.backlog == 0 or deaf() then return end
+    local b = E.backlog
+    E.backlog, E.dup = {}, nil
+    if E.pending and not E.old_fw then E.pend_t = W.t end -- (before 2026-12-13 the hold-up counted)
+    for _, l in ipairs(b) do esp_line(l, true) end
+    E.dup = nil
+  end
+  esp_line = function(line, queued)
+    if not E.online then return end
+    if not queued and deaf() then
+      E.unheard = (E.unheard or 0) + 1
+      if E.lose_held then return end -- (the old fake: lines sent during a hold-up are lost)
+      E.backlog = E.backlog or {}
+      E.backlog[#E.backlog + 1] = line
+      return
+    end
     local off = string.match(line, "^%+(%d+)$")
     if off then
       E.plus = E.plus + 1
@@ -201,6 +227,10 @@ local function world(o)
     end
     local fr = L.parse(line, "request")
     if not fr then E.bad = (E.bad or 0) + 1 return end
+    if queued then
+      if E.dup == line then E.dups = (E.dups or 0) + 1 return end
+      E.dup = line
+    end
     if E.sync_script then E.sync_script(E, W) end
     if E.drop and E.drop > 0 then
       E.drop = E.drop - 1
@@ -209,7 +239,10 @@ local function world(o)
     end
     local rep = answer(fr)
     local line_out = L.encode_frame(fr.id, rep)
-    send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN" or #line_out <= 30) -- §3.1: <= 30 B whole
+    if E.garble and E.garble > 0 then E.garble = E.garble - 1 line_out = "TS1 " .. string.sub(line_out, 6) end
+    -- §3.1: <= 30 B whole (E.old_fw: firmware before 2026-12 paced those too)
+    send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN" or (#line_out <= 30 and not E.old_fw))
+    if fr.word == "SYNC" and E.sync_deaf then E.deaf_until = W.t + E.sync_deaf end
   end
   local sensors = o.sensors or { { type = 0, name = "Date", id = 0x5453, instance = 1, unit = 39 } }
   local files = { ["/RADIO/radio.yml"] = o.yml }
@@ -306,6 +339,7 @@ local function world(o)
     for k = 1, n or 1 do
       W.t = W.t + 5
       if k % 20 == 0 and E.utc_live ~= false then E.utc = E.utc + 1 W.radio = W.radio + 1 end
+      E.resume()
       local keep = {}
       for _, q in ipairs(queue) do
         if q.at <= W.t then deliver(q.bytes) else keep[#keep + 1] = q end
@@ -451,17 +485,25 @@ end
 -- ---------------------------------------------------------------------------------------------
 -- 4. the link: pacing, timeouts and RXWIN again, old firmware, noise, the 32-byte ring
 
-do -- every request after a timeout is preceded by RXWIN again (the ESP32 may have restarted)
+do -- a timeout that brought bytes but no reply: RXWIN again (the ESP32 may have restarted), then the
+  -- same request; a silent one: the same line once more, without RXWIN (a hold-up, most likely)
   local W = world({ yml = yml() })
   W.start() W.open(1)
   check(W.wait("Network home"), "status up")
-  W.E.drop = 1 -- the next request gets no reply
+  W.E.garble = 1 -- the next reply arrives damaged
   local n = #W.E.log
   W.tick(400)
   local got = {}
   for i = n + 1, #W.E.log do got[#got + 1] = W.E.log[i] end
   local s = table.concat(got, ",")
-  check(has(s, "STATUS!,RXWIN 24,STATUS"), "after a timeout: RXWIN, then the same request: " .. s)
+  check(has(s, "STATUS,RXWIN 24,STATUS"), "after a damaged reply's timeout: RXWIN, then the same request: " .. s)
+  W.E.drop = 1 -- the next request gets no reply at all
+  n = #W.E.log
+  W.tick(400)
+  got = {}
+  for i = n + 1, #W.E.log do got[#got + 1] = W.E.log[i] end
+  s = table.concat(got, ",")
+  check(has(s, "STATUS!,STATUS") and not has(s, "STATUS!,RXWIN"), "after a silent timeout: the request again, no RXWIN: " .. s)
   -- the re-send is the same line (same id)
   local lines = {}
   for _, wr in ipairs(W.writes) do if has(wr.s, " STATUS*") then lines[#lines + 1] = wr.s end end
@@ -501,7 +543,7 @@ do -- a firmware without pacing: RXWIN answered ER UNKNOWN; whole replies overfl
   check(W.wait("Update the ESP32 firmware", 600), "old firmware: update asked")
   W.tick(100)
   check(W.lost > 0, "old firmware: the long replies overflowed the ring")
-  check(has(W.text(), "Garbled reply") or has(W.text(), "No answer"), "old firmware: the overflow said: " .. W.text())
+  check(W.wait("Garbled reply", 400) or has(W.text(), "No answer"), "old firmware: the overflow said: " .. W.text())
   -- TIME needs no pacing: the Test page works with a firmware that has TIME
   W.open(2)
   check(W.wait("ESP32 UTC"), "old firmware: Test clock still works")
@@ -659,7 +701,94 @@ do
   check(W.wait("Synced.", 800), "sync: synced: " .. W.text())
   check(W.E.unheard and W.E.unheard > 0, "sync: the ESP32 really was deaf for a while")
   eq(W.E.log[2], "SYNC", "sync: SYNC after RXWIN")
+  eq(W.lost, 0, "sync: nothing lost from the 31-byte ring (no burst after the silence)")
+  local syncs = 0
+  for _, wr in ipairs(W.writes) do if has(wr.s, " SYNC*") then syncs = syncs + 1 end end
+  eq(syncs, 1, "sync: SYNC sent once")
+  check(not has(W.text(), "stopped answering"), "sync: not given up")
   count("sync")
+end
+
+do -- the silence right after SYNC's reply (the attempt's start), with requests sent meanwhile answered
+  -- late, as the firmware does: one STATUS (and one identical copy) in the backlog, no burst
+  local W = world({ yml = yml() })
+  W.E.sync_deaf = 700 -- 7 s, a slow scan
+  W.E.sync_script = function(E, Wd)
+    if not E.sync_t0 then return end
+    E.state = Wd.t - E.sync_t0 < 900 and "CONNECT" or "DONE"
+    if E.state == "DONE" then E.last = E.utc end
+  end
+  W.start() W.open(3)
+  check(W.wait("doesn't answer while it scans"), "sync stall: the silence explained")
+  check(W.wait("Synced.", 1000), "sync stall: synced: " .. W.text())
+  eq(W.lost, 0, "sync stall: nothing lost from the ring")
+  local syncs, statuses, rx = 0, 0, 0
+  for _, wr in ipairs(W.writes) do
+    if wr.t > W.E.sync_t0 and wr.t < W.E.sync_t0 + 700 then
+      if has(wr.s, " SYNC*") then syncs = syncs + 1 end
+      if has(wr.s, " STATUS*") then statuses = statuses + 1 end
+      if has(wr.s, " RXWIN ") then rx = rx + 1 end
+    end
+  end
+  eq(syncs, 0, "sync stall: SYNC never re-sent during the silence")
+  eq(statuses, 2, "sync stall: one STATUS and one copy of it during the silence")
+  eq(rx, 0, "sync stall: no RXWIN during the silence")
+  eq(W.E.dups, 1, "sync stall: the copy got no reply of its own (firmware dedupe)")
+  count("sync")
+end
+
+do -- a hold-up right after a paced reply's first piece: one "+24", kept until the ESP32 is back
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "piece stall: status up")
+  W.E.deaf_after_piece = 600 -- the next paced reply's first piece, then 6 s of silence
+  local lost0 = W.lost
+  local t0 = W.t
+  W.tick(260) -- 13 s
+  local until_t = W.E.deaf_until or 0
+  check(until_t > t0, "piece stall: the ESP32 went deaf after a piece")
+  local plus, reqs = {}, 0
+  for _, wr in ipairs(W.writes) do
+    if wr.t > until_t - 600 and wr.t < until_t then -- (the request itself went just before)
+      if string.sub(wr.s, 1, 1) == "+" then plus[#plus + 1] = wr.s end
+      if string.sub(wr.s, 1, 4) == "TS1 " then reqs = reqs + 1 end
+    end
+  end
+  eq(table.concat(plus), "+24\n", "piece stall: +24 once, not again during the silence")
+  eq(reqs, 0, "piece stall: no request re-sent during the silence")
+  eq(W.lost, lost0, "piece stall: nothing lost from the ring")
+  check(has(W.text(), "Network home") and not has(W.text(), "No answer"), "piece stall: status read after it")
+  count("timeouts")
+end
+
+do -- a firmware before 2026-12 paces SYNC's OK STARTED too, then goes silent: its 24 bytes lack only the
+  -- LF; that is "started", not a timeout
+  local W = world({ yml = yml() })
+  W.E.old_fw, W.E.sync_deaf = true, 600
+  W.E.sync_script = function(E, Wd)
+    if not E.sync_t0 then return end
+    E.state = Wd.t - E.sync_t0 < 900 and "CONNECT" or "DONE"
+  end
+  W.start() W.open(3)
+  check(W.wait("Syncing", 60), "old pacing: SYNC's cut OK taken as started: " .. W.text())
+  local syncs = 0
+  for _, wr in ipairs(W.writes) do if has(wr.s, " SYNC*") then syncs = syncs + 1 end end
+  eq(syncs, 1, "old pacing: SYNC sent once")
+  count("sync")
+end
+
+do -- no reply at all: "No answer" only after 15 s; busy before that
+  local W = world({ yml = yml() })
+  W.E.online = false
+  W.start() W.open(1)
+  W.tick(200) -- 10 s
+  check(not has(W.text(), "No answer") and has(W.text(), "No reply yet"), "silence: busy at 10 s: " .. W.text())
+  local lines = 0
+  for _, wr in ipairs(W.writes) do if string.sub(wr.s, 1, 4) == "TS1 " then lines = lines + 1 end end
+  eq(lines, 2, "silence: the RXWIN line and one copy in 10 s")
+  check(W.wait("No answer", 120), "silence: no answer by 16 s")
+  check(W.t >= 1500, "silence: not before 15 s (" .. W.t .. ")")
+  count("timeouts")
 end
 
 do -- a sync that fails; SYNC refused

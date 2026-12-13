@@ -724,4 +724,70 @@ do -- the whole fixture conversation through the client: each x record's reply c
   count("client")
 end
 
+do -- heard: the time of the last line that parsed, any id (a late reply proves the ESP32 is there)
+  local p, c, res, req = new(100)
+  eq(c.heard, 100, "heard: starts at the client's creation")
+  req("HELLO")
+  p.now = 150 p.rx = "garbage\n" c.poll()
+  eq(c.heard, 100, "heard: noise doesn't count")
+  p.now = 160 p.rx = reply(0x1234, "OK", "1") c.poll()
+  eq(c.heard, 160, "heard: a foreign reply counts")
+  eq(#res, 0, "heard: ... without completing the request")
+  count("client")
+end
+
+do -- port.whole: RXWIN 0 before the first request only, its reply ignored
+  local p = mock_port(0)
+  p.whole = true
+  local c = L.new_client(p)
+  local res = {}
+  c.request("HELLO", {}, function(r) res[#res + 1] = r end)
+  eq(#p.tx, 2, "whole: two lines")
+  local w = L.parse(p.tx[1], "request")
+  check(w and w.word == "RXWIN" and w.fields[1] == "0" and #w.fields == 1, "whole: RXWIN 0 first")
+  local h = L.parse(p.tx[2], "request")
+  check(h and h.word == "HELLO" and h.id ~= w.id, "whole: then the request, its own id")
+  p.rx = reply(w.id, "ER", "UNKNOWN") .. reply(h.id, "OK", "1", "1.0", "XIAO", "5") c.poll()
+  eq(#res, 1, "whole: RXWIN's ER UNKNOWN ignored")
+  eq(res[1].ok, "1", "whole: HELLO answered")
+  c.request("STATUS", {}, function(r) res[#res + 1] = r end)
+  eq(#p.tx, 3, "whole: no RXWIN before the second request")
+  -- a timeout with nothing at all: re-sent as it was, no RXWIN
+  p.now = 100 c.poll()
+  eq(#p.tx, 4, "whole: plain re-send after a silent timeout")
+  eq(p.tx[4], p.tx[3], "whole: the same line")
+  -- a timeout that ended in a cut reply (a window someone else left): RXWIN 0, then the re-send;
+  -- the cut piece is dropped, so the whole reply that follows parses
+  local sid = idof(p.tx[3])
+  local full = reply(sid, "OK", "1", "1765000000", "1764999000", "DONE", "OFF", "SET", "S", "-61", "686F6D65",
+    "pool.ntp.org", "0", "0")
+  p.rx = string.sub(full, 1, 24) c.poll()
+  p.now = 200 c.poll()
+  eq(#p.tx, 6, "whole: RXWIN 0 and the re-send after a cut reply")
+  local w2 = L.parse(p.tx[5], "request")
+  check(w2 and w2.word == "RXWIN" and w2.fields[1] == "0", "whole: RXWIN 0 again")
+  eq(p.tx[6], p.tx[3], "whole: then the same line")
+  p.rx = reply(w2.id, "OK", "0") .. full c.poll()
+  eq(#res, 2, "whole: answered")
+  eq(res[2].ok, "1", "whole: the whole reply parsed (no piece glued in front)")
+  eq(res[2].state, "DONE", "whole: its fields")
+  count("client")
+end
+
+do -- without port.whole (the update transfer's client, tools that set a window): no RXWIN, but a cut
+   -- piece is still dropped at the timeout
+  local p, c, res, req = new(0)
+  req("STATUS")
+  eq(#p.tx, 1, "not whole: no RXWIN")
+  local sid = idof(p.tx[1])
+  local full = reply(sid, "OK", "1", "1765000000", "1764999000", "DONE", "OFF", "SET", "S", "-61", "686F6D65",
+    "pool.ntp.org", "0", "0")
+  p.rx = string.sub(full, 1, 24) c.poll()
+  p.now = 100 c.poll()
+  eq(#p.tx, 2, "not whole: just the re-send")
+  p.rx = full c.poll()
+  eq(#res, 1, "not whole: answered") eq(res[1] and res[1].res.ok, "1", "not whole: parsed")
+  count("client")
+end
+
 C.report("test_link")

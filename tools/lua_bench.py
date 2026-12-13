@@ -33,7 +33,7 @@ Scenarios (--scenario, repeatable; default: all, in this order; each one is a fr
                    nothing for --trial-s (300) + 10 s, then HELLO/UINFO: expect the version from before and
                    boot RB (the ESP32 rolled back by itself)
 Every scenario prints its log, a PASS/FAIL verdict from the tool's own result and a follow-up HELLO/UINFO, and
-the data phase's throughput.
+the data phase's throughput (from UBEGIN's answer; the wait before it is printed apart).
 """
 import argparse
 import fcntl
@@ -328,19 +328,34 @@ def verdict(name, kv, image_version, before_fw):
 
 def print_kv(kv, out):
     keys = ["result_kind", "result_text", "before_fw", "before_boot", "after_hello_fw", "after_fw", "after_boot",
-            "after_sess", "lines", "restarts", "max_fifo", "bytes", "t_start_ms", "t_data_end_ms", "t_end_ms",
-            "elapsed_ms", "end_reason", "tool_refused"]
+            "after_sess", "lines", "restarts", "max_fifo", "line_bytes", "notes", "t_start_ms", "t_data_start_ms",
+            "t_data_end_ms", "t_end_ms", "elapsed_ms", "end_reason", "tool_refused"]
     for k in keys:
         if k in kv:
             print("    %-16s %s" % (k, kv[k]), file=out)
 
 
 def throughput(kv, size):
+    """(bytes/s, data-phase seconds, begin-phase wait in seconds) of a run's kv, from UBEGIN's answer
+    (t_data_start_ms) to the end of the data phase: the wait before it (ER BUSY while a sync runs, a
+    silence) is not transfer time. A kv without t_data_start_ms (an older lbench.lua) counts from
+    t_start_ms, and the wait is None. (None, None, None) without a data phase."""
     try:
-        ms = int(kv["t_data_end_ms"]) - int(kv["t_start_ms"])
-        return size / (ms / 1000.0), ms / 1000.0
-    except (KeyError, ValueError, ZeroDivisionError):
-        return None, None
+        t_end = int(kv["t_data_end_ms"])
+        start = int(kv["t_start_ms"])
+    except (KeyError, ValueError):
+        return None, None, None
+    wait = None
+    if kv.get("t_data_start_ms"):
+        try:
+            data = int(kv["t_data_start_ms"])
+            wait, start = (data - start) / 1000.0, data
+        except ValueError:
+            pass
+    ms = t_end - start
+    if ms <= 0:
+        return None, None, wait
+    return size / (ms / 1000.0), ms / 1000.0, wait
 
 
 def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
@@ -407,10 +422,12 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
                 bad.append("radio model: %d TX bytes dropped, %d RX ring overruns"
                            % (st["tx_drops"], st["rx_overruns"]))
                 ok = False
-            rate, secs = throughput(kv, len(img))
+            rate, secs, wait = throughput(kv, len(img))
             extra = ""
             if rate and kv.get("result_kind") == "updated":
                 extra = "  data phase %.1f s, %.0f B/s" % (secs, rate)
+                if wait is not None:
+                    extra += " (after %.1f s waiting for UBEGIN)" % wait
             print("    radio: %d run() calls, %d late, max TX FIFO %d bytes, %d TX drops, %d RX overruns%s"
                   % (st["runs"], st["late_runs"], st["max_fifo"], st["tx_drops"], st["rx_overruns"], extra), file=out)
             print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": " + "; ".join(bad)), file=out, flush=True)

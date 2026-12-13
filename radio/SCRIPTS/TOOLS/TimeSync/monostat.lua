@@ -26,6 +26,7 @@ function status.lines(o)
   local P = T.P
   local h, s = P.hello, P.st
   if T.oldfw() then wrap(o, "Update the ESP32 firmware: it can't send short replies (RXWIN).") end
+  if T.quiet() then wrap(o, "No reply yet: busy? (a sync starting)") end
   if not s then wrap(o, P.msg or "Asking the ESP32...") return end
   if h then wrap(o, "Firmware " .. h[2] .. " " .. h[3]) end
   local u, last = int(s[2]) or 0, int(s[3]) or 0
@@ -55,16 +56,15 @@ function status.step(now)
   end
 end
 
--- Sync now: SYNC, then STATUS every second; the ESP32 is silent while it scans (2-4 s).
+-- Sync now: SYNC, then STATUS every second. The ESP32 is silent while the attempt starts (~3-7 s,
+-- at most ~11 s): mono.lua waits through it (no SYNC re-sent; TIMEOUT only after 15 s of silence).
 local sync = {}
-
-function sync.open() T.P.quiet_t0 = getTime() end
 
 function sync.lines(o)
   local P = T.P
   wrap(o, P.msg or (P.started and "Syncing: 10 s to 3 min." or "Starting a sync..."))
   if P.state then wrap(o, "Sync: " .. (STATE[P.state] or P.state)) end
-  if P.quiet then wrap(o, "The ESP32 doesn't answer while it scans: waiting.") end
+  if T.quiet() and not P.done then wrap(o, "The ESP32 doesn't answer while it scans: waiting.") end
 end
 
 function sync.step(now)
@@ -80,14 +80,12 @@ function sync.step(now)
   end
   T.request("STATUS", nil, function(res)
     local t = getTime()
-    if not res.ok then
-      if res.err ~= "TIMEOUT" then P.done, P.msg = true, T.err(res) return end
-      P.quiet = true
-      if t - P.quiet_t0 > 1500 then P.done, P.msg = true, "The ESP32 stopped answering." end
+    if not res.ok then -- TIMEOUT: 15 s without any reply
+      P.done, P.msg = true, res.err == "TIMEOUT" and "The ESP32 stopped answering." or T.err(res)
       return
     end
     local st = res.f[4]
-    P.quiet, P.quiet_t0, P.state = false, t, st
+    P.state = st
     if st == "IDLE" or st == "CONNECT" or st == "NTP" then P.seen = true end
     if (P.seen or t - P.since > 1000) and (st == "DONE" or st == "GAVEUP" or st == "NONETS") then
       P.done = true

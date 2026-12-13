@@ -25,7 +25,7 @@ def seg(dur, state="CONNECT", silent=False, **kw):
 
 
 HOME = dict(cand=1, ncand=2, prio=1, rssi=-61, ssid=b"home")
-PASS15 = dict(fail="JOIN", why="PASS", code=15)
+PASS202 = dict(fail="JOIN", why="PASS", code=202)  # AUTH_FAIL: "wrong password?"
 
 
 class SyncESP(FakeESP):
@@ -153,8 +153,8 @@ class Diag(Base):
                                         ssid=b"home", fail="JOIN", why="PASS", code=15), [
             "window 2: running, attempt 2 of 3",
             'joining "home" (#1 in the try order, -61 dBm, candidate 1 of 2 heard)',
-            'last failure: "home" refused the login: wrong password? (driver reason 15); add it again with '
-            'the right password'])
+            'last failure: "home" didn\'t finish the login in time (weak signal, or a wrong password) (driver '
+            'reason 15); move closer to the access point; if it repeats, add it again with the right password'])
 
     def test_none_yet_synced_failed(self):
         self.assertEqual(self.lines_for(mx=3), ["no sync window since power-up yet", "last failure: none"])
@@ -181,7 +181,15 @@ class Diag(Base):
             (dict(fail="NTP", ssid=b"home"), 'joined "home", but no NTP server answered', "UDP port 123"),
             (dict(fail="WINDOW"), "the sync window's time ran out", "try again"),
             (dict(fail="JOIN", why="PASS", code=15, ssid=b"home"),
-             '"home" refused the login: wrong password? (driver reason 15)', "right password"),
+             '"home" didn\'t finish the login in time (weak signal, or a wrong password) (driver reason 15)',
+             "move closer"),
+            (dict(fail="JOIN", why="PASS", code=204, ssid=b"home"),
+             '"home" didn\'t finish the login in time (weak signal, or a wrong password) (driver reason 204)',
+             "right password"),
+            (dict(fail="JOIN", why="PASS", code=202, ssid=b"home"),
+             '"home" refused the login: wrong password? (driver reason 202)', "right password"),
+            (dict(fail="JOIN", why="PASS", code=14, ssid=b"home"),
+             '"home" refused the login: wrong password? (driver reason 14)', "right password"),
             (dict(fail="JOIN", why="NOAP", code=201, ssid=b"home"),
              'the access point "home" disappeared during the join (driver reason 201)', "out of range"),
             (dict(fail="JOIN", why="TIMEOUT", ssid=b"home"), '"home" gave no answer in time (weak signal?)',
@@ -240,8 +248,11 @@ class Test(Base):
         cases = [
             (dict(fail="RADIO"), "failed: Wi-Fi couldn't start", "Power-cycle"),
             (dict(fail="NONE"), "failed: none of the saved networks was heard", "2.4 GHz"),
+            (dict(fail="JOIN", why="PASS", code=202, **HOME),
+             'failed: "home" refused the login: wrong password? (driver reason 202). Add it again', "right password"),
             (dict(fail="JOIN", why="PASS", code=15, **HOME),
-             'failed: "home" refused the login: wrong password? (driver reason 15). Add it again', "right password"),
+             'failed: "home" didn\'t finish the login in time (weak signal, or a wrong password) (driver reason 15). '
+             'Move closer', "right password"),
             (dict(fail="JOIN", why="NOAP", code=201, **HOME), 'failed: the access point "home" disappeared',
              "out of range"),
             (dict(fail="JOIN", why="TIMEOUT", code=0, **HOME), 'failed: "home" gave no answer in time',
@@ -263,13 +274,13 @@ class Test(Base):
 
     def test_attempt_failure_then_success(self):
         script = [seg(3, res="RUN", att=1, **HOME),
-                  seg(30, "IDLE", res="RUN", att=1, **dict(HOME, **PASS15)),
-                  seg(3, res="RUN", att=2, mx=2, **dict(HOME, **PASS15)),
-                  seg(2, "NTP", res="RUN", att=2, **dict(HOME, **PASS15)),
-                  seg(1, "DONE", res="OK", att=2, **dict(HOME, **PASS15))]
+                  seg(30, "IDLE", res="RUN", att=1, **dict(HOME, **PASS202)),
+                  seg(3, res="RUN", att=2, mx=2, **dict(HOME, **PASS202)),
+                  seg(2, "NTP", res="RUN", att=2, **dict(HOME, **PASS202)),
+                  seg(1, "DONE", res="OK", att=2, **dict(HOME, **PASS202))]
         self.assertEqual(self.run_cli(SyncESP(script), "test"), 0, self.out)
         self.assertInOrder(['attempt 1 of 2: joining "home"',
-                            'attempt 1 failed: "home" refused the login: wrong password? (driver reason 15) '
+                            'attempt 1 failed: "home" refused the login: wrong password? (driver reason 202) '
                             '(next attempt in ~30 s)',
                             'attempt 2 of 2: joining "home"', "attempt 2 of 2: joined", 'synced via "home"'])
         self.assertEqual(self.out.count("attempt 1 failed"), 1)
@@ -279,7 +290,7 @@ class Test(Base):
         # The IDLE pause after attempt 1 is never seen (the ESP32 didn't answer): the failure shown in
         # attempt 2's CONNECT is attempt 1's.
         script = [seg(3, res="RUN", att=1, **HOME), seg(31, silent=True),
-                  seg(3, res="RUN", att=2, **dict(HOME, **PASS15)),
+                  seg(3, res="RUN", att=2, **dict(HOME, **PASS202)),
                   seg(1, "GAVEUP", res="FAIL", att=2, **dict(HOME, fail="NTP"))]
         esp = SyncESP(script)
         self.assertEqual(self.run_cli(esp, "test"), 2, self.out)       # 31 s of silence: gives up
@@ -293,7 +304,7 @@ class Test(Base):
         # STATUS says IDLE (after attempt 1 failed), then attempt 2 starts before the second DIAG: that
         # round is dropped, so the failure is never pinned on attempt 2.
         script = [seg(2, res="RUN", att=1, mx=3, **HOME),
-                  seg(1000, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS15))]
+                  seg(1000, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS202))]
         esp = SyncESP(script)
         orig = esp.c_STATUS
         flip = {"n": 0}
@@ -304,7 +315,7 @@ class Test(Base):
                 flip["n"] += 1
                 if flip["n"] == 1:      # attempt 2 starts right after this STATUS
                     esp.script = [seg(2, res="RUN", att=1, mx=3, **HOME),
-                                  seg(1000, res="RUN", att=2, mx=3, **dict(HOME, **PASS15))]
+                                  seg(1000, res="RUN", att=2, mx=3, **dict(HOME, **PASS202))]
             return r
         esp.c_STATUS = status
         self.assertEqual(self.run_cli(esp, "test"), 1, self.out)        # runs into the 190 s limit
@@ -312,8 +323,8 @@ class Test(Base):
         self.assertEqual(self.out.count("attempt 1 failed"), 1, self.out)
 
     def test_last_attempt_failure_not_reported_as_intermediate(self):
-        script = [seg(2, res="RUN", att=2, **HOME), seg(2, "IDLE", res="RUN", att=2, **dict(HOME, **PASS15)),
-                  seg(1, "GAVEUP", res="FAIL", att=2, **dict(HOME, **PASS15))]
+        script = [seg(2, res="RUN", att=2, **HOME), seg(2, "IDLE", res="RUN", att=2, **dict(HOME, **PASS202)),
+                  seg(1, "GAVEUP", res="FAIL", att=2, **dict(HOME, **PASS202))]
         self.assertEqual(self.run_cli(SyncESP(script), "test"), 1)
         self.assertNotIn("attempt 2 failed", self.out)
         self.assertNotIn("next attempt", self.out)
@@ -399,7 +410,7 @@ class Test(Base):
     def test_newer_window_reports_its_own_failures(self):
         # Window 4's attempt 1 failed (shown); window 5 opens while the ESP32 is silent, and its attempt 1
         # fails too: shown again, for window 5.
-        script = [seg(2, res="RUN", att=1, mx=3, **HOME), seg(3, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS15)),
+        script = [seg(2, res="RUN", att=1, mx=3, **HOME), seg(3, "IDLE", res="RUN", att=1, mx=3, **dict(HOME, **PASS202)),
                   seg(3, silent=True), seg(3, "IDLE", win=5, res="RUN", att=1, mx=3, **dict(HOME, fail="NTP")),
                   seg(1, "DONE", win=5, res="OK", att=2, mx=3, **HOME)]
         self.assertEqual(self.run_cli(SyncESP(script), "test"), 0, self.out)

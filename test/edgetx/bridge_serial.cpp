@@ -365,21 +365,30 @@ TEST(UpdateBridge, Install)
   }
   std::string kind = kvGet(L, "result_kind"), text = kvGet(L, "result_text");
   std::string afterFw = kvGet(L, "after_fw"), afterBoot = kvGet(L, "after_boot"), afterSess = kvGet(L, "after_sess");
-  std::string before = kvGet(L, "before_fw"), t1 = kvGet(L, "t_start_ms"), t2 = kvGet(L, "t_data_end_ms");
-  std::string lines = kvGet(L, "lines"), restarts = kvGet(L, "restarts"), bytes = kvGet(L, "bytes");
+  std::string before = kvGet(L, "before_fw"), t0 = kvGet(L, "t_start_ms"), t2 = kvGet(L, "t_data_end_ms");
+  // the data phase counts from UBEGIN's answer (t_data_start_ms): the wait before it (ER BUSY while a
+  // sync runs, a silence) is printed apart; an older lbench.lua without it counts from t_start_ms
+  std::string t1 = kvGet(L, "t_data_start_ms");
+  std::string lines = kvGet(L, "lines"), restarts = kvGet(L, "restarts"), bytes = kvGet(L, "line_bytes");
+  std::string notes = kvGet(L, "notes");
   std::string expect = getenv("TSYNC_EXPECT_FW") ? getenv("TSYNC_EXPECT_FW") : "";
   printf("  result: %s: %s\n  before: %s; after: fw %s, boot %s, sess %s\n", kind.c_str(), text.c_str(),
          before.c_str(), afterFw.c_str(), afterBoot.c_str(), afterSess.c_str());
-  printf("  UDATA lines %s, restarts %s, bytes written %s; %u run() calls (%u late), run() max %.2f ms, mean %.3f ms\n",
-         lines.c_str(), restarts.c_str(), bytes.c_str(), runs, late, maxRunMs, runs ? sumRunMs / runs : 0.0);
+  printf("  UDATA lines %s, restarts %s, line bytes %s, tool notes %s; %u run() calls (%u late), run() max %.2f ms, "
+         "mean %.3f ms\n",
+         lines.c_str(), restarts.c_str(), bytes.c_str(), notes.empty() ? "0" : notes.c_str(), runs, late, maxRunMs,
+         runs ? sumRunMs / runs : 0.0);
   printf("  radio model: TX FIFO max %u of %u, TX drops %u, RX overruns %u (%u before the tool started); "
          "Lua heap now %u KB\n", g_txMax, kTxFifo, g_txDrops, g_rxOverruns, junkOverruns,
          (unsigned)lua_gc(L, LUA_GCCOUNT, 0));
+  if (t1.empty()) t1 = t0;
   if (!t1.empty() && !t2.empty()) {
     double secs = (atof(t2.c_str()) - atof(t1.c_str())) / 1000.0;
     const char* sz = getenv("TSYNC_SIZE");
     if (sz && secs > 0) printf("  data phase %.1f s: %.0f B/s\n", secs, atof(sz) / secs);
     else printf("  data phase %.1f s\n", secs);
+    if (!t0.empty() && t1 != t0) printf("  begin phase (waiting for UBEGIN's answer) %.1f s\n",
+                                        (atof(t1.c_str()) - atof(t0.c_str())) / 1000.0);
   }
   lua_close(L);
   bridgeEnd();

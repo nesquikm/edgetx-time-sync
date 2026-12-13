@@ -71,6 +71,18 @@ adapter wired as in (c), and open *SYS → Apps → TimeSync*. (🟡 Not tried y
 simulator, and the tool doesn't use it.) The simulator does **not** reproduce a monochrome radio's 32-byte receive
 buffer (🟡): test monochrome radios on hardware.
 
+The silences of [lua-link.md §5](lua-link.md#when-the-esp32-cant-answer) to see once there (or on the radio), since
+the tools changed on 2026-12-13 (🟡 simulated only, `test/lua/test_color.lua` §15 and `test_mono.lua`):
+- *Sync now* on the Status page: *Sync attempt starting...* for a few seconds, never *No answer*, and the status
+  comes back by itself; *What to check* doesn't open.
+- Add a network to an **empty** list (a build without `secrets.h` networks, every portal entry forgotten): the same
+  text while the sync it starts begins.
+- *Add from scan* right after *Sync now*: *Wi-Fi is busy: waiting to scan*, then the scan; never *No answer*.
+- `lua_link.py --rxwin 24 <port> status` (a 24-byte reply window), then open the tool within 90 s: it reads whole
+  replies (it sends `RXWIN 0` before `HELLO`) and shows the status at once.
+- The ESP32's link wires pulled: *No reply yet* first, *No answer from the ESP32* (and *What to check*) only 15 s
+  later.
+
 **(e) Install day, radio side first: a fake GPS from the computer** (radios with GPS mode). Before the ESP32 goes
 in, check the radio's half of the GPS port route with a scripted GPS whose time is **30 s off**: with the port
 mapped ([install.md](install.md#4-get-to-the-port-and-measure)), **Flipper pin 13 (TX) → 1 kΩ → the port's RX**,
@@ -125,6 +137,14 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   ~4 minutes per install, so all eleven take about 45 minutes; the run ends on `--image`'s version. Watch the USB
   log meanwhile: `[ota] receiving`, `[link] flash write: N ms (update, ...)`, `[ota] the link works: new firmware …
   confirmed`, and for `no-confirm` `[ota] rolling back to the previous firmware`.
+
+  Both bridges report the **data phase** from `UBEGIN`'s answer (`t_data_start_ms`) to the last chunk, and the wait
+  before it apart (`after N s waiting for UBEGIN` / `begin phase N s`: `ER BUSY` while a sync runs, a start that got
+  no reply), so the B/s is the transfer's own rate and can be held against the tool's progress display. Before
+  2026-12-13 it counted from `t_start_ms` (the transfer made), and round-lua's `upgrade` printed 4182 B/s for a data
+  phase that ran at ~4423 B/s after 12.4 s of `ER BUSY`. `line_bytes` (the bridges print *line bytes*; *bytes
+  written* before) is what went on the wire, UDATA lines and all, not what was written to flash. Every change of the
+  tool's note is logged (`note: ...`, counted in `notes`): a `BUSY` retry, a `UBEGIN` that got no reply.
 - **EdgeTX's own Lua** (`test/edgetx/bridge.sh`, `test/edgetx/bridge_serial.cpp`): the scripts inside EdgeTX
   v2.12.6's test build, over EdgeTX's real Lua serial path (`serialInit(SP_AUX1, UART_MODE_LUA)`), with a driver
   for the AUX UART that forwards to the serial device. Needs the EdgeTX tree and builds of `test/edgetx/run.sh`
@@ -162,7 +182,8 @@ the radio itself still has to show the same in (d) or on the bench with the radi
       priority list; `scan` finds your networks; `add`/`up`/`forget` work and the USB log shows `[link] flash
       write` under ~100 ms; `sync --wait` ends in `DONE`; `test --compare-clock` ends in `synced` with a clock
       difference of a second or two; `diag` after a wrong password (add a network with a wrong one) says
-      `wrong password?`; `portal --yes` opens `TimeSync-Setup` and the ESP32
+      `wrong password?` (driver reason 202) or *didn't finish the login in time (weak signal, or a wrong password)*
+      (reason 15 or 204: a weak signal ends that way too); `portal --yes` opens `TimeSync-Setup` and the ESP32
       restarts when it closes.
 - [ ] (c) `update` with the image of the running version (it asks "reinstall?") ends in `updated` with the USB log
       showing `[ota] the link works: new firmware … confirmed`; then once more with the link wires pulled right

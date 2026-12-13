@@ -416,12 +416,19 @@ that predates it answers `ER UNKNOWN`.
 | `prio` | that network's place in the order the ESP32 tries (1 = top; the `NET` list with duplicates dropped); `0` if none |
 | `rssi`, `ssid` | its signal at the scan (dBm) and SSID (hex); `0` and `-` if none |
 | `fail` | why the newest window's latest failed attempt failed: `-` (none failed yet), `RADIO` (Wi-Fi didn't start, or the transmit power cap couldn't be set or confirmed: nothing was sent), `NONE` (the scan heard none of the known networks), `JOIN` (every network it heard failed to join), `NTP` (joined, but no NTP answer in time), `WINDOW` (the window's time ran out during the attempt) |
-| `why` | for `JOIN`, how the last failed join ended: `PASS` (the access point refused the handshake: most likely a wrong password), `NOAP` (the access point was no longer found), `TIMEOUT` (no result within the join timeout), `OTHER`; `-` otherwise |
+| `why` | for `JOIN`, how the last failed join ended: `PASS` (the handshake failed: a wrong password, or with `code` 15 or 204 a handshake that timed out, which a weak signal also causes), `NOAP` (the access point was no longer found), `TIMEOUT` (no result within the join timeout), `OTHER`; `-` otherwise |
 | `code` | the Wi-Fi driver's reason for that join's disconnect (ESP-IDF `wifi_err_reason_t`, e.g. `15` = 4-way handshake timeout), `0` if none |
 
 `PASS` stands for the driver reasons 14, 15, 23, 202 and 204 (MIC failure, 4-way handshake timeout, 802.1X
 authentication failed, authentication failed, handshake timeout), `NOAP` for 200 and 201 (beacon timeout, no access
-point found). They are hints, not proof: a very weak signal can also time out a handshake.
+point found); the numbers are ESP-IDF 4.4's `wifi_err_reason_t` (`esp_wifi_types.h`, checked by a `static_assert` in
+`src/main.cpp`). They are hints, not proof. **15 and 204 say only that the handshake timed out**: a wrong password
+ends that way, and so does a weak signal (round-lua bench, 2026-12-13: reason 15 at −66 dBm with the right
+password). So the clients word `PASS` with `code` 15 or 204 as "didn't finish the login in time (weak signal, or a
+wrong password)", and keep "wrong password?" for 14, 23 and 202; the USB log does the same ("handshake timed out
+(weak signal, or a wrong password)"). The token stays `PASS` for both, so clients written before this split still
+decode `DIAG` (they say "wrong password?" for 15 too). Before 2026-12-13 the firmware log and both clients said
+"wrong password?" for every `PASS`.
 
 Reading the fields together:
 - A scan that returns after the window's time ran out gives `fail` `WINDOW` with `ncand` set and `cand` `0`.
@@ -529,9 +536,10 @@ What a client does:
   client waiting for a paced reply sends one `+` line and doesn't re-send during the silence: the pending reply
   survives the hold-up (§3.1 step 4).
 - `tools/lua_link.py` does this in `sync`, `scan`, `test` and `update`; its one-shot commands (`hello`, `status`, …)
-  give up after the 3 tries with a hint to try again. 🟡 The radio tool only partly: its *Test* page waits 15 s, but
-  the Status page shows *No answer* (and opens *What to check* once) at the first request that gets no reply after 3
-  tries, e.g. right after *Sync now*.
+  give up after the 3 tries with a hint to try again. The radio tools do it too (§6.1, §6.2; since 2026-12-13: before,
+  the colour tool's Status page said *No answer* and opened *What to check* at the first request without a reply
+  after 3 tries, e.g. right after *Sync now*, and the monochrome tool re-sent `RXWIN` and the request on every
+  timeout, whose late replies then overflowed its 31-byte buffer).
 
 ## 6. The radio tool
 
@@ -585,8 +593,8 @@ Screens:
   closed is ignored and the page says to try again in a minute. The warnings: *Adjust RTC* off; no Global Function
   running `tsync` (from `radio.yml`'s `customFn`: `func: PLAY_SCRIPT`, `def: "tsync,<enabled>,<repeat>"`, switch
   `ON`; or `radioGFDisabled: 1`); no *Date* sensor in the current model (`model.getSensor`, slots 0-59).
-- **What to check** (opens by itself the first time `HELLO` gets no answer, and from the Status page while the ESP32
-  doesn't answer): a short checklist (the ESP32's port = LUA, its *Port power* ON, the wiring, an NMEA firmware
+- **What to check** (opens by itself the first time `HELLO` gets no answer for 15 s, and from the Status page while the
+  ESP32 doesn't answer): a short checklist (the ESP32's port = LUA, its *Port power* ON, the wiring, an NMEA firmware
   build, the bench test), naming the ports as set. With a GPS port and no AUX port in LUA mode it takes the install
   for one connector on the GPS port route: switch **that** port to LUA for the tool, then back to GPS (and, for two
   connectors, the link's port to LUA instead); it never asks for a role on the other AUX port. With GPS on one AUX
@@ -620,6 +628,28 @@ The tool drains the LUA port's receive buffer when it starts (bytes that arrived
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
 simulator; the ESP32 is powered from the port it is on, which the user switches on).
 
+The link (`link.lua`, §3): one request in flight, a 1 s timeout, 3 tries of the same line. On top of that the tool
+follows §5 (*When the ESP32 can't answer*), since 2026-12-13:
+- **Whole replies.** `RXWIN 0` goes out before the first request, and again before the re-send after a timeout that
+  ended in a cut reply (a line starting `TS` without its LF: the first piece of a reply paced by a window that a
+  monochrome tool or a bench client left, §3.1); the cut piece is dropped so it can't spoil the next line. The tool
+  doesn't wait for `RXWIN`'s reply (the ESP32 handles lines in order) and ignores it, so `ER UNKNOWN` (no pacing at
+  all) and `ER PORTAL` change nothing.
+- **15 s of silence before "No answer".** Every reply, to any id, counts as heard. A request whose 3 tries go
+  unanswered is a busy ESP32 until 15 s passed without any reply: the commands safe to run twice (`HELLO`, `STATUS`,
+  `NET`, `SCAN`, `SCANR`, `SYNC`, `UINFO`) are sent again with a new id, and the pages show *No reply yet: the ESP32
+  may be busy*. Only then does the tool say *No answer from the ESP32* (and open *What to check* once, if `HELLO`
+  was the request). After `SYNC`'s `OK`, and after a list change while `STATUS` said `NONETS` or `GAVEUP` (or the
+  list read empty), both of which start a sync attempt (§4 `ADD`), the text for those 15 s is *Sync attempt
+  starting...*. The *Test* page has its own 15 s rule (`selftest.lua`, `STOPPED`).
+- **Add from scan.** `SCAN`'s `OK` comes once Wi-Fi started (up to ~1 s) and a repeat gets `OK RUN`, so a timeout
+  sends it again (above); `ER BUSY` (a sync is due or running) is retried every second for up to 15 s from the first
+  `SCAN`. The give-up (15 s without a result) counts from `SCAN`'s `OK`, not from the button.
+- **Update** (§7, `update.lua`): `UBEGIN` without any reply is retried for 15 s (a repeat restarts at chunk 0) before
+  "No answer"; after the restart, a `UINFO` without reply is asked again past the 30 s while a reply came less than 15 s
+  ago (the confirming `HELLO`, then the new firmware's first sync attempt silences it: round-lua, 2026-12-13), up to
+  45 s after `UAPPLY`.
+
 ### 6.2 The monochrome tool
 
 128×64 and 212×64 screens, EdgeTX 2.12: `lcd.*` drawing and `EVT_VIRTUAL_*` keys only, the standard 6×8 font (21 or
@@ -632,16 +662,27 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
   doesn't load `link.lua`: it checks a reply's CRC, id and field count, and the page reads the fields it shows. On
   the host (LUA_32BITS, 64-bit pointers: an upper bound) the launcher, the core and the largest page keep 38 KB from
   source and 28 KB from stripped bytecode; compiling a page peaks at 47 KB.
-- **The link.** One request at a time. Before its first request, and again after any timeout, it sends `RXWIN 24`
-  (§3.1), because the ESP32 may have restarted and forgotten it; `TIME` goes without (never paced). It drains the
-  port before each request, drops noise in front of `TS1 `, and puts a paced reply together: each 24-byte piece is
-  asked for with `+<bytes so far>` as soon as it is complete, or again after 0.2 s with nothing new; a reply that
-  keeps coming in pieces extends the 1 s timeout. A timeout re-sends (3 tries, each with `RXWIN` first); `ER CRC` and
-  `ER FORMAT` re-send; `ER RATE`/`ER WAIT` wait 1 s/0.5 s and re-send. `ER UNKNOWN` to `RXWIN` (a firmware without
-  it) is remembered and shown: update the firmware.
-- **Status**: `HELLO` once, then `STATUS` every 2 s. **Sync now**: `SYNC`, then `STATUS` every second until DONE,
-  GAVEUP or NONETS after the window ran (a timeout during the scan is the expected silence, tolerated for 15 s;
-  give-up after 190 s). **Networks**: `NET 0, 1, ...`; on a portal entry *Up*, *Down*, *Forget* (asks first).
+- **The link.** One request at a time. Before its first request it sends `RXWIN 24` (§3.1); `TIME` goes without
+  (never paced; replies of up to 30 bytes never are). It drains the port before each request, drops noise in front
+  of `TS1 `, and puts a paced reply together: each 24-byte piece is asked for **once**, with `+<bytes so far>`, as
+  soon as it is complete; a reply that keeps coming in pieces extends the 1 s timeout. At the timeout (since
+  2026-12-13, following §5):
+  - **bytes came but no reply** (noise, a cut or garbled line, a restart that forgot the window): `RXWIN 24` again,
+    then the request again (3 tries);
+  - **nothing came** (the ESP32 is busy: a sync attempt's start, a scan): a hold-up, not a lost line. The firmware
+    keeps the half-sent reply and answers a queued line after the silence, so the tool sends no `RXWIN`, no second
+    `+` and never `SYNC` again; it sends the request once more (one copy that the firmware would drop as a repeat
+    if the first is still queued) and keeps waiting; *No answer* comes only after 15 s without any reply. A cut
+    `SYNC` reply from a firmware that still paced short replies counts as started.
+
+  Before, it sent `RXWIN 24` and the request again on every timeout and asked for a piece again after 0.2 s without
+  bytes: after a stall the firmware answered every one of those lines, and the replies overflowed the 31-byte
+  buffer (round-lua, 2026-12-13). `ER CRC` and `ER FORMAT` re-send; `ER RATE`/`ER WAIT` wait 1 s/0.5 s and re-send.
+  `ER UNKNOWN` to `RXWIN` (a firmware without it) is remembered and shown: update the firmware.
+- **Status**: `HELLO` once, then `STATUS` every 2 s (*No reply yet: busy?* during a silence). **Sync now**: `SYNC`
+  once, then `STATUS` every second until DONE, GAVEUP or NONETS after the window ran (the silence while the attempt
+  starts is shown as *the ESP32 doesn't answer while it scans: waiting*; *stopped answering* only after 15 s without
+  a reply; give-up after 190 s). **Networks**: `NET 0, 1, ...`; on a portal entry *Up*, *Down*, *Forget* (asks first).
   **Setup portal**: `PORTAL OPEN` after a confirmation.
 - **Test clock**: `TIME` against the radio's clock (`getRtcTime`, or `getDateTime`; local) minus the *Time zone*
   from `/RADIO/radio.yml`. *ENTER* with more than 20 s off: a fresh `TIME`, the two `tsync.lua` values (the *Date*

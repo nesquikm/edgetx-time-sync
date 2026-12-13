@@ -169,6 +169,47 @@ static void test_classify_reasons() {
   }
 }
 
+// The log's words: a handshake timeout (15, 204) is not called a wrong
+// password; the DIAG class stays PASS for both (old clients).
+static void test_join_failure_text() {
+  struct {
+    uint16_t reason;
+    bool timedOut;
+    const char* text;
+  } const kTable[] = {
+      {0, false, "timed out"},
+      {2, false, "other"},
+      {14, false, "handshake refused: wrong password?"},
+      {15, true, "handshake timed out (weak signal, or a wrong password)"},
+      {23, false, "handshake refused: wrong password?"},
+      {39, false, "other"},
+      {200, false, "access point not found"},
+      {201, false, "access point not found"},
+      {202, false, "handshake refused: wrong password?"},
+      {204, true, "handshake timed out (weak signal, or a wrong password)"},
+      {256 + 15, false, "other"},
+  };
+  for (const auto& t : kTable) {
+    char msg[16];
+    snprintf(msg, sizeof msg, "reason %u", t.reason);
+    TEST_ASSERT_EQUAL_MESSAGE(t.timedOut, handshakeTimedOut(t.reason), msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(t.text, joinFailureText(t.reason), msg);
+    if (t.timedOut) {
+      TEST_ASSERT_EQUAL_INT_MESSAGE(static_cast<int>(DiagWhy::Pass), static_cast<int>(classifyJoinFailure(t.reason)),
+                                    msg);
+      TEST_ASSERT_NULL_MESSAGE(strstr(t.text, "password?"), msg);
+    }
+  }
+  // the ESP-IDF 4.4 numbers (esp_wifi_types.h)
+  TEST_ASSERT_EQUAL_UINT16(14, wifi_reason::kMicFailure);
+  TEST_ASSERT_EQUAL_UINT16(15, wifi_reason::k4WayHandshakeTimeout);
+  TEST_ASSERT_EQUAL_UINT16(23, wifi_reason::k8021xAuthFailed);
+  TEST_ASSERT_EQUAL_UINT16(200, wifi_reason::kBeaconTimeout);
+  TEST_ASSERT_EQUAL_UINT16(201, wifi_reason::kNoApFound);
+  TEST_ASSERT_EQUAL_UINT16(202, wifi_reason::kAuthFail);
+  TEST_ASSERT_EQUAL_UINT16(204, wifi_reason::kHandshakeTimeout);
+}
+
 // ------------------------------------------------------------ the windows
 
 static void test_machine_counts_windows() {
@@ -542,6 +583,7 @@ static void test_attempts_saturate() {
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_classify_reasons);
+  RUN_TEST(test_join_failure_text);
   RUN_TEST(test_machine_counts_windows);
   RUN_TEST(test_nothing_before_the_first_window);
   RUN_TEST(test_fixture_scenario);

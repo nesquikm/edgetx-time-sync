@@ -30,6 +30,8 @@ M.BUSY_RETRY = 200    -- ticks between UBEGINs while the ESP32's Wi-Fi is busy
 M.BUSY_GIVEUP = 18000 -- ticks (3 minutes) of ER BUSY, then give up
 M.HELLO_EVERY = 100   -- ticks between HELLOs after UAPPLY
 M.REBOOT_WAIT = 3000  -- ticks (30 s) to wait for the restarted ESP32
+M.SILENCE = 1500      -- ticks: no reply at all for 15 s = no answer (spec §5): until then a TIMEOUT
+                      -- is a busy ESP32 (a sync attempt's start: ~3-7 s, at most ~11 s)
 M.MAX_FILES = 20      -- files listed (each costs two small reads)
 M.EST_RATE = 4000     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.1 KB/s)
 
@@ -335,6 +337,12 @@ function M.new_transfer(o)
     elseif res.err == "FLASH" then
       fail("The ESP32 couldn't open its update slot (flash error): nothing changed.")
     elseif res.err == "TIMEOUT" then
+      -- busy, not gone, until 15 s without any reply (c.heard): UBEGIN again (spec §7: a repeat
+      -- restarts the session at chunk 0)
+      if now - c.heard < M.SILENCE then
+        t.note, t.retry_at = "No reply yet: the ESP32 may be busy (a sync attempt starting); retrying...", now
+        return
+      end
       fail("No answer from the ESP32.")
     else
       fail("The ESP32 refused to start the update: " .. er_text(res) .. ".")
@@ -477,14 +485,25 @@ function M.new_transfer(o)
       "): check its version on the Status page.")
   end
 
+  -- Past the 30 s, but a reply came less than 15 s ago (the confirming HELLO, then the boot's sync
+  -- attempt silenced the ESP32): keep asking, up to 15 s more.
+  local function reboot_over()
+    local d = now - t.reboot_t
+    return d >= M.REBOOT_WAIT and (now - c.heard >= M.SILENCE or d >= M.REBOOT_WAIT + M.SILENCE)
+  end
+
   on_uinfo = function(res)
     if res.ok ~= "1" then
-      -- e.g. ER CRC: the line arrived damaged and confirmed nothing. HELLO again a second later
-      -- while the 30 s last (spec §7.3 rule 5): giving up now could leave the new firmware
-      -- unconfirmed (it rolls back after 5 minutes).
-      if now - t.reboot_t >= M.REBOOT_WAIT then uinfo_failed(res.err) return end
-      t.phase, t.uinfo_err = "reboot", res.err
-      hello_at = now + M.HELLO_EVERY
+      -- e.g. ER CRC: the line arrived damaged and confirmed nothing, or no answer while the
+      -- confirmed firmware's first sync attempt starts. HELLO again a second later while the 30 s
+      -- last (spec §7.3 rule 5): giving up now could leave the new firmware unconfirmed (it rolls
+      -- back after 5 minutes).
+      if now - t.reboot_t < M.REBOOT_WAIT or (res.err == "TIMEOUT" and not reboot_over()) then
+        t.phase, t.uinfo_err = "reboot", res.err
+        hello_at = now + M.HELLO_EVERY
+        return
+      end
+      uinfo_failed(res.err)
       return
     end
     t.info = res
@@ -525,7 +544,7 @@ function M.new_transfer(o)
       end
     elseif ph == "reboot" then
       if not hello_busy and now >= hello_at then
-        if now - t.reboot_t >= M.REBOOT_WAIT then
+        if reboot_over() then
           if t.uinfo_err then uinfo_failed(t.uinfo_err) return end
           finish("noanswer", "No answer after the restart. Keep this tool open: the ESP32 answers " ..
             "once it is up, and if the new firmware's link doesn't work it rolls back by itself " ..

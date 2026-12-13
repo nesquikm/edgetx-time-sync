@@ -372,6 +372,13 @@ end
 -- RATE/WAIT re-sends don't count). PORTAL OPEN answered ER PORTAL, or UAPPLY answered ER NOSESS, to
 -- a re-send: success {ok="1", already="1"} (the lost OK had opened the portal / restarted the ESP32).
 -- Lines that don't parse, and replies with another id, are ignored.
+-- c.heard: the time of the last line that parsed (any id: a late reply also proves the ESP32 is
+-- there), for the 15 s rule of spec §5 ("no reply at all").
+-- port.whole = true (the colour tool): RXWIN 0 goes out before the first request, and again before
+-- the re-send after a timeout that ended in a cut reply (a line starting "TS" without its LF: a
+-- paced first piece, from a window a monochrome tool or a bench client left, spec §3.1). It is not
+-- waited for: the ESP32 handles lines in order, so the window is 0 before the next line is read;
+-- its reply (OK, ER UNKNOWN on a firmware without pacing, ER PORTAL ...) is ignored like any other id.
 
 function M.next_id(id)
   if id >= 0xFFFF then return 1 end
@@ -387,8 +394,16 @@ function M.new_client(port)
   }
   local t0 = port.time()
   c.id = (t0 * 7919) % 0xFFFF + 1 -- 1..FFFF; the first request uses this one
+  c.heard = t0
+  c.need_win = port.whole == true
 
   local function transmit(req, now)
+    if c.need_win then -- RXWIN 0 first (see above): its own id, its reply ignored
+      c.need_win = false
+      port.write(M.encode_request(c.id, "RXWIN", { "0" }))
+      c.id = M.next_id(c.id)
+      c.stats.sent = c.stats.sent + 1
+    end
     port.write(req.line)
     c.stats.sent = c.stats.sent + 1
     req.deadline = now + M.TIMEOUT
@@ -418,6 +433,7 @@ function M.new_client(port)
   local function handle(line, now)
     local fr = M.parse_reply(line)
     if not fr then c.stats.noise = c.stats.noise + 1 return end
+    c.heard = now
     local req = c.cur
     if not req or fr.id ~= req.id then c.stats.foreign = c.stats.foreign + 1 return end
     if req.resend_at then return end -- already answered with RATE/WAIT; a re-send is due
@@ -470,6 +486,13 @@ function M.new_client(port)
       if req.resend_at then
         if now >= req.resend_at then transmit(req, now) end
       elseif now >= req.deadline then
+        -- a cut reply (a piece without its LF) never ends now: drop it, or it spoils the next
+        -- reply's line; with port.whole the next send resets the window that cut it
+        local a = c.asm
+        if sub(a.buf, 1, 2) == "TS" then
+          c.need_win = port.whole == true
+          a.buf = ""
+        end
         if req.tries < M.MAX_TRIES then
           req.tries = req.tries + 1
           transmit(req, now)

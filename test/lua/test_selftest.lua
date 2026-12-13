@@ -435,6 +435,11 @@ do -- every fail/why
     { "RADIO", "-", T.RADIO }, { "NONE", "-", T.NONE },
     { "JOIN", "PASS", "\"home\" refused the login: wrong password? Add it again with the right one (Networks)." },
     { "JOIN", "NOAP", "\"home\" disappeared during the join." },
+    { "JOIN", "PASS", "\"home\" didn't finish the login in time: weak signal, or a wrong password? Move closer; if it " ..
+      "repeats, add it again with the right password (Networks).", 15 },
+    { "JOIN", "PASS", "\"home\" didn't finish the login in time: weak signal, or a wrong password? Move closer; if it " ..
+      "repeats, add it again with the right password (Networks).", 204 },
+    { "JOIN", "PASS", "\"home\" refused the login: wrong password? Add it again with the right one (Networks).", 202 },
     { "JOIN", "TIMEOUT", "\"home\" didn't answer in time: weak signal?" },
     { "JOIN", "OTHER", "joining \"home\" failed (Wi-Fi driver reason 203)." },
     { "JOIN", "-", "joining \"home\" failed (Wi-Fi driver reason 203)." },
@@ -443,8 +448,9 @@ do -- every fail/why
     { "-", "-", T.unknown_fail },
   }
   for _, r in ipairs(R) do
-    eq(ST.reason(r[1], r[2], "home", "203"), r[3], "reason " .. r[1] .. "/" .. r[2])
-    local p = derive(D({ res = "FAIL", fail = r[1], why = r[2], ssid = "home", code = "203" }), S("GAVEUP"))
+    local code = tostring(r[4] or 203)
+    eq(ST.reason(r[1], r[2], "home", code), r[3], "reason " .. r[1] .. "/" .. r[2] .. " " .. code)
+    local p = derive(D({ res = "FAIL", fail = r[1], why = r[2], ssid = "home", code = code }), S("GAVEUP"))
     eq(p.lines[1], "Sync failed: " .. r[3], "failed text " .. r[1] .. "/" .. r[2])
   end
   check(has(T.RADIO, "power-cycle the radio"), "RADIO advice")
@@ -668,11 +674,11 @@ do -- JOIN/PASS failure on both attempts, with the retry wait between
     if t.phase.key == "retry" then retry = t.text("phase") end
     return not t.busy()
   end)
-  check(retry and has(retry, "Attempt 1 failed: \"home\" refused the login: wrong password?") and
+  check(retry and has(retry, "Attempt 1 failed: \"home\" didn't finish the login in time: weak signal, or a wrong password?") and
     has(retry, "Next attempt in about 30 s (2 of 2)."), "join/pass: retry wait shown (" .. tostring(retry) .. ")")
   eq(t.outcome, "fail", "join/pass: outcome")
-  eq(t.text("phase"), "Sync failed: \"home\" refused the login: wrong password? Add it again with the right one (Networks).",
-    "join/pass: final text")
+  eq(t.text("phase"), "Sync failed: \"home\" didn't finish the login in time: weak signal, or a wrong password? Move " ..
+    "closer; if it repeats, add it again with the right password (Networks).", "join/pass (reason 15): final text")
   eq(t.text("gps"), T.no_esp_time, "join/pass: no ESP32 time to compare")
   eq(#Wd.errors, 0, "join/pass: one request at a time")
   count("run: join/pass")

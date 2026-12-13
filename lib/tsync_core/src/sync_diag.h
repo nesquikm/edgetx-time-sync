@@ -27,9 +27,34 @@ enum class DiagWhy : uint8_t { None, Pass, NoAp, Timeout, Other };
 // An SSID as the scan sees it: up to 32 bytes (Wi-Fi's limit).
 constexpr size_t kDiagSsidMax = 32;
 
+// The ESP-IDF 4.4 wifi_err_reason_t values the classification below uses
+// (esp_wifi_types.h; src/main.cpp static_asserts them against the SDK).
+namespace wifi_reason {
+constexpr uint16_t kMicFailure = 14;             // WIFI_REASON_MIC_FAILURE
+constexpr uint16_t k4WayHandshakeTimeout = 15;   // WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT
+constexpr uint16_t k8021xAuthFailed = 23;        // WIFI_REASON_802_1X_AUTH_FAILED
+constexpr uint16_t kBeaconTimeout = 200;         // WIFI_REASON_BEACON_TIMEOUT
+constexpr uint16_t kNoApFound = 201;             // WIFI_REASON_NO_AP_FOUND
+constexpr uint16_t kAuthFail = 202;              // WIFI_REASON_AUTH_FAIL
+constexpr uint16_t kHandshakeTimeout = 204;      // WIFI_REASON_HANDSHAKE_TIMEOUT
+}  // namespace wifi_reason
+
 // The driver's disconnect reason of a failed join (ESP-IDF wifi_err_reason_t)
 // as a hint: 0 = no counted disconnect (the join timed out).
 DiagWhy classifyJoinFailure(uint16_t reason);
+
+// True for the two reasons that say the handshake timed out (15, 204): the
+// access point's key exchange got no (right) answer in time. A wrong password
+// ends that way, but so does a weak signal (round-lua bench: reason 15 at
+// -66 dBm with the right password). Still DiagWhy::Pass (DIAG's why stays
+// PASS for old clients; they tell it apart by DIAG's code).
+bool handshakeTimedOut(uint16_t reason);
+
+// How a failed join ended, in words for the USB log (the same classes as
+// DIAG's why): "handshake timed out (weak signal, or a wrong password)" for
+// 15 and 204, "handshake refused: wrong password?" for the other PASS
+// reasons, "access point not found", "timed out", "other".
+const char* joinFailureText(uint16_t reason);
 
 struct DiagReport {
   uint32_t windows;  // windows opened since power-up

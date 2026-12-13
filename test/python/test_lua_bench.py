@@ -93,6 +93,39 @@ class Verdicts(unittest.TestCase):
         self.assertTrue(lb.verdict("wrong-board", kv, "2.0", "1.0")[0])
 
 
+class Throughput(unittest.TestCase):
+    def test_counts_from_ubegins_answer(self):
+        # round-lua's upgrade run: UBEGIN waited 12.4 s for v0.1.0's boot sync (ER BUSY); the bench
+        # printed 4182 B/s over the whole span, the data phase itself ran at ~4423 B/s
+        kv = {"t_start_ms": "1150", "t_data_start_ms": "13550", "t_data_end_ms": "228950"}
+        rate, secs, wait = lb.throughput(kv, 952608)
+        self.assertAlmostEqual(secs, 215.4)
+        self.assertAlmostEqual(wait, 12.4)
+        self.assertEqual(round(rate), 4423)
+
+    def test_older_kv_counts_from_the_start(self):
+        rate, secs, wait = lb.throughput({"t_start_ms": "1150", "t_data_end_ms": "228950"}, 952608)
+        self.assertAlmostEqual(secs, 227.8)
+        self.assertIsNone(wait)
+        self.assertEqual(round(rate), 4182)
+
+    def test_no_data_phase(self):
+        self.assertEqual(lb.throughput({"t_start_ms": "100"}, 1000), (None, None, None))
+        self.assertEqual(lb.throughput({}, 1000), (None, None, None))
+        rate, secs, wait = lb.throughput({"t_start_ms": "100", "t_data_start_ms": "500", "t_data_end_ms": "500"}, 1000)
+        self.assertIsNone(rate)
+        self.assertAlmostEqual(wait, 0.4)
+
+    def test_print_kv_names_line_bytes(self):
+        import io
+        out = io.StringIO()
+        lb.print_kv({"line_bytes": "1428109", "t_data_start_ms": "13550", "notes": "3"}, out)
+        text = out.getvalue()
+        self.assertIn("line_bytes", text)
+        self.assertIn("t_data_start_ms", text)
+        self.assertIn("notes", text)
+
+
 class Tty(unittest.TestCase):
     def test_exclusive_and_given_back(self):
         # the emulator keeps its end of the pty open: a run's lock must not outlive the run

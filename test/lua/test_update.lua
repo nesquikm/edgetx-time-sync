@@ -1068,7 +1068,38 @@ do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply t
   check(has(r.text, "No answer after the restart"), "UINFO: ER CRC, then silence: the no-answer text")
   check(not has(r.text, "CRC"), "UINFO: ER CRC, then silence: the stale ER isn't named")
   check(took >= U.REBOOT_WAIT, "UINFO: ER CRC, then silence: waited the whole 30 s (" .. took .. ")")
+  -- the confirming HELLO at ~28 s, then the confirmed firmware's sync attempt silences it for ~6 s: past
+  -- the 30 s, but a reply came less than 15 s ago, so it keeps asking (round-lua observation 1)
+  r, conf, took, n = run(function(w, k)
+    if w == "HELLO" and k <= 27 then return "silent" end
+    if w == "UINFO" and k <= 6 then return "silent" end
+  end)
+  eq(r.kind, "updated", "UINFO silent after a late HELLO: updated")
+  check(took > U.REBOOT_WAIT, "UINFO silent after a late HELLO: past the 30 s (" .. took .. ")")
+  -- HELLO answers, UINFO never: 15 s more at most
+  r, conf, took = run(function(w) if w == "UINFO" then return "silent" end end)
+  eq(r.kind, "noanswer", "UINFO never answers: no answer")
+  check(has(r.text, "TIMEOUT"), "UINFO never answers: said")
+  check(took >= U.REBOOT_WAIT + U.SILENCE - 400 and took <= U.REBOOT_WAIT + U.SILENCE + 200,
+    "UINFO never answers: gives up by 45 s (" .. took .. ")")
   count("transfer: after restart")
+end
+
+do -- UBEGIN unanswered: busy (a sync attempt's start), not gone, for 15 s (spec §5)
+  local notes = {}
+  local r = run_transfer({ lose_req = function(cmd, _, k) return cmd == "UBEGIN" and k <= 5 end }, MID,
+    { each = function(t) if t.note then notes[t.note] = true end end })
+  common_checks(r, "ubegin silent")
+  eq(r.t.result and r.t.result.kind, "updated", "ubegin silent 5 s: updated")
+  eq(r.E.counts.UBEGIN, 6, "ubegin silent 5 s: UBEGIN asked again (6 lines)")
+  check(notes["No reply yet: the ESP32 may be busy (a sync attempt starting); retrying..."], "ubegin silent: note shown")
+  local r2 = run_transfer({ lose_req = function(cmd) return cmd == "UBEGIN" end }, MID)
+  eq(r2.t.result and r2.t.result.kind, "failed", "ubegin never answered: failed")
+  eq(r2.t.result.text, "No answer from the ESP32.", "ubegin never answered: said")
+  local at = r2.S.written_at[#r2.S.written] - r2.S.written_at[1]
+  check(at >= 14000 and at < 15100, "ubegin never answered: asked for 15 s (" .. at .. " ms)")
+  eq(r2.E.counts.UABORT or 0, 1, "ubegin never answered: UABORT at the end")
+  count("transfer: busy")
 end
 
 -- ---------------------------------------------------------------------------------------------

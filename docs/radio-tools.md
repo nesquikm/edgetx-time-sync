@@ -34,17 +34,25 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
 <!-- PENDING: firmware auto mode (one-connector installs: the Test bullet below) -->
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
-- **Sync now**: opens a sync window at once, as at power-up.
+- **Sync now**: opens a sync window at once, as at power-up. The ESP32 can't answer while the attempt starts (about
+  3-7 s, at most ~11 s: Wi-Fi on and its scan): meanwhile the page says *Sync attempt starting...* and keeps asking.
+  The same after the first network is added to an empty list (or any list change after the ESP32 gave up), which
+  starts a sync at once.
 - **Test**: syncs now and narrates it: scanning, joining *network* (its place in your priority list, its signal),
   waiting for NTP, then *synced*, or *failed* with the reason and what to do (none of your networks heard, the
-  network refused the login: wrong password?, no NTP answer, ...). Then it compares the clocks: the radio's clock is
+  network refused the login: wrong password?, the login didn't finish in time: weak signal or a wrong password?, no
+  NTP answer, ...). Then it compares the clocks: the radio's clock is
   local time, so the tool reads your *Time zone* (plus *Adjust RTC* and the port modes) from the radio's saved
   settings (`/RADIO/radio.yml`; EdgeTX 2.12 has no Lua call for it) and shows the difference in seconds (±2 s). Up to
   20 s is fine: EdgeTX leaves its clock alone. More, and EdgeTX corrects it at its next once-a-minute check from the
   GPS port (to prove it on purpose, set the radio's time a minute or more wrong first). With two connectors the GPS
   port keeps running while the tool is open, and the tool watches for that correction for about two minutes. With
   one connector the port is in LUA mode while the tool runs, so the correction comes after you switch it back to GPS.
-- **What to check**: a short checklist for when the ESP32 doesn't answer (it opens by itself the first time): the
+- **No answer**: a request that goes unanswered is "busy", not "gone", for 15 s (spec
+  [§5](lua-link.md#when-the-esp32-cant-answer): a sync attempt's start, the boot): the tool says *No reply yet* and
+  asks again; only after **15 s without any reply** does it say *No answer from the ESP32* and show the hints.
+- **What to check**: a short checklist for when the ESP32 doesn't answer (it opens by itself the first time HELLO
+  gets no reply for 15 s): the
   port modes, *Port power*, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. With a port in GPS mode and
   none in LUA mode it says to switch **that** port to LUA for the tool and back to GPS afterwards (one connector), and
   only as the alternative a second connector's port; with GPS on one AUX port and LUA on the other it shows the
@@ -67,6 +75,8 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   switch the port back to GPS afterwards and need neither `tsync` nor the sensor.
 - **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have *Up*,
   *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
+  *Add from scan* asks again when the scan's start goes unanswered (a repeat gets the same "running"), waits up to
+  15 s while Wi-Fi is busy with a sync (*Wi-Fi is busy: waiting to scan*), and gives up 15 s after the scan started.
   Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
   and tried at the next sync.
 - **Portal password**: set (typed twice) or clear. ⚠️ After a clear, the next portal is an **open first setup**.
@@ -81,6 +91,11 @@ and its keyboard has no `^`, `` ` ``, `|` or `~`: set such passwords in the port
 **SCAN and Sync now switch Wi-Fi on** (at the same capped power, for a few seconds): only when you ask, and never
 in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts.
 
+The tool wants whole replies: before its first request it sends `RXWIN 0`, and again after a request whose time ran
+out on a reply cut short (the first piece of a paced reply), so a reply window left by a monochrome tool or a bench
+client (`lua_link.py --rxwin`) within the last 90 s can't break it. A firmware without `RXWIN` (v0.1.0) answers
+`ER UNKNOWN`, the portal `ER PORTAL`: both are ignored.
+
 ## The monochrome tool
 
 For monochrome radios (128×64 and 212×64 screens), EdgeTX 2.12. 🟡 Simulated only (test/lua/test_mono.lua: both screen
@@ -92,7 +107,9 @@ widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet ru
   `/RADIO/radio.yml`), the difference, and whether EdgeTX will correct it (more than 20 s). *ENTER* sets the clock
   now, as on the colour tool, and says whether EdgeTX took it.
 - **Sync now**: starts a sync and follows it (joining Wi-Fi, NTP, synced or failed). The ESP32 doesn't answer for
-  2-4 s while it scans; the page says so and keeps waiting.
+  about 3-7 s (at most ~11 s) while the attempt starts; the page says so and keeps waiting: one `STATUS` (and one
+  copy of it) and no `SYNC` sent again meanwhile, so nothing piles up that the 31-byte buffer would lose afterwards.
+  It gives up only after 15 s without any reply.
 - **Networks**: the priority list (`*` = from `secrets.h`, fixed). *ENTER* on a portal entry: **Up**, **Down**,
   **Forget** (asks first), **Back**.
 - **Setup portal**: opens the phone setup portal (asks first).
@@ -117,9 +134,11 @@ Monochrome radios read the port through a 32-byte buffer, so the firmware sends 
 ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)). While any tool is open, the
 LUA-only route's background script pauses.
 
-The monochrome tool asks for them: `RXWIN 24` before its first request and again after any timeout (the ESP32 may
-have restarted meanwhile), then it puts each longer reply together from 24-byte pieces with `+<offset>`
-([lua-link.md §3.1](lua-link.md)). It empties the port before each request. A firmware without `RXWIN` answers
+The monochrome tool asks for them: `RXWIN 24` before its first request and again after a timeout that brought bytes
+but no reply (the ESP32 may have restarted meanwhile and send whole replies again), then it puts each longer reply
+together from 24-byte pieces with `+<offset>` ([lua-link.md §3.1](lua-link.md)), asking once for each piece. A
+silence is a hold-up, not a lost line: it sends the request once more (never `SYNC`), no second `+` for the same
+piece, and says *No answer* only after 15 s without any reply. It empties the port before each request. A firmware without `RXWIN` answers
 `ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
 so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.
 
@@ -157,7 +176,9 @@ What protects you:
 - A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing
   (`update-<env>.bin` at 0xe000, which keeps the settings), with the ESP32 taken out of the radio or its cable
   unplugged.
-- During the update Wi-Fi is off (the tool waits until a running sync is over). With two connectors the NMEA output
+- During the update Wi-Fi is off (the tool waits until a running sync is over: up to 3 minutes of "Wi-Fi is busy",
+  and a start that gets no reply at all is asked again for 15 s, as is the version check after the restart, whose
+  first sync attempt silences the new firmware for a few seconds right after it answered). With two connectors the NMEA output
   on GPIO21 keeps going to the GPS port; a rare slow flash erase can make it re-lock (~10 s), never a wrong time.
 - Firmware from before this feature (the first published one, which reports no version over USB) can't be updated
   this way: the tool says *"too old"*; flash it over USB once (`update-<env>.bin` at 0xe000 keeps its settings). The

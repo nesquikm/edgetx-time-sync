@@ -1177,6 +1177,10 @@ def fail_reason(d):
              "that network may have no internet, or it blocks NTP (UDP port 123)")
     elif fail == "WINDOW":
         r = ("the sync window's time ran out", "try again; if it repeats, the network is too slow or too weak")
+    elif why == "PASS" and code in (15, 204):
+        # the handshake timed out: a weak signal does that too (DIAG's why is PASS for old clients)
+        r = ("%s didn't finish the login in time (weak signal, or a wrong password)" % ap,
+             "move closer to the access point; if it repeats, add it again with the right password")
     elif why == "PASS":
         r = ("%s refused the login: wrong password?" % ap, "add it again with the right password")
     elif why == "NOAP":

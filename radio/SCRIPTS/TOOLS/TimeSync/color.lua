@@ -82,7 +82,11 @@ local HOWTO_EVERY = 200 -- ticks between HELLOs on the What-to-check page
 local W, IW, NARROW, BAR -- layout, from LCD_W (set_layout): page content width, a box's inner one
 local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while shown
 local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
-local SCAN_GIVEUP = 1500 -- ticks: a scan takes at most ~10 s
+local SCAN_GIVEUP = 1500 -- ticks from SCAN's OK: the firmware ends a link scan after 12 s
+-- No reply at all for this long = "No answer from the ESP32" (spec §5, When the ESP32 can't
+-- answer): a sync attempt's start keeps the ESP32 silent for ~3-7 s, at most ~11 s, after SYNC,
+-- after a network is added to an empty list, at power-up and 30 s after a failed attempt.
+local SILENCE = 1500
 
 local link, client, fatal
 local ensure_ports -- reads the ports' roles once the ESP32 fails to answer (below the Test page)
@@ -93,6 +97,8 @@ local stm, st_err -- selftest.lua, loaded when the Test or What-to-check page is
 local S = {
   screen = "status", shown = nil, dirty = true, quit = false,
   msg = "", hello = nil, status = nil, status_t = 0, noanswer = false, last_poll = nil,
+  quiet = false, grace = nil, -- quiet: the last request went unanswered, < 15 s of silence so far;
+  -- grace: until this tick a silence is a sync attempt starting (after SYNC, or a list change that opens a window)
   portal_open = false,
   nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0, loading = nil, loading_n = 0,
   scan = nil, add = nil, gen = 0, saving = false,
@@ -244,12 +250,27 @@ end
 
 -- Every request goes through here: tracks whether the ESP32 answers at all, and whether its
 -- setup portal is open (then every request gets ER PORTAL until it restarts).
-local function send(cmd, fields, cb)
+-- No reply is "busy", not "gone", until SILENCE ticks passed without any reply (client.heard):
+-- only then S.noanswer (the "No answer" hints, What to check). patient = true (commands safe to
+-- run twice: HELLO, STATUS, NET, SCAN, SCANR, SYNC, UINFO): a TIMEOUT before that sends the
+-- request again (a new id) instead of reaching cb.
+local send
+send = function(cmd, fields, cb, patient)
   if S.xfer and not S.xfer.handed then return nil end -- the update transfer owns the line
   local noise0 = client.stats.noise
   local ok, why = client.request(cmd, fields, function(res, req)
-    S.noanswer = res.err == "TIMEOUT"
-    if S.noanswer then ensure_ports() end -- the hints name the LUA port
+    if res.err == "TIMEOUT" then
+      local silent = getTime() - client.heard >= SILENCE
+      S.noanswer, S.quiet = silent, not silent
+      if silent then
+        ensure_ports() -- the hints name the LUA port
+      elseif patient then
+        send(cmd, fields, cb, patient)
+        return
+      end
+    else
+      S.noanswer, S.quiet = false, false
+    end
     -- something answers, but not in frames we can read: lines that don't parse, CRC errors
     if res.err == "BADREPLY" or res.err == "CRC" or res.err == "FORMAT" or
         (res.err == "TIMEOUT" and client.stats.noise > noise0) then
@@ -280,12 +301,12 @@ local function on_status(res)
   end
 end
 
--- HELLO's answer. The first time HELLO gets no answer at all on the Status page, the
--- What-to-check page opens by itself (once per session; later from its button).
+-- HELLO's answer. The first time HELLO gets no answer at all on the Status page (15 s without any
+-- reply: send), the What-to-check page opens by itself (once per session; later from its button).
 local function on_hello(res)
   if res.ok == "1" then
     S.hello = res
-  elseif res.err == "TIMEOUT" and not S.howto_shown and S.screen == "status" then
+  elseif res.err == "TIMEOUT" and S.noanswer and not S.howto_shown and S.screen == "status" then
     S.howto_shown = true
     go("howto")
   end
@@ -296,10 +317,29 @@ local function poll_status(now)
   if S.last_poll and now - S.last_poll < STATUS_EVERY then return end
   S.last_poll = now
   if not S.hello then
-    send("HELLO", {}, on_hello)
+    send("HELLO", {}, on_hello, true)
   else
-    send("STATUS", {}, on_status)
+    send("STATUS", {}, on_status, true)
   end
+end
+
+-- A list change opens a sync window when the schedule had nothing to do (NONETS: the first network
+-- added) or had given up (GAVEUP; spec §4 ADD): its attempt's start silences the ESP32 like SYNC.
+-- An empty Networks list read last counts as NONETS too.
+local function window_opens()
+  local state = S.status and S.status.state
+  if state == "NONETS" or state == "GAVEUP" or (S.nets and S.nets_n == 0 and not S.nets_loading) then
+    S.grace = getTime() + SILENCE
+  end
+end
+
+-- While requests go unanswered but not yet for SILENCE: what the silence probably is.
+local function quiet_text()
+  if not S.quiet or S.noanswer or S.portal_open then return "" end
+  if S.grace and getTime() < S.grace then
+    return "Sync attempt starting... the ESP32 can't answer meanwhile (a few seconds, at most ~11 s)."
+  end
+  return "No reply yet: the ESP32 may be busy (a sync attempt starting). Asking again..."
 end
 
 local STATE_TEXT = {
@@ -377,11 +417,11 @@ local function do_sync()
     if res.ok == "1" then
       S.msg = res.result == "STARTED" and "Sync started: watch the status." or
         "A sync attempt is already running."
-      S.last_poll = nil
+      S.last_poll, S.grace = nil, getTime() + SILENCE
     else
       S.msg = err_text(res)
     end
-  end)
+  end, true)
 end
 
 local function do_wipe()
@@ -425,6 +465,7 @@ local function do_portal()
 end
 
 local function msg_label(pg)
+  pg:label({ text = quiet_text, w = W, color = COLOR_THEME_WARNING })
   pg:label({ text = function() return S.msg end, w = W, color = COLOR_THEME_WARNING })
 end
 
@@ -495,7 +536,7 @@ local function net_entry(i, gen)
     else
       loaded()
     end
-  end)
+  end, true)
 end
 
 load_nets = function(restart)
@@ -509,7 +550,12 @@ local function idle_list() return not S.nets_loading end
 
 local function change(cmd, e, okmsg)
   send(cmd, { e.slot, link.enc_text(e.ssid) }, function(res)
-    if res.ok == "1" then S.msg = okmsg else S.msg = err_text(res) end
+    if res.ok == "1" then
+      S.msg = okmsg
+      window_opens()
+    else
+      S.msg = err_text(res)
+    end
     if S.screen == "nets" then load_nets() end
   end)
 end
@@ -605,28 +651,44 @@ local function scan_entry(i, gen)
     else
       sc.state, S.dirty = "done", true
     end
-  end)
+  end, true)
+end
+
+-- SCAN: its OK comes once Wi-Fi has started (up to ~1 s), and a repeat gets OK RUN too, so a
+-- TIMEOUT sends it again (send's patience). ER BUSY (a sync is due or running, e.g. right after
+-- Sync now): SCAN again every second for up to SILENCE ticks from the first one. The give-up
+-- (SCAN_GIVEUP) counts from the OK, when the scan really runs.
+local function scan_send(gen)
+  send("SCAN", {}, function(res)
+    local sc = S.scan
+    if gen ~= S.gen or not sc then return end
+    local now = getTime()
+    if res.ok == "1" then
+      sc.state, sc.t0, sc.next_t = "running", now, now + SCAN_POLL
+    elseif res.err == "BUSY" and now - sc.asked < SILENCE then
+      sc.state, sc.next_t = "busy", now + 100
+    else
+      sc.state, S.msg, S.dirty = "error", err_text(res), true
+    end
+  end, true)
 end
 
 local function start_scan()
   S.gen = S.gen + 1
-  local gen = S.gen
-  S.scan = { state = "starting", list = {}, n = 0, t0 = getTime() }
+  S.scan = { state = "starting", list = {}, n = 0, asked = getTime() }
   S.dirty = true
-  send("SCAN", {}, function(res)
-    local sc = S.scan
-    if gen ~= S.gen or not sc then return end
-    if res.ok == "1" then
-      sc.state, sc.next_t = "running", getTime() + SCAN_POLL
-    else
-      sc.state, S.msg, S.dirty = "error", err_text(res), true
-    end
-  end)
+  scan_send(S.gen)
 end
 
 local function poll_scan(now)
   local sc = S.scan
-  if not sc or sc.state ~= "running" or not client.idle() then return end
+  if not sc or not client.idle() then return end
+  if sc.state == "busy" and now >= sc.next_t then
+    sc.state = "starting"
+    scan_send(S.gen)
+    return
+  end
+  if sc.state ~= "running" then return end
   if now - sc.t0 > SCAN_GIVEUP then
     sc.state, S.msg, S.dirty = "error", "The scan didn't finish: scan again.", true
     return
@@ -654,7 +716,9 @@ local function build_scan()
   pg:label({ w = W, text = function()
     local sc = S.scan
     if not sc then return "" end
-    if sc.state == "starting" or sc.state == "running" then
+    if sc.state == "busy" then
+      return "Wi-Fi is busy (a sync attempt): waiting to scan..."
+    elseif sc.state == "starting" or sc.state == "running" then
       return "Scanning... (Wi-Fi is on for a few seconds)"
     elseif sc.state == "reading" then
       return string.format("Reading the results... (%d of %d)", #sc.list, sc.n)
@@ -719,6 +783,7 @@ local function do_add()
       local m = { ADDED = "Added at the bottom of the portal list.",
         UPDATED = "Password of a saved network changed; its place is kept.",
         SAME = "Already saved with this password: nothing changed." }
+      if res.result ~= "SAME" then window_opens() end
       if gen == S.gen then go("nets", m[res.result]) else S.msg = m[res.result] end
     else
       S.msg = err_text(res)
@@ -874,7 +939,7 @@ local function ask_uinfo()
     else
       u.state, u.msg, S.dirty = "error", err_text(res), true
     end
-  end)
+  end, true)
 end
 
 local function xfer_active() return S.xfer ~= nil and S.xfer.busy() end
@@ -1256,9 +1321,10 @@ local function init()
     read = function() return serialRead() end,
     write = function(s) serialWrite(s) end,
     time = getTime,
+    whole = true, -- RXWIN 0 before the first request (link.lua)
   })
   S.last_poll = getTime()
-  send("HELLO", {}, on_hello)
+  send("HELLO", {}, on_hello, true)
 end
 
 local function run(event, touch)

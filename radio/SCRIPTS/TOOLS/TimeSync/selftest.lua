@@ -81,6 +81,9 @@ local T = {
     "power-cycle the radio; report it if it repeats.",
   NONE = "none of your saved networks was heard: in range? 2.4 GHz? (hidden networks are never joined)",
   PASS = "\"%s\" refused the login: wrong password? Add it again with the right one (Networks).",
+  -- PASS with driver reason 15 or 204: the handshake timed out, which a weak signal does too
+  HSTO = "\"%s\" didn't finish the login in time: weak signal, or a wrong password? Move closer; if it " ..
+    "repeats, add it again with the right password (Networks).",
   NOAP = "\"%s\" disappeared during the join.",
   TIMEOUT = "\"%s\" didn't answer in time: weak signal?",
   OTHER = "joining \"%s\" failed (Wi-Fi driver reason %d).",
@@ -510,6 +513,8 @@ local function num(s) return (s and L.dec_int(s)) or 0 end
 function M.reason(fail, why, ssid, code)
   local name = M.shown(ssid)
   if fail == "JOIN" then
+    local c = num(code)
+    if why == "PASS" and (c == 15 or c == 204) then return format(T.HSTO, name) end
     if why == "PASS" or why == "NOAP" or why == "TIMEOUT" then return format(T[why], name) end
     return format(T.OTHER, name, num(code))
   end

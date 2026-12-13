@@ -8,18 +8,38 @@ DiagWhy classifyJoinFailure(uint16_t reason) {
   switch (reason) {
     case 0:
       return DiagWhy::Timeout;  // no counted disconnect: the join timed out
-    case 14:   // MIC_FAILURE
-    case 15:   // 4WAY_HANDSHAKE_TIMEOUT
-    case 23:   // 802_1X_AUTH_FAILED
-    case 202:  // AUTH_FAIL
-    case 204:  // HANDSHAKE_TIMEOUT
+    case wifi_reason::kMicFailure:
+    case wifi_reason::k4WayHandshakeTimeout:
+    case wifi_reason::k8021xAuthFailed:
+    case wifi_reason::kAuthFail:
+    case wifi_reason::kHandshakeTimeout:
       return DiagWhy::Pass;
-    case 200:  // BEACON_TIMEOUT
-    case 201:  // NO_AP_FOUND
+    case wifi_reason::kBeaconTimeout:
+    case wifi_reason::kNoApFound:
       return DiagWhy::NoAp;
     default:
       return DiagWhy::Other;
   }
+}
+
+bool handshakeTimedOut(uint16_t reason) {
+  return reason == wifi_reason::k4WayHandshakeTimeout || reason == wifi_reason::kHandshakeTimeout;
+}
+
+const char* joinFailureText(uint16_t reason) {
+  switch (classifyJoinFailure(reason)) {
+    case DiagWhy::Pass:
+      return handshakeTimedOut(reason) ? "handshake timed out (weak signal, or a wrong password)"
+                                       : "handshake refused: wrong password?";
+    case DiagWhy::NoAp:
+      return "access point not found";
+    case DiagWhy::Timeout:
+      return "timed out";
+    case DiagWhy::Other:
+    case DiagWhy::None:
+      break;
+  }
+  return "other";
 }
 
 SyncDiag::SyncDiag()

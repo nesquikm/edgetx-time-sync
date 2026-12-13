@@ -114,6 +114,8 @@ local function fake_esp32()
     if E.blind and E.blind(E) then E.unheard = (E.unheard or 0) + 1 return nil end
     E.log[#E.log + 1] = cmd .. (#f > 0 and (" " .. table.concat(f, " ")) or "")
     if E.portal_mode then return { "ER", "PORTAL" } end
+    -- E.has_rxwin: a firmware with reply pacing (spec §3.1); E.window cuts longer replies (serialWrite)
+    if cmd == "RXWIN" and E.has_rxwin then E.window = L.dec_int(f[1]) return { "OK", f[1] } end
     local forced = E.force[cmd]
     if forced and #forced > 0 then return { "ER", table.remove(forced, 1) } end
     if cmd == "HELLO" then return { "OK", "1", E.fw, "XIAO", "5" } end
@@ -171,6 +173,7 @@ local function fake_esp32()
     if cmd == "SCAN" then E.scan_state = "run1" return { "OK", "RUN" } end
     if cmd == "SCANR" then
       if E.scan_state == "none" then return { "ER", "NOSCAN" } end
+      if E.scan_hold and E.scan_hold > 0 then E.scan_hold = E.scan_hold - 1 return { "OK", "RUN" } end
       if E.scan_state == "run1" then E.scan_state = "done" return { "OK", "RUN" } end
       local i = L.dec_int(f[1])
       local e = E.scan[i + 1]
@@ -193,6 +196,7 @@ local function fake_esp32()
       end
       if #E.portal >= 5 then return { "ER", "FULL" } end
       E.portal[#E.portal + 1] = { ssid = ssid, pass = pass }
+      if E.on_add then E.on_add(E) end
       return { "OK", "ADDED", tostring(#E.portal - 1) }
     end
     if cmd == "UP" or cmd == "DOWN" or cmd == "FORGET" then
@@ -359,6 +363,10 @@ local function new_world(opts)
       if toks and W.esp.drop > 0 then W.esp.drop = W.esp.drop - 1 toks = nil end -- reply lost
       if toks then
         local reply = L.encode_frame(L.parse(s, "request").id, toks)
+        -- a window left set (by a monochrome tool or a bench client): only the first piece comes, and
+        -- the colour tool never asks for the rest (replies of at most 30 bytes are never paced)
+        local w = W.esp.window
+        if w and w > 0 and #reply > w and #reply > 30 then reply = string.sub(reply, 1, w) end
         if W.trickle then W.wire = W.wire .. reply
         elseif W.delay then W.later = W.later .. reply
         else W.rx = ring(W.rx .. reply) end
@@ -696,11 +704,14 @@ local W = new_world({ stale = stale })
 check(type(W.tool) == "table" and type(W.tool.init) == "function" and type(W.tool.run) == "function", "tool table")
 eq(W.tool.useLvgl, true, "useLvgl = true")
 W.init()
-eq(#W.tx, 1, "init: one line sent")
-eq(W.esp.log[1], "HELLO", "init: it is HELLO")
-check(string.match(W.tx[1], "^TS1 %x%x%x%x HELLO%*%x%x%x%x\n$") ~= nil, "init: HELLO line shape")
--- the ring held only stale bytes before HELLO: after init it holds exactly the HELLO reply
-check(string.match(W.rx, "^TS1 %x%x%x%x OK 1 1%.0%.0 XIAO 5%*%x%x%x%x\n$") ~= nil, "init: stale bytes drained, reply kept")
+eq(#W.tx, 2, "init: two lines sent")
+eq(W.esp.log[1], "RXWIN 0", "init: RXWIN 0 first (whole replies, whatever window an earlier client left)")
+eq(W.esp.log[2], "HELLO", "init: then HELLO")
+check(string.match(W.tx[2], "^TS1 %x%x%x%x HELLO%*%x%x%x%x\n$") ~= nil, "init: HELLO line shape")
+-- the ring held only stale bytes before HELLO: after init it holds exactly the two replies (RXWIN's is
+-- ignored: this fake ESP32 predates RXWIN and answers ER UNKNOWN)
+check(string.match(W.rx, "^TS1 %x%x%x%x ER UNKNOWN%*%x%x%x%x\nTS1 %x%x%x%x OK 1 1%.0%.0 XIAO 5%*%x%x%x%x\n$") ~= nil,
+  "init: stale bytes drained, replies kept")
 check(W.reads <= 9, "init: drain is bounded (" .. W.reads .. " reads)")
 count("ui: init")
 
@@ -1083,9 +1094,19 @@ count("ui: quit")
 local N = new_world({})
 N.esp.online = false
 N.init()
-N.tick(59) -- just under 3 s: HELLO tried 3 times
-eq(#N.tx, 3, "no answer: HELLO sent 3 times")
-N.tick(1) -- 3 s: gave up, a new HELLO goes out
+N.tick(59) -- just under 3 s: HELLO tried 3 times, behind one RXWIN 0
+eq(#N.tx, 4, "no answer: RXWIN 0, then HELLO sent 3 times")
+check(string.match(N.tx[1], "^TS1 %x%x%x%x RXWIN 0%*%x%x%x%x\n$") ~= nil, "no answer: RXWIN 0 first")
+N.tick(1) -- 3 s: no reply, but that is "busy" for 15 s (a sync attempt's start): HELLO again, no hints
+s = N.screen_text()
+check(not has(s, "No answer") and has(s, "No reply yet: the ESP32 may be busy"), "no answer: busy, not gone, at 3 s")
+check(N.roots[1].cur.subtitle ~= "What to check", "no answer: What to check not yet at 3 s")
+check(#N.tx == 5 and N.tx[5] ~= N.tx[2] and string.find(N.tx[5], " HELLO%*"), "no answer: HELLO again with a new id")
+eq(#N.tx - 1, 4, "no answer: no second RXWIN (nothing came cut)")
+N.tick(234) -- 14.7 s: still busy
+check(not has(N.screen_text(), "No answer"), "no answer: still busy just under 15 s")
+N.tick(6) -- 15 s without any reply: now it is no answer
+table.remove(N.tx, 1) -- (the lines checked below are the HELLOs)
 s = N.screen_text()
 check(has(s, "No answer from the ESP32"), "no answer: shown")
 check(has(s, "AUX2 = LUA"), "no answer: AUX2 hint")
@@ -1149,7 +1170,7 @@ do
   G.esp.online = false
   local real = G.tick
   -- garbage with line ends arrives instead of replies
-  for _ = 1, 30 do
+  for _ = 1, 40 do -- 20 s: no clean reply for over 15 s
     G.rx = G.rx .. "\x8f\x13garbage\n"
     real(10)
   end
@@ -1429,6 +1450,12 @@ do -- too old, no slot, no answer, empty and missing folder, missing update.lua
   U.esp.max = 1310720
   U.esp.online = false
   U.press("Reload") U.tick(70)
+  check(has(U.screen_text(), "Asking the ESP32...") and has(U.screen_text(), "No reply yet"),
+    "no answer: UINFO asked again while under 15 s (busy)")
+  local uinfos = 0
+  for _, l in ipairs(U.tx) do if string.find(l, " UINFO%*") then uinfos = uinfos + 1 end end
+  check(uinfos >= 4, "no answer: UINFO sent again after its 3 tries (" .. uinfos .. " lines)")
+  U.tick(250)
   check(has(U.screen_text(), "No answer from the ESP32. See What to check on the Status page."), "no answer")
   U.esp.online = true
   U.press("Reload") U.tick(3)
@@ -1566,7 +1593,7 @@ do -- JOIN/PASS: both attempts fail; the reason and the advice
   local Tw = test_world({ esp = { synced = "0" }, blinds = { { 50, 400 }, { 3500, 3800 } }, script = {
     { 0, function(e) e.state = "CONNECT" end },
     { 400, function(e, d) d.att, d.cand, d.ncand, d.prio, d.rssi, d.ssid = 1, 1, 1, 2, -70, "home" end },
-    { 1400, function(e, d) e.state, d.fail, d.why, d.code = "IDLE", "JOIN", "PASS", 15 end },
+    { 1400, function(e, d) e.state, d.fail, d.why, d.code = "IDLE", "JOIN", "PASS", 202 end },
     { 3450, function(e, d) e.state, d.att, d.cand, d.ncand = "CONNECT", 2, 0, 0 end },
     { 3800, function(e, d) d.cand, d.ncand = 1, 1 end },
     { 4800, function(e, d) e.state, d.res = "GAVEUP", "FAIL" end },
@@ -1934,6 +1961,124 @@ do -- a radio without a switchable port power (no serialGetPower, or nil for the
   h = howto_text({ yml = yml(1, 0, 1, "GPS", 1, "LUA"), power = function() return false end })
   check(has(h, BAD .. "    AUX1 Port power ON") and has(h, "AUX1's Port power is OFF"), "serialGetPower false: OFF")
   count("ports")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 15. silences (spec §5, When the ESP32 can't answer): busy for 15 s, not gone
+
+-- the ESP32 hears nothing for n ticks from now (a sync attempt's blocking scan); requests sent meanwhile get no reply
+local function go_blind(Wb, n)
+  local untl = Wb.now + n
+  Wb.esp.blind = function() return Wb.now < untl end
+end
+local function seen(Wb, needle)
+  for _, t in ipairs(Wb.texts) do if has(t, needle) then return true end end
+  return false
+end
+
+do -- Sync now: an 8 s silence right after OK STARTED says "Sync attempt starting...", never "No answer"
+  local Y = new_world({})
+  Y.init() Y.tick(45)
+  Y.esp.on_sync = function(e) go_blind(Y, 800) return { "OK", "STARTED" } end
+  Y.press("Sync now")
+  Y.tick(80) -- 4 s: the first STATUS after it went unanswered (3 tries)
+  local s = Y.screen_text()
+  check(has(s, "Sync attempt starting... the ESP32 can't answer meanwhile"), "sync silence: explained as the start")
+  check(not has(s, "No answer"), "sync silence: no 'No answer'")
+  Y.tick(160) -- 12 s: answering again
+  s = Y.screen_text()
+  check(not has(s, "No answer") and not has(s, "Sync attempt starting") and has(s, "Clock: synced"), "sync silence: over")
+  check(Y.roots[1].cur.subtitle ~= "What to check", "sync silence: What to check not opened")
+  eq(Y.sent("^SYNC$"), 1, "sync silence: SYNC sent once")
+  -- the same silence without SYNC first: "busy", not the sync text
+  go_blind(Y, 800)
+  Y.tick(160)
+  s = Y.screen_text()
+  check(has(s, "No reply yet: the ESP32 may be busy") and not has(s, "No answer"), "silence: busy for now")
+  -- and 15 s of it: no answer
+  go_blind(Y, 2000)
+  Y.tick(400)
+  check(has(Y.screen_text(), "No answer from the ESP32 on AUX2"), "silence: no answer after 15 s")
+  count("silence")
+end
+
+do -- the first network added to an empty list: its window's silence on the Networks page
+  local A = new_world({})
+  A.esp.secrets, A.esp.portal, A.esp.state, A.esp.synced = {}, {}, "NONETS", "0"
+  A.init() A.tick(45)
+  A.press("Networks") A.tick(15)
+  check(has(A.screen_text(), "No network saved."), "empty list: shown")
+  A.esp.on_add = function() go_blind(A, 700) end -- the window opens at once: 7 s of silence
+  A.press("Add by name") A.tick(2)
+  local tes = A.shown("textEdit")
+  A.type_into(tes[1], "lab") A.type_into(tes[2], "password1")
+  A.press("Save") A.tick(80)
+  local s = A.screen_text()
+  eq(A.roots[1].cur.subtitle, "Networks (tried top first)", "empty list: back on the list")
+  check(has(s, "Sync attempt starting..."), "empty list: the silence explained")
+  check(not has(s, "No answer"), "empty list: no 'No answer'")
+  A.tick(200)
+  s = A.screen_text()
+  check(has(s, "1. lab") and not has(s, "No answer") and not has(s, "Sync attempt starting"), "empty list: read after it")
+  eq(A.sent("^ADD "), 1, "empty list: ADD sent once")
+  count("silence")
+end
+
+do -- SCAN: a lost OK is asked again (a repeat gets OK RUN); the give-up counts from the OK
+  local Q = new_world({})
+  Q.init() Q.tick(45)
+  Q.press("Networks") Q.tick(15)
+  go_blind(Q, 400) -- 4 s: SCAN goes unanswered 3 times, then once more
+  Q.esp.scan_hold = 23 -- then the scan runs ~12 s (SCANR every 0.5 s): longer than 15 s from the first SCAN
+  Q.press("Add from scan")
+  Q.tick(120)
+  check(has(Q.screen_text(), "Scanning..."), "scan silence: still scanning at 6 s")
+  check(not has(Q.screen_text(), "No answer"), "scan silence: no 'No answer'")
+  Q.tick(300)
+  check(has(Q.screen_text(), "3 networks heard"), "scan silence: done after a lost OK and a 12 s scan")
+  check(not has(Q.screen_text(), "didn't finish"), "scan silence: no give-up")
+  eq(Q.sent("^SCAN$"), 1, "scan silence: one SCAN reached the ESP32 (the blind ones count nothing)")
+  -- ER BUSY (a sync is due): SCAN again every second, for up to 15 s
+  Q.esp.force.SCAN = { "BUSY", "BUSY", "BUSY" }
+  Q.press("Scan again") Q.tick(30)
+  check(has(Q.screen_text(), "Wi-Fi is busy (a sync attempt): waiting to scan..."), "scan busy: waiting")
+  Q.tick(100)
+  eq(Q.sent("^SCAN$"), 5, "scan busy: SCAN again after each BUSY")
+  check(has(Q.screen_text(), "3 networks heard"), "scan busy: then it scans")
+  local busy = {}
+  for i = 1, 30 do busy[i] = "BUSY" end
+  Q.esp.force.SCAN = busy
+  Q.press("Scan again") Q.tick(340)
+  check(has(Q.screen_text(), "Wi-Fi is busy (a sync attempt or a scan runs)"), "scan busy: gives up after 15 s")
+  Q.esp.force.SCAN = nil
+  count("silence")
+end
+
+do -- RXWIN 0: before the first request, and after a timeout that ended in a cut reply
+  local R = new_world({})
+  R.esp.has_rxwin, R.esp.window = true, 24 -- a monochrome session left its window
+  R.init() R.tick(45)
+  eq(R.esp.log[1], "RXWIN 0", "rxwin: RXWIN 0 first")
+  eq(R.esp.window, 0, "rxwin: the window reset")
+  check(has(R.screen_text(), "Clock: synced"), "rxwin: whole replies")
+  local n0 = R.sent("^RXWIN 0$")
+  R.tick(200)
+  eq(R.sent("^RXWIN 0$"), n0, "rxwin: not again while replies come whole")
+  R.esp.window = 24 -- a bench client sets one meanwhile
+  R.tick(100)
+  eq(R.sent("^RXWIN 0$"), n0 + 1, "rxwin: again after the cut reply's timeout")
+  eq(R.esp.window, 0, "rxwin: reset again")
+  local st0 = R.sent("^STATUS$")
+  R.tick(100)
+  check(R.sent("^STATUS$") > st0 and has(R.screen_text(), "Clock: synced") and not has(R.screen_text(), "No reply yet"),
+    "rxwin: answers again")
+  eq(R.esp.bad_requests, 0, "rxwin: every line the tool sent is valid")
+  -- a firmware without RXWIN answers ER UNKNOWN (the default fake): ignored, as checked at init; ER PORTAL too
+  local P = new_world({})
+  P.esp.portal_mode = true
+  P.init() P.tick(10)
+  check(has(P.screen_text(), "Setup portal open on the ESP32"), "rxwin: ER PORTAL to it ignored, HELLO's taken")
+  count("silence")
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (harness included)", C.mem_peak_kb // 1))

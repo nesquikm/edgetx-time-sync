@@ -859,21 +859,18 @@ void EspSyncHal::radioOff() {
   wifiOff();
 }
 
-// For the log: how a failed join ended (the same words as DIAG's why).
-const char* joinWhyWord(uint16_t reason) {
-  switch (tsync::classifyJoinFailure(reason)) {
-    case tsync::DiagWhy::Pass:
-      return "handshake refused: wrong password?";
-    case tsync::DiagWhy::NoAp:
-      return "access point not found";
-    case tsync::DiagWhy::Timeout:
-      return "timed out";
-    case tsync::DiagWhy::Other:
-    case tsync::DiagWhy::None:
-      break;
-  }
-  return "other";
-}
+// The reason values lib/tsync_core classifies (sync_diag.h) are ESP-IDF's.
+static_assert(WIFI_REASON_MIC_FAILURE == tsync::wifi_reason::kMicFailure &&
+                  WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT == tsync::wifi_reason::k4WayHandshakeTimeout &&
+                  WIFI_REASON_802_1X_AUTH_FAILED == tsync::wifi_reason::k8021xAuthFailed &&
+                  WIFI_REASON_BEACON_TIMEOUT == tsync::wifi_reason::kBeaconTimeout &&
+                  WIFI_REASON_NO_AP_FOUND == tsync::wifi_reason::kNoApFound &&
+                  WIFI_REASON_AUTH_FAIL == tsync::wifi_reason::kAuthFail &&
+                  WIFI_REASON_HANDSHAKE_TIMEOUT == tsync::wifi_reason::kHandshakeTimeout,
+              "wifi_err_reason_t values changed: update tsync::wifi_reason");
+
+// For the log: how a failed join ended (the same classes as DIAG's why).
+const char* joinWhyWord(uint16_t reason) { return tsync::joinFailureText(reason); }
 
 void EspSyncHal::onEvent(SyncEvent e) {
   // The driver's reason of the disconnect that failed the join, if one

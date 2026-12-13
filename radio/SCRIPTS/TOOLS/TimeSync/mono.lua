@@ -11,8 +11,14 @@
 --  * No text entry: popupInput is compiled out (ENABLE_LUA_POPUP_INPUT, api_general.cpp:1862).
 --  * The LUA port's receive ring holds 31 bytes and an overflow goes unnoticed: the tool asks for
 --    replies in pieces of 24 bytes (RXWIN 24, then "+<offset>", spec §3.1), sends RXWIN before
---    anything else and again after any timeout, and drains the port before each request. TIME is
---    never paced.
+--    anything else and again after a timeout that brought bytes but no reply, and drains the port
+--    before each request. TIME is never paced, nor any reply of at most 30 bytes.
+--  * A silence is a hold-up, not a lost line (spec §5: a sync attempt's start keeps the ESP32 from
+--    answering for ~3-7 s, at most ~11 s): whatever is sent meanwhile is answered afterwards, back to
+--    back, and more than 31 bytes of that is lost. So during a silence the tool sends the request
+--    once more (an identical copy queued behind the first gets no reply of its own; never SYNC) and
+--    no second "+" for the same piece (every copy would get it), and gives up only after 15 s
+--    without any reply.
 --  * While a tool runs, no other script does (lua/interface.cpp:1031-1034): tsync.lua is paused.
 --  * loadScript(path) compiles a .lua (or loads its .luac) and returns the chunk; the chunk gets
 --    its arguments as "..." (lua/api_general.cpp luaLoadScript).
@@ -20,6 +26,7 @@
 
 local DIR = "/SCRIPTS/TOOLS/TimeSync/"
 local WIN = 24
+local SILENT = 1500 -- ticks without any reply: then TIMEOUT
 local COLS = LCD_W // 6
 local sub, fmt, match, byte = string.sub, string.format, string.match, string.byte
 
@@ -54,10 +61,9 @@ local function xmit(now)
     local s = serialRead(64)
     if not s or s == "" then break end
   end
-  rxbuf, cur.off, cur.ask, cur.dl = "", 0, now, now + 100
-  if cur.need then -- RXWIN before the request (and after a timeout)
-    cur.wid = rid % 0xFFFF + 1
-    rid = cur.wid
+  rxbuf, cur.off, cur.dl, cur.got = "", 0, now + 100, false
+  if cur.need then -- RXWIN before the request (and after a timeout that brought bytes)
+    if not cur.wid then rid = rid % 0xFFFF + 1 cur.wid = rid end
     serialWrite(frame(cur.wid, "RXWIN " .. WIN))
   else
     serialWrite(cur.line)
@@ -72,7 +78,8 @@ local function request(cmd, args, cb)
   rid = rid % 0xFFFF + 1
   local page = P
   cur = { cmd = cmd, id = rid, line = frame(rid, cmd .. (args and (" " .. args) or "")), tries = 1,
-    cb = function(res) if P == page then cb(res) end end, waits = 0, need = cmd ~= "TIME" and not winset }
+    cb = function(res) if P == page then cb(res) end end, waits = 0, need = cmd ~= "TIME" and not winset,
+    heard = getTime() }
   xmit(getTime())
   return true
 end
@@ -121,32 +128,46 @@ local function poll(now)
   for _ = 1, 8 do
     local s = serialRead()
     if not s or s == "" then break end
-    got = true
+    got, cur.got, cur.quiet = true, true, false
     rxbuf = rxbuf .. s
     local p = string.find(rxbuf, "TS1 ", 1, true)
     if p and p > 1 then rxbuf = sub(rxbuf, p) end -- noise in front of a reply
+    if p then cur.heard = now end
     local l = match(rxbuf, "^(.*)[\r\n]$")
     if l or #rxbuf > 200 then rxbuf = "" end
     if l and l ~= "" and handle(l, now) then return end
   end
-  -- a reply's piece without its LF: ask for the rest (+<bytes so far>), again if nothing came
-  if sub(rxbuf, 1, 4) == "TS1 " then
+  local part = sub(rxbuf, 1, 4) == "TS1 "
+  -- a reply's piece without its LF: ask for the rest (+<bytes so far>) once the piece is complete,
+  -- once only (see the header)
+  if part then
     if got then cur.dl = now + 100 end -- a reply coming in pieces: keep waiting (noise doesn't count)
-    if #rxbuf - cur.off >= WIN or (not got and now - cur.ask >= 20) then
-      cur.off, cur.ask = #rxbuf, now
+    if #rxbuf - cur.off >= WIN then
+      cur.off, cur.got = #rxbuf, false
       serialWrite("+" .. #rxbuf .. "\n")
     end
   end
   if cur.again then
     if now >= cur.again then cur.again = nil xmit(now) end
   elseif now >= cur.dl then
-    if cur.tries < 3 then
-      cur.tries, winset = cur.tries + 1, false
-      cur.need = cur.cmd ~= "TIME"
-      xmit(now)
-    else
-      finish({ err = "TIMEOUT" })
+    -- a firmware that paced OK STARTED (before 2026-12): its 24 bytes lack only the LF
+    if part and cur.cmd == "SYNC" and handle(rxbuf, now) then return end
+    if cur.got then -- bytes, but no reply: damaged, or cut (the ESP32 restarted: no window)
+      if cur.tries < 3 then
+        cur.tries, winset = cur.tries + 1, false
+        cur.need = cur.cmd ~= "TIME"
+        xmit(now)
+        return
+      end
+    elseif now - cur.heard < SILENT then -- silent: a hold-up (see the header)
+      cur.quiet, cur.dl = true, now + 100
+      if not (cur.re or part or cur.cmd == "SYNC") then
+        cur.re, cur.tries = true, cur.tries + 1
+        xmit(now)
+      end
+      return
     end
+    finish({ err = "TIMEOUT" })
   end
 end
 
@@ -175,6 +196,7 @@ local ERR = { TIMEOUT = "No answer from the ESP32: check the LUA port and wiring
 
 local T = { request = request, int = int, wrap = wrap, COLS = COLS,
   idle = function() return cur == nil end, oldfw = function() return oldfw end,
+  quiet = function() return cur ~= nil and cur.quiet == true end, -- no reply for a while: busy?
   err = function(res) return ERR[res.err] or ("The ESP32 answered error " .. res.err .. ".") end }
 
 -- ---------------------------------------------------------------------------------------------

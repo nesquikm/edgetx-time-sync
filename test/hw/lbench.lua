@@ -7,7 +7,7 @@
 -- Both talk to a real ESP32 (or test/hw/esp32_emu.cpp) through a serial device.
 --
 -- What it does, as color.lua does it: init drains the port (serialRead(256) x 8), makes a client
--- (link.new_client with serialRead()/serialWrite/getTime) and sends HELLO; then UINFO, the file list
+-- (link.new_client with serialRead()/serialWrite/getTime, whole replies: RXWIN 0 first) and sends HELLO; then UINFO, the file list
 -- of update.FOLDER with update.list(the_fs(), info), the transfer (client.cancel_all(),
 -- update.new_transfer{..., id = client.id}, then t.step() once per run()), and after it the client
 -- takes the line back with the transfer's next id and asks HELLO and UINFO again.
@@ -20,6 +20,10 @@
 --              ESP32's ER IMAGE): not something the real tool can do
 --   followup_s how long HELLO is retried after the transfer (default 40)
 -- What it found goes to the global LBENCH: log (lines, drained by the host), kv (results), done.
+-- kv's times (ms from init): t_start_ms (the transfer made, UBEGIN next), t_data_start_ms (UBEGIN
+-- answered: the data phase starts), t_data_end_ms, t_end_ms; line_bytes = bytes sent on the wire
+-- (UDATA lines and the rest), not bytes written to flash; notes = how often the tool's note changed
+-- (each logged: a BUSY retry, a UBEGIN without reply).
 
 local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
 local UPDATE_PATH = "/SCRIPTS/TOOLS/TimeSync/update.lua"
@@ -143,6 +147,7 @@ local function init()
     read = function() return serialRead() end,
     write = function(s) serialWrite(s) end,
     time = getTime,
+    whole = true, -- as color.lua: RXWIN 0 before the first request
   })
   log("mode " .. tostring(cfg.mode or "update") .. ", file " .. tostring(cfg.file))
   if cfg.mode == "info" then followup("after_") return end
@@ -195,14 +200,23 @@ local function run()
     end
     if x.phase ~= B.phase then
       if B.phase == "data" then kv.t_data_end_ms = tostring((now - t0) * 10) end
+      -- the data phase starts when UBEGIN is answered: the begin phase's wait (BUSY, a silence) is not
+      -- transfer time (the throughput counts from here)
+      if x.phase == "data" and not kv.t_data_start_ms then kv.t_data_start_ms = tostring((now - t0) * 10) end
       log("phase " .. x.phase .. (x.note and (" (" .. x.note .. ")") or ""))
-      B.phase = x.phase
+      B.phase, B.note = x.phase, x.note
+    end
+    if x.note ~= B.note then -- e.g. each ER BUSY to UBEGIN, a UBEGIN without reply
+      B.note = x.note
+      log("note: " .. tostring(x.note))
+      kv.notes = tostring((tonumber(kv.notes) or 0) + 1)
     end
     if not x.busy() then
       client.id = x.next_id() -- the line is the client's again, with the ids where the transfer left them
       local r = x.result or {}
       kv.result_kind, kv.result_text = tostring(r.kind), tostring(r.text)
-      kv.lines, kv.restarts, kv.max_fifo, kv.bytes = tostring(x.stats.lines), tostring(x.stats.restarts),
+      -- line_bytes: what went out on the wire (UDATA lines and the rest), not what was written to flash
+      kv.lines, kv.restarts, kv.max_fifo, kv.line_bytes = tostring(x.stats.lines), tostring(x.stats.restarts),
         tostring(x.stats.max_fifo), tostring(x.stats.bytes)
       kv.t_end_ms = tostring((now - t0) * 10)
       log("result: " .. kv.result_kind .. ": " .. kv.result_text)
