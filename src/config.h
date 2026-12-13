@@ -84,6 +84,27 @@
 #ifndef TSYNC_LINK_BAUD
 #define TSYNC_LINK_BAUD 115200
 #endif
+// Auto mode of the link's TX pin (docs/lua-link.md §1.1), so ONE 4-wire
+// pigtail works whether the radio's port is set to GPS or to LUA: from
+// power-up until the first valid link request, and again once no valid
+// request has come for TSYNC_LINK_AUTO_HOLD_S, the link's TX pin ALSO carries
+// the NMEA stream (the same UART1 signal as TSYNC_TX_PIN, which keeps it in
+// any case). A valid request (TS1 frame, right CRC) moves the pin to the link
+// at TSYNC_LINK_BAUD. 1 = on (default with the link), 0 = the pin only ever
+// carries link replies.
+#ifndef TSYNC_LINK_AUTO_NMEA
+#define TSYNC_LINK_AUTO_NMEA TSYNC_LUA_LINK
+#endif
+#if TSYNC_LINK_AUTO_NMEA && !TSYNC_LUA_LINK
+#error "TSYNC_LINK_AUTO_NMEA needs the Lua link (TSYNC_LUA_LINK 1)"
+#endif
+// Longer than the radio's background time script polls (every ~65 s), so a
+// radio in LUA mode keeps the link; short enough that a port switched to GPS
+// gets its NMEA back within a minute and a half. 66..3600.
+#ifndef TSYNC_LINK_AUTO_HOLD_S
+#define TSYNC_LINK_AUTO_HOLD_S 90
+#endif
+static_assert(TSYNC_LINK_AUTO_HOLD_S >= 66 && TSYNC_LINK_AUTO_HOLD_S <= 3600, "TSYNC_LINK_AUTO_HOLD_S: 66..3600");
 // ------------------------------------------------- version and the image ----
 // Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
 // descriptor (docs/lua-link.md §7.1). Bump on a release.

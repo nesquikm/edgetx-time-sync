@@ -22,7 +22,29 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
     python3 tools/lua_link.py /dev/ttyUSB0 test          # sync now, narrated (like the radio's Test)
     python3 tools/lua_link.py /dev/ttyUSB0 diag          # why did the last attempt fail?
     python3 tools/lua_link.py /dev/ttyUSB0 update firmware-xiao_esp32c3.bin
+    python3 tools/lua_link.py /dev/ttyUSB0 time          # the ESP32's UTC, minus this computer's clock
+    python3 tools/lua_link.py --rxwin 24 /dev/ttyUSB0 status   # paced, like a monochrome radio
     python3 tools/lua_link.py --self-test                # runs test/vectors/lua_link.txt
+
+`time` sends TIME (what the radio's background script asks every ~65 s) and prints
+the ESP32's UTC, how long ago it synced, and this computer's clock minus the ESP32's
+(good to about +-0.5 s: the ESP32 rounds to the second). An ESP32 that has no time
+yet answers utc 0: a radio must then leave its clock alone (exit code 1).
+
+--rxwin W (16..200) emulates a monochrome radio, whose LUA port buffers only 31
+bytes: the tool first sends RXWIN W, then reads every reply longer than W bytes
+piece by piece, asking for each next piece with a "+<offset>" line (docs/lua-link.md,
+section 3.1). It warns if more than W bytes (plus the LFs of a pin switch) arrive
+after one request or "+" line (30 for TIME and RXWIN, which are never paced): a
+real monochrome radio would have lost them. After
+a timeout it sends RXWIN again (the ESP32 may have restarted). `update` keeps up to
+four UDATA lines in flight even then (a monochrome radio must keep one).
+
+The link's TX pin carries NMEA (9600 baud) until the first valid request and again
+after 90 s without one (auto mode, docs/lua-link.md section 1.1): the first request
+of a session waits up to ~0.3 s for the pin to switch, and the bytes before it are
+read as noise. tools/check_nmea.py reads that pin too (at 9600): it shows the NMEA
+stream while no link client talks.
 
 `test` is the bench twin of the radio tool's Test screen: it starts a sync window
 (SYNC) and follows it with DIAG and STATUS about once a second, printing each phase
@@ -288,6 +310,21 @@ def _any(f):
     return f
 
 
+def _range(lo, hi):
+    def check(f):
+        if not lo <= decode_int(f) <= hi:
+            raise ProtocolError("not in %d..%d" % (lo, hi))
+        return f
+    return check
+
+
+def _rxwin(f):
+    v = decode_int(f)
+    if v != 0 and not 16 <= v <= 200:
+        raise ProtocolError("not 0 or 16..200")
+    return f
+
+
 def _oneof(*words):
     def check(f):
         if f not in words:
@@ -337,6 +374,9 @@ REPLY_SHAPES = {
     "UEND": [[]],
     "UAPPLY": [[]],
     "UABORT": [[]],
+    # TIME: utc >= 0 (0: no time the radio may use), age 0..9 h (section 4)
+    "TIME": [[("utc", _uint), ("age", _range(0, 9))]],
+    "RXWIN": [[("w", _rxwin)]],
 }
 
 # ER codes whose detail is a number >= 0, always present (section 2, integer ranges).
@@ -601,7 +641,14 @@ class ErReply(Exception):
 
 class Link:
     """One request in flight at a time over a pyserial-like port (read/write/in_waiting/
-    reset_input_buffer; read() returns within a short port timeout)."""
+    reset_input_buffer; read() returns within a short port timeout).
+
+    rxwin (16..200): reply pacing like a monochrome radio (section 3.1): RXWIN first, then
+    each reply longer than rxwin bytes is read piece by piece ("+<offset>" lines)."""
+
+    PIECE_GAP = 0.05      # s without a byte in a partial line: ask for the next piece
+    PIECE_REASK = 0.3     # s without an answer to a "+" line: ask again (same offset)
+    WHOLE_MAX = 30        # bytes: TIME and RXWIN replies are never paced
 
     # Re-sends of the same line (docs/lua-link.md section 3).
     TRIES = 3                        # sends that got no reply, ER CRC or ER FORMAT
@@ -612,8 +659,14 @@ class Link:
     RESENT_OK = {"PORTAL": "PORTAL", "UAPPLY": "NOSESS"}
 
     def __init__(self, port, timeout=1.0, verbose=False, log=None, clock=time.monotonic,
-                 sleep=time.sleep, start_id=None):
+                 sleep=time.sleep, start_id=None, rxwin=0):
         self.port = port
+        self.rxwin = rxwin
+        self.window_set = False       # RXWIN answered since the last timeout
+        self.in_window = False        # sending RXWIN itself
+        self.rx_since_send = 0        # bytes received since the last line written
+        self.pacing_errors = 0
+        self.resent = False           # see request()
         self.timeout = timeout
         self.verbose = verbose
         self.log = log or (lambda s: print(s, file=sys.stderr))
@@ -637,20 +690,62 @@ class Link:
         self.buf = b""
         self.drained = True
 
-    def read_line(self, deadline):
-        """The next non-empty line (bytes, no terminator) before `deadline`, or None."""
+    def _write(self, data):
+        self.port.write(data)
+        self.rx_since_send = 0
+
+    def read_line(self, deadline, pace=False):
+        """The next non-empty line (bytes, no terminator) before `deadline`, or None.
+
+        pace: with rxwin set, a partial line that stops growing is a paced reply: ask for the
+        rest with "+<bytes so far>", and give each piece the full timeout again."""
+        last_rx = asked = self.clock()
         while True:
             m = re.search(rb"[\r\n]", self.buf)
             while m:
                 raw, self.buf = self.buf[:m.start()], self.buf[m.end():]
+                if raw and not raw.startswith(b"TS"):
+                    # Noise, e.g. auto mode's NMEA read at 115200 before the pin switched
+                    # (section 1.1): not a reply, so not a pacing error.
+                    self.rx_since_send = max(0, self.rx_since_send - len(raw) - 1)
                 if raw:
+                    if pace and raw.startswith(b"TS"):
+                        self._check_window()
                     return raw
                 m = re.search(rb"[\r\n]", self.buf)
             if len(self.buf) > 1024:      # endless noise without a terminator
                 self.buf = self.buf[-256:]
-            if self.clock() >= deadline:
+            now = self.clock()
+            if now >= deadline:
                 return None
-            self.buf += self.port.read(max(1, getattr(self.port, "in_waiting", 0) or 0))
+            data = self.port.read(max(1, getattr(self.port, "in_waiting", 0) or 0))
+            if data:
+                self.buf += data
+                self.rx_since_send += len(data)
+                last_rx = self.clock()
+                if pace and self.rxwin and re.split(rb"[\r\n]", self.buf)[-1].startswith(b"TS"):
+                    # A piece of a reply: the next one gets the full timeout again. Noise (a
+                    # wrong pin, NMEA read at 115200) doesn't keep the timeout from firing.
+                    deadline = max(deadline, last_rx + self.timeout)
+            elif (pace and self.rxwin and self.buf.startswith(b"TS") and now - last_rx >= self.PIECE_GAP
+                  and (asked <= last_rx or now - asked >= self.PIECE_REASK)):
+                # Only a reply's start is asked for more, never noise without an LF.
+                self._check_window()
+                ask = b"+%d\n" % len(self.buf)
+                if self.verbose:
+                    self.log("> " + ask.decode().rstrip("\n"))
+                self._write(ask)
+                asked = self.clock()
+
+    def _check_window(self):
+        """With rxwin: warn if more bytes came after the last line sent than a monochrome
+        radio's ring holds (TIME and RXWIN replies, <= 30 bytes, come whole; a switch of the
+        ESP32's pin to the link puts up to two LFs before a reply)."""
+        if self.rxwin and self.rx_since_send > max(self.rxwin, self.WHOLE_MAX) + 2:
+            self.pacing_errors += 1
+            self.log("pacing: %d bytes arrived after one line sent (window %d): a monochrome "
+                     "radio would have lost some" % (self.rx_since_send, self.rxwin))
+            self.rx_since_send = 0
 
     def request(self, tokens, tries_max=None):
         """Send [CMD, field...]; return the reply tokens [OK|ER, field...].
@@ -662,6 +757,7 @@ class Link:
         """
         if not self.drained:
             self.drain()
+        self._ensure_window()
         rid = "%04X" % self._take_id()
         line = encode_line(rid, tokens, request=True)
         shown = redact(line)
@@ -670,13 +766,16 @@ class Link:
         while True:
             if self.verbose:
                 self.log("> " + shown)
-            self.port.write(line)
+            self._write(line)
             tries += 1
             reply = self._await(rid)
             more = tries < (tries_max or self.TRIES)
             if reply is None:
+                self.window_set = False     # the ESP32 may have restarted: its window is gone
+                self.buf = b""              # a partial line (a paced reply's pieces) is stale now
                 if more:
                     self.resent = True
+                    self._ensure_window()
                     continue
                 raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
             code = reply[1] if reply[0] == "ER" and len(reply) > 1 else None
@@ -690,6 +789,30 @@ class Link:
                 continue
             return reply
 
+    def _ensure_window(self):
+        """With rxwin: RXWIN before the first request and after every timeout (section 3.1)."""
+        if not self.rxwin or self.window_set or self.in_window:
+            return
+        self.in_window = True
+        resent = self.resent            # RXWIN's own request() resets it: the caller's re-send
+        d = None                        # state must survive (PORTAL/UAPPLY take a re-sent ER as OK)
+        try:
+            d = self.call(["RXWIN", str(self.rxwin)], tries_max=1)
+        except ErReply as e:
+            if e.err == "UNKNOWN":
+                raise LinkError("this firmware predates RXWIN (no pacing): update it, or drop --rxwin")
+            # Any other ER (PORTAL, CRC, RATE...): no window yet. The request itself goes out and
+            # gets its own answer (during the portal: ER PORTAL, which a re-sent PORTAL takes as OK).
+        except LinkError:
+            pass                        # no reply: the request after it tries again
+        finally:
+            self.in_window = False
+            self.resent = resent
+        if d is not None:
+            if d.get("w") != str(self.rxwin):
+                raise LinkError("RXWIN %d answered with window %s" % (self.rxwin, d.get("w")))
+            self.window_set = True
+
     def _await(self, rid):
         r = self.next_reply(self.clock() + self.timeout, (rid,))
         return r and r[1]
@@ -697,7 +820,7 @@ class Link:
     def next_reply(self, deadline, ids):
         """The next reply (id, tokens) whose id is in `ids`, before `deadline`; else None."""
         while True:
-            raw = self.read_line(deadline)
+            raw = self.read_line(deadline, pace=True)
             if raw is None:
                 return None
             if self.verbose:
@@ -717,7 +840,7 @@ class Link:
         line = encode_line(rid, tokens, request=True)
         if self.verbose:
             self.log("> " + redact(line))
-        self.port.write(line)
+        self._write(line)
         return rid
 
     def call(self, tokens, tries_max=None):
@@ -813,6 +936,20 @@ def cmd_status(link, a, out):
     out("flash write: %s ms (longest since power-up)" % d["flash"])
     out("pending:     %s" % ("yes (changes wait for the running sync attempt)" if d["pend"] == "1"
                              else "no"))
+
+
+def cmd_time(link, a, out):
+    d = link.call(["TIME"])
+    now = a.wallclock()              # right after the reply: the ESP32 read its clock just before
+    utc, age = int(d["utc"]), int(d["age"])
+    if utc == 0:
+        out("ESP32 UTC:   none: not synced since power-up (a radio must leave its clock alone)")
+        return 1
+    out("ESP32 UTC:   %s (%d)" % (iso(utc), utc))
+    out("last sync:   %s" % ("less than 1 h ago" if age == 0 else
+                             "9 h or more ago" if age == 9 else "%d h ago" % age))
+    out("this computer minus ESP32: %+.1f s (the ESP32 rounds to the second: +-0.5 s)" % (now - utc))
+    return 0
 
 
 def cmd_list(link, a, out):
@@ -1540,7 +1677,7 @@ COMMANDS = {
     "hello": cmd_hello, "status": cmd_status, "list": cmd_list, "scan": cmd_scan, "add": cmd_add,
     "forget": _slot_cmd("FORGET"), "up": _slot_cmd("UP"), "down": _slot_cmd("DOWN"),
     "sync": cmd_sync, "diag": cmd_diag, "test": cmd_test, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
-    "portal": cmd_portal, "update": cmd_update,
+    "portal": cmd_portal, "update": cmd_update, "time": cmd_time,
     "raw": cmd_raw, "monitor": cmd_monitor,
 }
 
@@ -1551,12 +1688,17 @@ def build_parser():
     ap.add_argument("port", help="serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbmodemflip_XXX1")
     ap.add_argument("--baud", type=int, default=115200, help="default 115200")
     ap.add_argument("--timeout", type=float, default=1.0, help="seconds to wait for a reply (default 1.0)")
+    ap.add_argument("--rxwin", type=int, default=0, metavar="W",
+                    help="pace replies like a monochrome radio: RXWIN W (16..200) first, then read each "
+                         "reply in pieces of at most W bytes")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every line sent/received (passwords hidden, also in lines echoed back)")
     sub = ap.add_subparsers(dest="command", metavar="COMMAND")
     sub.add_parser("hello", help="protocol, firmware version, board")
     sub.add_parser("status", help="sync status, time, network, portal password state")
     sub.add_parser("list", help="the priority list (secrets.h, then portal)")
+    sub.add_parser("time", help="the ESP32's UTC (TIME, as the radio's background script reads it) and this "
+                                "computer's clock minus it; exit 1 if it has no time yet")
     sub.add_parser("scan", help="scan for Wi-Fi networks (switches Wi-Fi on for a few s)")
     p = sub.add_parser("add", help="add or update a portal-list network (password asked twice)")
     p.add_argument("ssid")
@@ -1630,6 +1772,8 @@ def _main(argv, open_port, clock, sleep, start_id, out, log, ask, wallclock):
         ap.error("give a command after the port")
     if a.command in ("ppw-clear", "wipe", "portal") and not a.yes:
         ap.error("%s changes the ESP32's settings: add --yes" % a.command)
+    if a.rxwin and not 16 <= a.rxwin <= 200:
+        ap.error("--rxwin: 16..200 bytes (0: no pacing)")
     a.ask = ask
     a.wallclock = wallclock
     a.tty = log is None and sys.stderr.isatty()     # progress: redraw one line, or plain lines
@@ -1640,7 +1784,7 @@ def _main(argv, open_port, clock, sleep, start_id, out, log, ask, wallclock):
         return 2
     try:
         link = Link(port, timeout=a.timeout, verbose=a.verbose, log=log, clock=clock, sleep=sleep,
-                    start_id=start_id)
+                    start_id=start_id, rxwin=a.rxwin)
         try:
             rc = COMMANDS[a.command](link, a, out)
         except UsageError as e:
@@ -1804,7 +1948,84 @@ def check_record(kind, f):
         return check_resend(*[x.decode("latin-1") for x in u])
     if kind == "udatalost":
         return check_udatalost(u[0])
+    if kind == "pace":
+        return check_pace(int(u[0]), u[1], u[2:])
     raise ValueError("unknown record kind %r" % kind)
+
+
+class FakePacer:
+    """Reply pacing (section 3.1) in front of a responder for FakePort: RXWIN W sets the window
+    (answered here, OK W), replies longer than W go out W bytes at a time, "+<offset>" lines
+    return the piece at that offset of the last paced reply (nothing if there is none)."""
+
+    def __init__(self, responder):
+        self.responder = responder
+        self.w = 0
+        self.pending = b""
+        self.pluses = []
+
+    def __call__(self, line):
+        if line.startswith(b"+"):
+            self.pluses.append(line)
+            try:
+                off = decode_int(line[1:-1].decode("latin-1"))
+            except (ProtocolError, UnicodeDecodeError):
+                return None
+            return self.pending[off:off + self.w] if 0 <= off < len(self.pending) else None
+        try:
+            rid, tokens = parse_line(line, request=True)
+        except ProtocolError:
+            rid = tokens = None
+        if tokens and tokens[0] == "RXWIN" and len(tokens) == 2:
+            v = decode_int(tokens[1])
+            if v == 0 or 16 <= v <= 200:
+                self.w = v
+                return encode_line(rid, ["OK", tokens[1]], request=False)
+            return encode_line(rid, ["ER", "ARGS"], request=False)
+        r = self.responder(line)
+        if not r or not self.w or len(r) <= self.w or (tokens and tokens[0] in ("TIME", "RXWIN")):
+            return r
+        self.pending = r
+        return r[:self.w]
+
+
+def check_pace(w, request, pieces):
+    """One pace record: the pieces are the reply cut at multiples of w (TIME and RXWIN replies:
+    whole), and the client reads them back with --rxwin w as that one reply."""
+    full = b"".join(pieces)
+    rid, tokens = parse_line(request, request=True)
+    exempt = tokens[0] in ("TIME", "RXWIN")
+    want = [full] if exempt else [full[i:i + w] for i in range(0, len(full), w)]
+    if list(pieces) != want:
+        return "pace %d %r: pieces %r, want %r" % (w, request, pieces, want)
+    try:
+        if parse_line(full)[0] != rid:
+            return "pace %r: reply id" % request
+        want_d = decode_reply(tokens[0], full)
+    except ProtocolError as e:
+        return "pace %r: reply %r refused: %s" % (request, full, e)
+    port = None
+
+    def respond(line):
+        return full if line == request else None
+    pacer = FakePacer(respond)
+    port = FakePort(pacer)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=(int(rid, 16) - 1) & 0xFFFF,
+                rxwin=w)
+    try:
+        got = link.call(tokens)
+    except ErReply as e:
+        got = {"ok": "0", "err": e.err}
+        if e.detail is not None:
+            got["detail"] = e.detail
+    except LinkError as e:
+        return "pace %d %r: client: %s" % (w, request, e)
+    if got != want_d:
+        return "pace %d %r: client decoded %r, want %r" % (w, request, got, want_d)
+    if len(pacer.pluses) != len(want) - 1 or link.pacing_errors:
+        return "pace %d %r: %d '+' lines, %d pacing errors" % (w, request, len(pacer.pluses),
+                                                                 link.pacing_errors)
+    return None
 
 
 def check_udatalost(reply):
@@ -1873,7 +2094,7 @@ def check_resend(request, answers, delays, result):
 
 
 KINDS = ("crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode", "x", "resend",
-         "udatalost")
+         "udatalost", "pace")
 
 
 def check_vectors(path=VECTORS):
@@ -2040,6 +2261,157 @@ def client_checks():
     check(encode_text(pw) not in text and pw.decode() not in text, "-v: password shown")
     check("> TS1 1234 ADD 6C6162 <hidden>*" in text, "-v: ADD line not shown hidden: %r" % logs)
     check("> TS1 1234 PPWSET <hidden>*" in text, "-v: PPWSET line not shown hidden: %r" % logs2)
+    # 7. --rxwin: RXWIN first, a paced reply read piece by piece, a lost piece asked again,
+    #    RXWIN again after a timeout (the ESP32 restarted), and firmware without RXWIN.
+    st = ["OK", "1", "1765000000", "1764999000", "DONE", "OFF", "SET", "S", "-61", "686F6D65",
+          "pool.ntp.org", "0", "0"]
+    drop = [0]
+
+    def status(req):
+        if drop[0]:
+            drop[0] -= 1
+            return None
+        return reply_to(req, st)
+    pacer = FakePacer(status)
+    port = FakePort(pacer)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24,
+                log=lambda m: None)
+    d = link.call(["STATUS"])
+    check(d.get("ntp") == "pool.ntp.org",
+          "rxwin: decoded %r" % d)
+    check(port.written[0].startswith(b"TS1 0100 RXWIN 24*"), "rxwin: first line %r" % port.written[0])
+    check(pacer.pluses == [b"+24\n", b"+48\n", b"+72\n"], "rxwin: asked %r" % pacer.pluses)
+    check(link.pacing_errors == 0, "rxwin: pacing errors")
+    # A "+" whose answer is lost is asked again.
+    lost = [True]
+    inner = FakePacer(status)
+
+    def lossy(line):
+        r = inner(line)
+        if line == b"+48\n" and lost[0]:
+            lost[0] = False
+            return None
+        return r
+    port = FakePort(lossy)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
+    link.call(["STATUS"])
+    check(inner.pluses == [b"+24\n", b"+48\n", b"+48\n", b"+72\n"], "rxwin lost piece: %r" % inner.pluses)
+    # A timeout: RXWIN goes out again before the same request.
+    pacer = FakePacer(status)
+    port = FakePort(pacer)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
+    drop[0] = 1
+    link.call(["STATUS"])
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"STATUS", b"RXWIN", b"STATUS"], "rxwin after timeout: %r" % sent)
+    # Old firmware: ER UNKNOWN to RXWIN is a clear error.
+    port = FakePort(lambda req: reply_to(req, ["ER", "UNKNOWN"]))
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
+    try:
+        link.call(["HELLO"])
+        check(False, "rxwin on old firmware: no error")
+    except LinkError as e:
+        check("RXWIN" in str(e), "rxwin on old firmware: %s" % e)
+    # Too many bytes for the window: a warning.
+    port = FakePort(lambda req: reply_to(req, ["OK", "24"]) if b"RXWIN" in req else reply_to(req, st))
+    logs = []
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=logs.append)
+    link.call(["STATUS"])
+    check(link.pacing_errors > 0 and any("pacing" in m for m in logs), "rxwin overflow not reported")
+    # 8. --rxwin and auto mode (section 1.1): NMEA read at 115200 comes before the first reply,
+    #    then an LF, then (100 ms later) another LF and the first piece. The noise is no
+    #    pacing error and gets no "+" line.
+    junk = bytes((i * 37 + 11) % 256 for i in range(90)).replace(b"\n", b"").replace(b"\r", b"")
+    first = [True]
+    pacer = FakePacer(status)
+
+    def auto(line):
+        r = pacer(line)
+        if r and first[0]:
+            first[0] = False
+            return junk + b"\n\n" + r
+        return r
+    port = FakePort(auto)
+    logs = []
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=logs.append)
+    d = link.call(["STATUS"])
+    check(d.get("ntp") == "pool.ntp.org", "rxwin after NMEA noise: decoded %r" % d)
+    check(link.pacing_errors == 0, "rxwin after NMEA noise: false pacing warning %r" % logs)
+    check(pacer.pluses == [b"+24\n", b"+48\n", b"+72\n"], "rxwin after NMEA noise: asked %r" % pacer.pluses)
+
+    # 9. --rxwin on a pin that only ever sends noise (the NMEA pin, wrong baud): no "+" lines,
+    #    and the request times out instead of waiting forever.
+    class NoisyPort(FakePort):
+        def read(self, n=1):
+            self.clock.sleep(0.01)
+            return b"\x80\x00\xfe"
+
+    port = NoisyPort(lambda req: None)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    t0 = port.clock()
+    try:
+        link.call(["HELLO"])
+        check(False, "rxwin noise only: a reply?")
+    except LinkError:
+        pass
+    check(port.clock() - t0 < 30, "rxwin noise only: gave up after %.1f s" % (port.clock() - t0))
+    check(not any(w.startswith(b"+") for w in port.written), "rxwin noise only: '+' lines sent")
+
+    # 10. --rxwin: a paced reply whose pieces stop coming (the ESP32 dropped it after 1 s) is
+    #     re-sent, and its stale first piece is not glued to the new reply.
+    stall = [True]
+    pacer = FakePacer(status)
+
+    def stalling(line):
+        r = pacer(line)
+        if line.startswith(b"+") and stall[0]:
+            return None
+        if line.startswith(b"TS1") and b"STATUS" in line and len(pacer.pluses) > 0:
+            stall[0] = False
+        return r
+    port = FakePort(stalling)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        d = link.call(["STATUS"])
+        check(d.get("ntp") == "pool.ntp.org", "rxwin stalled piece: decoded %r" % d)
+        sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+        check(sent == [b"RXWIN", b"STATUS", b"RXWIN", b"STATUS"], "rxwin stalled piece: sent %r" % sent)
+        # The stale piece would have eaten RXWIN's reply: the window would count as unset.
+        check(link.window_set, "rxwin stalled piece: RXWIN's reply lost")
+    except LinkError as e:
+        check(False, "rxwin stalled piece: %s" % e)
+
+    # 11. --rxwin and a re-send: PORTAL OPEN's OK is lost, the ESP32 is in the portal now, so the
+    #     re-sent PORTAL (and the RXWIN that goes before it after the timeout) get ER PORTAL.
+    #     That is still "opened" (RESENT_OK), as without --rxwin: RXWIN's own request must not
+    #     reset the re-send state, nor may its ER PORTAL escape as the command's error.
+    portal = [False]
+
+    def portaling(req):
+        if portal[0]:
+            return reply_to(req, ["ER", "PORTAL"])
+        if b"PORTAL" in req:
+            portal[0] = True
+            return None                 # the OK is lost
+        return reply_to(req, ["OK", "24"])
+    port = FakePort(portaling)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        d = link.call(["PORTAL", "OPEN"])
+        check(d.get("already") == "1", "rxwin re-sent PORTAL: %r" % d)
+    except (LinkError, ErReply) as e:
+        check(False, "rxwin re-sent PORTAL: %s" % e)
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"PORTAL", b"RXWIN", b"PORTAL"], "rxwin re-sent PORTAL: sent %r" % sent)
+    # An RXWIN answered with another window is an error, not a silent "no reply".
+    port = FakePort(lambda req: reply_to(req, ["OK", "32"]) if b"RXWIN" in req else reply_to(req, ["OK"]))
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        link.call(["UABORT"])
+        check(False, "rxwin wrong window: no error")
+    except LinkError as e:
+        check("window 32" in str(e), "rxwin wrong window: %s" % e)
+
     return failures
 
 

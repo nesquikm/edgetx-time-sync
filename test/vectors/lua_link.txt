@@ -35,6 +35,12 @@
 #                                 request's id and the CRC. A client takes the first UDATA 1 of a short transfer, gets
 #                                 REPLY, and must go on as after a lost reply (no UABORT) and deliver the whole image.
 #                                 The ESP32 tests check that each REPLY is ER CRC/FORMAT or one the ESP32 never sends.
+#   pace       W  REQUEST  PIECE...
+#                                 reply pacing (spec §3.1). A fresh fixture gets "TS1 0100 RXWIN W" (its OK goes out
+#                                 whole), then REQUEST. Its reply goes out as the PIECEs (one tab-separated field each):
+#                                 the first at once, each next one after the line "+<bytes received so far>", 100 ms
+#                                 later. The PIECEs joined are the reply line, byte for byte as without RXWIN; a client
+#                                 decodes that line for REQUEST's command.
 #
 # The fixture for the "x" records (test/test_lua_link builds it):
 #   firmware "1.0.0", board XIAO, 5 portal slots
@@ -50,6 +56,7 @@
 #         window's latest failed attempt (attempt 1): JOIN, ended PASS (driver reason 15)
 #   firmware update (UINFO .. UABORT): variant NMEA, inactive OTA slot of 1310720 bytes, boot state "-", no session;
 #           UBEGIN checks its fields first, then gets ER BUSY while Wi-Fi is in use (here always: the attempt runs)
+#   TIME: the clock STATUS reports (synced, utc 1765000000, whole seconds; last sync 1764999000), so OK 1765000000 0
 
 # ---- CRC-16/CCITT-FALSE
 crc	123456789	29B1
@@ -393,3 +400,56 @@ udatalost	OK
 udatalost	OK -1
 udatalost	OK 1 2
 udatalost	OK 2A
+
+# ---- TIME and RXWIN (§4), continuing the fixture: TIME reads the fixture's clock (STATUS: utc 1765000000,
+# ---- last sync 1764999000: 0 h ago); RXWIN 200 leaves every reply whole, RXWIN 0 ends pacing
+x	TS1 0070 TIME*1A61\n	TS1 0070 OK 1765000000 0*D4E8\n
+x	TS1 0071 TIME X*0AF7\n	TS1 0071 ER ARGS*3D92\n
+x	TS1 0072 RXWIN*7ACB\n	TS1 0072 ER ARGS*10D6\n
+x	TS1 0073 RXWIN 15*6CB6\n	TS1 0073 ER ARGS*FBF5\n
+x	TS1 0074 RXWIN 201*B240\n	TS1 0074 ER ARGS*4A5E\n
+x	TS1 0075 RXWIN 024*32AE\n	TS1 0075 ER ARGS*A17D\n
+x	TS1 0076 RXWIN -1*A85C\n	TS1 0076 ER ARGS*8C39\n
+x	TS1 0077 RXWIN 24 24*548C\n	TS1 0077 ER ARGS*671A\n
+x	TS1 0078 RXWIN 200*51A8\n	TS1 0078 OK 200*1D4A\n
+x	TS1 0079 STATUS*84EA\n	TS1 0079 OK 1 1765000000 1764999000 CONNECT SYNC OPEN S -61 686F6D65 pool.ntp.org 0 0*B01B\n
+x	TS1 007A RXWIN 0*399F\n	TS1 007A OK 0*22C1\n
+x	+0\n	-
+x	+24\n	-
+x	TS1 007B TIME*0000\n	TS1 007B ER CRC*DA9A\n
+
+decode	TS1 0070 OK 1765000000 0*D4E8\n	TIME	ok=1;utc=1765000000;age=0
+decode	TS1 0070 OK 0 0*6E83\n	TIME	ok=1;utc=0;age=0
+decode	TS1 0070 OK 2147483647 9*7983\n	TIME	ok=1;utc=2147483647;age=9
+decode	TS1 0070 OK 1765000000 3*E48B\n	TIME	ok=1;utc=1765000000;age=3
+decode	TS1 0070 ER UNKNOWN*BB66\n	TIME	ok=0;err=UNKNOWN
+decode	TS1 0078 OK 24*7A38\n	RXWIN	ok=1;w=24
+decode	TS1 0078 OK 0*2FBF\n	RXWIN	ok=1;w=0
+decode	TS1 0078 OK 16*0F29\n	RXWIN	ok=1;w=16
+decode	TS1 0078 OK 200*1D4A\n	RXWIN	ok=1;w=200
+decode	TS1 0078 ER UNKNOWN*A0CE\n	RXWIN	ok=0;err=UNKNOWN
+baddecode	TS1 0070 OK 1765000000*4F4B\n	TIME
+baddecode	TS1 0070 OK -1 0*6D3A\n	TIME
+baddecode	TS1 0070 OK 1765000000 10*669B\n	TIME
+baddecode	TS1 0070 OK 1765000000 -1*30A4\n	TIME
+baddecode	TS1 0070 OK 1765000000 0 0*9570\n	TIME
+baddecode	TS1 0070 OK 01765000000 0*45AD\n	TIME
+baddecode	TS1 0070 OK 2147483648 0*C49B\n	TIME
+baddecode	TS1 0070 OK 1 1765000000*88EA\n	TIME
+baddecode	TS1 0078 OK 15*3F4A\n	RXWIN
+baddecode	TS1 0078 OK 201*0D6B\n	RXWIN
+baddecode	TS1 0078 OK*7120\n	RXWIN
+baddecode	TS1 0078 OK 24 24*0013\n	RXWIN
+baddecode	TS1 0078 OK -1*39D0\n	RXWIN
+baddecode	TS1 0078 OK 024*55CC\n	RXWIN
+
+# ---- pacing (§3.1): pace W REQUEST PIECE...: a fresh fixture gets TS1 0100 RXWIN W (answered whole), then REQUEST;
+# ---- its reply comes as the PIECEs, the first at once, each next one after +<bytes so far>
+pace	24	TS1 0101 HELLO*B2E1\n	TS1 0101 OK 1 1.0.0 XIAO	 5*3696\n
+pace	24	TS1 0102 STATUS*8CAB\n	TS1 0102 OK 1 1765000000	 1764999000 DONE OFF SET	 S -61 686F6D65 pool.ntp	.org 0 0*8C11\n
+pace	16	TS1 0103 NET 9*A553\n	TS1 0103 ER RANG	E*A208\n
+pace	16	TS1 0104 TIME*4257\n	TS1 0104 OK 1765000000 0*B9AA\n
+pace	16	TS1 0105 RXWIN 24*70B3\n	TS1 0105 OK 24*BC09\n
+pace	16	TS1 0106 TIME 1*EE8E\n	TS1 0106 ER ARGS*488A\n
+pace	200	TS1 0107 STATUS*C415\n	TS1 0107 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*38F3\n
+pace	31	TS1 0108 HELLO*992D\n	TS1 0108 OK 1 1.0.0 XIAO 5*78B7	\n

@@ -29,6 +29,7 @@
 #include "image_check.h"
 #include "join_watch.h"
 #include "link_handler.h"
+#include "link_pin.h"
 #include "network_manager.h"
 #include "network_priority.h"
 #include "nmea.h"
@@ -54,10 +55,13 @@
 #include <esp_rom_sys.h>
 #endif
 
-#if defined(TSYNC_MODE_CRSF)
+#if defined(TSYNC_MODE_CRSF) || TSYNC_LINK_AUTO_NMEA
 #include <driver/gpio.h>
 #include <esp_rom_gpio.h>
 #include <soc/gpio_sig_map.h>
+#endif
+#if TSYNC_LINK_AUTO_NMEA
+#include <driver/uart.h>
 #endif
 
 using tsync::FixStatus;
@@ -304,11 +308,44 @@ void ledTask(void*) {
 #endif
 
 // ------------------------------------------------------------- NMEA task --
+#if TSYNC_LINK_AUTO_NMEA
+// Auto mode of the link's TX pin (link_pin.h, docs/lua-link.md §1.1): the
+// loop task (the link) says which UART the pin should carry, the NMEA task
+// moves it between two sentence pairs.
+using tsync::link::PinMode;
+using tsync::link::PinSwitch;
+tsync::link::AutoPin g_autoPin(TSYNC_LINK_AUTO_HOLD_S * 1000UL);
+
+// Both UART TX signals idle high, so moving the pad from one to the other
+// while both are idle makes no edge. The pad itself stays as UART0's begin()
+// set it up (GPIO function, output through the matrix).
+void routeLinkTx(PinMode m) {
+  esp_rom_gpio_connect_out_signal(TSYNC_LINK_TX_PIN, m == PinMode::Link ? U0TXD_OUT_IDX : U1TXD_OUT_IDX,
+                                  false, false);
+}
+
+// NMEA task, before it queues a pair. The previous pair (~82 ms) went out
+// during the last 100 ms period; the wait only matters if the task ran late.
+void applyLinkPinWish() {
+  const PinSwitch s = g_autoPin.pending();
+  if (s != PinSwitch::None) {
+    // Still sending after a whole period (it can't be, short of a stall):
+    // no switch now, the next period tries again. Never cut a byte.
+    if (uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(TSYNC_NMEA_PERIOD_MS)) != ESP_OK) return;
+    routeLinkTx(s == PinSwitch::ToLink ? PinMode::Link : PinMode::Nmea);
+  }
+  g_autoPin.done(s);
+}
+#endif
+
 #if !defined(TSYNC_MODE_CRSF)
 void nmeaTask(void*) {
   char buf[tsync::kNmeaPairMax];
   TickType_t last = xTaskGetTickCount();
   for (;;) {
+#if TSYNC_LINK_AUTO_NMEA
+    applyLinkPinWish();
+#endif
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     const size_t n = tsync::buildNmeaPair(buf, sizeof buf, static_cast<int64_t>(tv.tv_sec),
@@ -1075,6 +1112,17 @@ class EspLinkHost : public tsync::link::LinkHost {
     g_diag.report(d, g_sync.windows(), g_sync.windowOpen(), TSYNC_MAX_ATTEMPTS);
   }
 
+  // TIME: the system clock at this moment (NTP set it, then it runs on the
+  // crystal), not a reading cached anywhere.
+  void timeNow(tsync::link::TimeNow& t) override {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    t.synced = g_clockSynced;
+    t.sec = static_cast<int64_t>(tv.tv_sec);
+    t.usec = static_cast<uint32_t>(tv.tv_usec);
+    t.lastSync = g_lastSyncUnix;
+  }
+
   tsync::link::ScanStart startScan() override {
     if (g_linkScanning) return tsync::link::ScanStart::Running;
     if (g_sync.windowOpen()) return tsync::link::ScanStart::Busy;
@@ -1188,15 +1236,87 @@ void linkBegin() {
   gpio_pullup_en(static_cast<gpio_num_t>(TSYNC_LINK_RX_PIN));
 }
 
+#if TSYNC_LINK_AUTO_NMEA
+// The NMEA task hands the pin over at its next period: 100 ms, plus a margin.
+constexpr uint32_t kLinkPinWaitMs = 3 * TSYNC_NMEA_PERIOD_MS;
+
+// Logs each change of the link TX pin's mode (the NMEA task makes them).
+void logLinkPin() {
+  static PinMode logged = PinMode::Nmea;
+  static uint32_t epoch = 0;
+  const PinMode m = g_autoPin.mode();
+  const uint32_t e = g_autoPin.linkEpoch();
+  if (m == logged && e == epoch) return;
+  logged = m;
+  epoch = e;
+  if (m == PinMode::Link) {
+    LOG("[link] GPIO%d: Lua link, %d baud (a valid request came; NMEA again after %u s without one)\n",
+        TSYNC_LINK_TX_PIN, TSYNC_LINK_BAUD, static_cast<unsigned>(TSYNC_LINK_AUTO_HOLD_S));
+  } else {
+    LOG("[link] GPIO%d: NMEA, %d baud (no valid link request for %u s)\n", TSYNC_LINK_TX_PIN, TSYNC_NMEA_BAUD,
+        static_cast<unsigned>(TSYNC_LINK_AUTO_HOLD_S));
+  }
+}
+#endif
+
+// Sends what feed() returned (a reply or a piece of one). In auto mode only a
+// valid request may take the pin from the NMEA stream: anything else that
+// would be answered (ER CRC/FORMAT/VERSION to a damaged line, a "+" line)
+// gets no answer while the pin carries NMEA, so bytes from a radio in GPS
+// mode can never move the pin. The first output after a switch is a lone LF
+// (it ends whatever NMEA fragment the radio holds), then, at least
+// kLinkSettleMs later, one more LF and the reply.
+void linkSend(size_t n) {
+#if TSYNC_LINK_AUTO_NMEA
+  if (!g_autoPin.admit(g_link->lastLine() == tsync::link::LineKind::Request, millis())) return;
+  bool waitedForPin = false;
+  if (!g_autoPin.linkReady()) {
+    waitedForPin = true;
+    const uint32_t t0 = millis();
+    while (!g_autoPin.linkReady() && millis() - t0 < kLinkPinWaitMs) delay(1);
+    if (!g_autoPin.linkReady()) {
+      LOG("[link] GPIO%d not handed over by the NMEA task: reply dropped\n", TSYNC_LINK_TX_PIN);
+      return;
+    }
+  }
+  bool waited = false;
+  if (g_autoPin.needsNewline()) {
+    LinkSerial.write('\n');
+    g_autoPin.newlineSent();
+    logLinkPin();
+    delay(tsync::link::kLinkSettleMs);
+    // One more right before the reply: a monochrome radio's 32-byte ring
+    // that wrapped meanwhile may have lost the first one.
+    LinkSerial.write('\n');
+    waited = true;
+  }
+  if (waited || waitedForPin) {
+    // TIME tells the clock as it is when the reply goes out.
+    const size_t m = g_link->refreshTime();
+    if (m > 0) n = m;
+  }
+#endif
+  LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
+}
+
 // Reads what has arrived and answers complete requests (bounded per call).
 void linkPoll() {
   if (g_link == nullptr) return;
   // After UAPPLY's OK nothing more is read: loop() restarts next.
   for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
-    if (n > 0) LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
+    if (n > 0) linkSend(n);
   }
   g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
+#if TSYNC_LINK_AUTO_NMEA
+  // No valid request for the hold time: the pin goes back to NMEA once the
+  // last reply is out (the NMEA task moves it at its next period).
+  if (g_autoPin.holdExpired(millis())) {
+    LinkSerial.flush();
+    g_autoPin.wantNmea();
+  }
+  logLinkPin();
+#endif
 }
 
 bool updating() { return g_link != nullptr && g_link->updating(); }
@@ -1801,6 +1921,11 @@ void setup() {
   linkBegin();  // first: it moves UART0 off GPIO21 (see there)
 #endif
   RadioSerial.begin(TSYNC_NMEA_BAUD, SERIAL_8N1, -1, TSYNC_TX_PIN);
+#if TSYNC_LINK_AUTO_NMEA
+  // From power-up until the first valid link request, the link's TX pin
+  // carries the NMEA stream too (a radio port set to GPS locks on to it).
+  routeLinkTx(PinMode::Nmea);
+#endif
   xTaskCreate(nmeaTask, "nmea", 3072, nullptr, 3, nullptr);
 #endif
 
@@ -1869,6 +1994,10 @@ void setup() {
 #endif
 #if TSYNC_LUA_LINK
   LOG("[tsync] Lua link on UART0: RX %d, TX %d, %d baud\n", TSYNC_LINK_RX_PIN, TSYNC_LINK_TX_PIN, TSYNC_LINK_BAUD);
+#endif
+#if TSYNC_LINK_AUTO_NMEA
+  LOG("[link] GPIO%d: NMEA, %d baud, until the first valid link request (auto mode)\n", TSYNC_LINK_TX_PIN,
+      TSYNC_NMEA_BAUD);
 #endif
 
   if (req == BootRequest::WipeThenPortal) recoveryWipe();

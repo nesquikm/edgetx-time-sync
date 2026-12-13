@@ -220,6 +220,18 @@ class FakeESP:
     def c_UABORT(self):
         return ["OK"]
 
+    # TIME and RXWIN (section 4): the fixture's clock; pacing itself is ll.FakePacer's.
+    utc, age = 1765000000, 0
+
+    def c_TIME(self):
+        return ["OK", str(self.utc), str(self.age)]
+
+    def c_RXWIN(self, w):
+        v = ll.decode_int(w)
+        if v != 0 and not 16 <= v <= 200:
+            raise ll.ProtocolError("window")
+        return ["OK", w]
+
 
 class Vectors(unittest.TestCase):
     """One test per record kind of test/vectors/lua_link.txt."""
@@ -266,6 +278,9 @@ class Vectors(unittest.TestCase):
 
     def test_x(self):
         self.run_kind("x")
+
+    def test_pace(self):
+        self.run_kind("pace")
 
     def test_no_unknown_kinds(self):
         counts, failures = ll.check_vectors()
@@ -416,9 +431,11 @@ class Client(unittest.TestCase):
 class Commands(unittest.TestCase):
     """Every subcommand through main(), against FakeESP."""
 
-    def run_cli(self, *argv, esp=None, stdin=None, passwords=None, start_id=0x0100):
+    def run_cli(self, *argv, esp=None, stdin=None, passwords=None, start_id=0x0100, paced=False,
+                wallclock=None):
         self.esp = esp or FakeESP()
-        self.port = ll.FakePort(self.esp)
+        self.pacer = ll.FakePacer(self.esp) if paced else None
+        self.port = ll.FakePort(self.pacer or self.esp)
         out, log = [], []
         patches = []
         if stdin is not None:
@@ -429,7 +446,8 @@ class Commands(unittest.TestCase):
             p.start()
         try:
             rc = ll.main(["/dev/fake"] + list(argv), open_port=lambda a: self.port, clock=self.port.clock,
-                         sleep=self.port.clock.sleep, start_id=start_id, out=out.append, log=log.append)
+                         sleep=self.port.clock.sleep, start_id=start_id, out=out.append, log=log.append,
+                         **({"wallclock": wallclock} if wallclock else {}))
         finally:
             for p in patches:
                 p.stop()
@@ -916,6 +934,48 @@ class Commands(unittest.TestCase):
         rc = ll.main(["/dev/nope", "hello"], open_port=refuse, out=out.append)
         self.assertEqual(rc, 2)
         self.assertEqual(out, ["error: serial port: [Errno 2] No such file or directory"])
+
+    def test_time(self):
+        self.assertEqual(self.run_cli("time", wallclock=lambda: 1765000001.25), 0)
+        self.assertIn("ESP32 UTC:   2025-12-06T05:46:40Z (1765000000)", self.out)
+        self.assertIn("less than 1 h ago", self.out)
+        self.assertIn("this computer minus ESP32: +1.2 s", self.out)
+
+    def test_time_old_sync_and_behind(self):
+        esp = FakeESP()
+        esp.age = 9
+        self.assertEqual(self.run_cli("time", esp=esp, wallclock=lambda: 1764999990.0), 0)
+        self.assertIn("9 h or more ago", self.out)
+        self.assertIn("-10.0 s", self.out)
+        esp.age = 4
+        self.run_cli("time", esp=esp, wallclock=lambda: 1765000000.0)
+        self.assertIn("last sync:   4 h ago", self.out)
+
+    def test_time_not_synced(self):
+        esp = FakeESP()
+        esp.utc = 0
+        self.assertEqual(self.run_cli("time", esp=esp), 1)
+        self.assertIn("none: not synced since power-up", self.out)
+        self.assertNotIn("minus", self.out)
+
+    def test_rxwin_status_and_list(self):
+        """--rxwin 24: RXWIN first, long replies come in pieces, the output is as without it."""
+        self.assertEqual(self.run_cli("status"), 0)
+        plain = self.out
+        self.assertEqual(self.run_cli("--rxwin", "24", "status", paced=True), 0)
+        self.assertEqual(self.out, plain)
+        self.assertTrue(self.port.written[0].startswith(b"TS1 0100 RXWIN 24*"))
+        self.assertGreaterEqual(len(self.pacer.pluses), 3)
+        self.assertEqual(self.run_cli("--rxwin", "16", "list", paced=True), 0)
+        self.assertIn("home", self.out)
+        self.assertEqual(self.run_cli("--rxwin", "31", "time", paced=True), 0)
+        self.assertEqual(self.pacer.pluses, [])
+
+    def test_rxwin_range(self):
+        for bad in ("15", "201", "-1"):
+            with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.run_cli("--rxwin", bad, "hello")
 
     def test_usage(self):
         with mock.patch.object(ll.sys, "stderr", io.StringIO()):

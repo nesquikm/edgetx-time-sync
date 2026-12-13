@@ -10,6 +10,11 @@ sees the whole V -> A sequence:
     python3 tools/check_nmea.py --file capture.txt    # a saved capture
     python3 tools/check_nmea.py --self-test
 
+The same works on the Lua link's TX pin (GPIO6) of an NMEA build: in auto mode
+(docs/lua-link.md section 1.1) it carries the same stream until a link client
+sends its first valid request, and again 90 s after the last one. Nothing on
+the link may talk meanwhile (don't run tools/lua_link.py at the same time).
+
 It checks what EdgeTX v2.12 needs: valid uppercase checksums, GGA with fix
 quality 0, GGA before RMC, no gap over 200 ms between bursts (EdgeTX changes
 its GPS baud rate after ~200 ms with no byte at all; the gap is measured from
