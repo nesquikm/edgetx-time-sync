@@ -35,6 +35,7 @@
 #include "portal_guard.h"
 #include "portal_html.h"
 #include "power_cycle_trigger.h"
+#include "secure_zero.h"
 #include "sync_diag.h"
 #include "sync_policy.h"
 #include "wifi_sync.h"
@@ -533,13 +534,15 @@ void adoptDriverNetwork() {
       break;
     case tsync::Migration::StoreFailed:
       LOG("[wifi] could not import the previous firmware's network: kept for the next boot\n");
-      memset(pass, 0, sizeof pass);
+      tsync::secureZero(pass, sizeof pass);
+      tsync::secureZero(&conf, sizeof conf);
       return;  // keep the driver's copy
     case tsync::Migration::AlreadyDone:
     case tsync::Migration::NothingToImport:
       break;
   }
-  memset(pass, 0, sizeof pass);
+  tsync::secureZero(pass, sizeof pass);
+  tsync::secureZero(&conf, sizeof conf);
   if (ssid[0] != 0) clearDriverNetwork();
 }
 

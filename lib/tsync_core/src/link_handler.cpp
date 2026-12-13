@@ -1,4 +1,5 @@
 #include "link_handler.h"
+#include "secure_zero.h"
 
 #include <string.h>
 
@@ -637,7 +638,9 @@ size_t Handler::doAdd(const Frame& f) {
       n = finish(f.id);
     }
   }
-  memset(pass, 0, sizeof pass);  // write-only: gone as soon as it's stored
+  // Write-only: this copy goes as soon as it's stored (the network list keeps
+  // its own in RAM and in flash, which joining needs).
+  secureZero(pass, sizeof pass);
   return n;
 }
 
@@ -666,13 +669,13 @@ size_t Handler::doPpwSet(const Frame& f) {
   char pw[kTextCap + 1];
   size_t len = 0;
   if (!decodeText(f.field[0], f.fieldLen[0], reinterpret_cast<uint8_t*>(pw), kTextCap, &len)) {
-    memset(pw, 0, sizeof pw);  // a malformed field may still have decoded partly
+    secureZero(pw, sizeof pw);  // a malformed field may still have decoded partly
     return error(f.id, "ARGS");
   }
   flashBegin();
   const NetResult r = nets_.setPortalPassword(pw, len, pw, len);
   flashEnd();
-  memset(pw, 0, sizeof pw);
+  secureZero(pw, sizeof pw);
   return netResult(f.id, r);
 }
 

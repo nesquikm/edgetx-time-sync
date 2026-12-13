@@ -1,4 +1,5 @@
 #include "network_manager.h"
+#include "secure_zero.h"
 
 #include <string.h>
 
@@ -282,7 +283,7 @@ NetResult NetworkManager::setPortalPassword(const char* a, size_t alen, const ch
   memcpy(pw, a, alen);
   pw[alen] = 0;
   const bool saved = store_.savePortalPassword(pw);
-  memset(pw, 0, sizeof pw);
+  secureZero(pw, sizeof pw);
   if (!saved) return NetResult::StoreFailed;
   // After the password: a marker without it would refuse the portal. If
   // this fails, the next load() adds it.
