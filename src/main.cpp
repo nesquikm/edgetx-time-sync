@@ -13,6 +13,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_sntp.h>
+#include <esp_event.h>
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
@@ -26,6 +27,7 @@
 #include "config.h"
 #include "crsf.h"
 #include "civil_time.h"
+#include "esp_glue.h"
 #include "image_check.h"
 #include "join_watch.h"
 #include "link_handler.h"
@@ -440,14 +442,52 @@ void crsfTask(void*) {
 }
 #endif
 
+// ---------------------------------------------------------------- USB log --
+// The USB log (Serial = HWCDC, the USB Serial/JTAG port; arduino-esp32
+// 2.0.17 cores/esp32/HWCDC.cpp). A line written while the core thinks no
+// host reads (isCDC_Connected() false: its SOF-based isPlugged() or its
+// `connected` flag says so for a moment) goes into the TX ring without
+// arming the "IN empty" interrupt (write() :419-421), and when idle that
+// interrupt is off (the ISR disables it once the ring is empty, :129). So
+// nothing sends the line until the next write, whose isCDC_Connected() arms
+// it again (:206): the bench saw lines arrive minutes late, 1 ms before the
+// next one. HWCDC::isConnected() runs that same check-and-arm without
+// writing anything: no lock, no wait, so it can never hold up loop() or the
+// NMEA task. (flush() is no fix: with setTxTimeoutMs(0) it declares the host
+// gone and empties the ring, :507/:519-521.) Without a host (in the radio)
+// isPlugged() is false and this does nothing.
+void kickUsbLog() {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  static uint32_t last = 0;
+  const uint32_t now = millis();
+  if (now - last < 50) return;
+  last = now;
+  (void)HWCDC::isConnected();
+#endif
+}
+
 // -------------------------------------------------------------- SNTP glue --
-// Runs in lwIP's thread, so it may read SNTP's state.
+// Which server answered (STATUS ntp). Runs in lwIP's thread only, so it may
+// read SNTP's state. Not from onTimeSync() itself: esp-lwip's sntp_recv()
+// calls it (via sntp_process(), sntp.c:504) before it marks the server as
+// answered (:508), so every server still read 0 there (the bench: 799 of 799
+// STATUS replies said '-'). Read it from a callback queued from onTimeSync()
+// (lwIP's thread runs it after sntp_recv() has returned) and, in case that
+// queueing failed, right before every sntp_stop(), which zeroes the
+// registers (:688-695).
+void noteNtpServer() {
+  uint8_t reach[3];
+  for (uint8_t i = 0; i < 3; ++i) reach[i] = sntp_getreachability(i);
+  g_ntpServer = tsync::keepNtpServer(g_ntpServer, tsync::answeredServer(reach, 3));
+}
+
+void noteNtpServerInLwip(void*) { noteNtpServer(); }
+
+// Runs in lwIP's thread (sntp_recv()), so it may queue to it.
 void onTimeSync(struct timeval* tv) {
-  uint8_t server = 0;
-  for (uint8_t i = 0; i < 3 && server == 0; ++i) {
-    if (sntp_getreachability(i) & 1) server = i + 1;  // bit 0: its latest request was answered
-  }
-  g_ntpServer = server;
+  // Non-blocking (tcpip_try_callback never waits); if it fails, the read
+  // before sntp_stop() still catches the server.
+  tcpip_try_callback(noteNtpServerInLwip, nullptr);
   if (tv != nullptr) g_lastSyncUnix = static_cast<int32_t>(tv->tv_sec);
   g_clockSynced = true;
   g_syncCount = g_syncCount + 1;
@@ -456,7 +496,10 @@ void onTimeSync(struct timeval* tv) {
 // lwIP is not thread-safe here (no core locking in this build), so SNTP is
 // started and stopped from lwIP's own thread.
 void sntpStartInLwip(void*) {
-  if (sntp_enabled()) sntp_stop();
+  if (sntp_enabled()) {
+    noteNtpServer();  // a stop that never ran (its callback couldn't be queued)
+    sntp_stop();
+  }
   sntp_setoperatingmode(SNTP_OPMODE_POLL);
   sntp_setservername(0, TSYNC_NTP_SERVER_1);
   sntp_setservername(1, TSYNC_NTP_SERVER_2);
@@ -465,7 +508,9 @@ void sntpStartInLwip(void*) {
 }
 
 void sntpStopInLwip(void*) {
-  if (sntp_enabled()) sntp_stop();
+  if (!sntp_enabled()) return;
+  noteNtpServer();  // before sntp_stop() zeroes the reachability registers
+  sntp_stop();
 }
 
 // ------------------------------------------------------------------ Wi-Fi --
@@ -618,11 +663,33 @@ bool EspSyncHal::radioOn() {
   return capTxPower(STA_STARTED_BIT) && txPowerWithinCap();  // set, then read back
 }
 
+// WIFI_SCANNING_BIT is the core's "a scan runs" mark; scanNetworks() returns
+// WIFI_SCAN_RUNNING without starting anything while it is set. Only the
+// done handler and scanComplete()'s timeout clear it, so a scan the core
+// never saw end leaves it set: the link scan ended by its own limit, and the
+// blocking scan below when its 10 s wait (WiFiScan.cpp:95) runs out, which
+// returns WIFI_SCAN_FAILED with the mark still set. Every later scan would
+// then "run" without starting, the sync's included (no one calls
+// scanComplete() to time it out). clearStatusBits is protected: reached
+// through a subclass.
+struct WiFiStatusBits : WiFiGenericClass {
+  static void clear(int bits) { WiFiGenericClass::clearStatusBits(bits); }
+};
+
+// Before starting a scan, when none can be running (the link scan and a sync
+// attempt never overlap; the portal ends in a restart).
+void clearStaleScanMark(const char* who) {
+  if ((WiFi.getStatusBits() & WIFI_SCANNING_BIT) == 0) return;
+  LOG("[%s] stale scan mark cleared\n", who);
+  WiFiStatusBits::clear(WIFI_SCANNING_BIT);
+}
+
 // One blocking scan (hidden networks not listed). If an SSID shows on several
 // access points, its strongest one is joined (BSSID + channel), which also
 // spares the driver a second scan.
 uint8_t EspSyncHal::scan() {
   g_targetCount = 0;
+  clearStaleScanMark("wifi");  // e.g. left by an earlier scan of this kind that timed out
   const int16_t found = WiFi.scanNetworks(false, false);
   if (found < 0) {
     LOG("[wifi] scan failed\n");
@@ -1004,12 +1071,58 @@ void applyNetworks() {
 
 // One scan for the radio's tool: Wi-Fi on at the capped power (as for a
 // sync), non-blocking, at most kLinkScanMaxMs, then off again.
+//
+// It runs the core's async scan with the core's defaults (the call the
+// blocking sync scan makes, which works), but its end is decided here
+// (tsync::pollScan), never by WiFi.scanComplete(): that one reports a scan
+// failed 300 ms x 20 = 6 s after its start (WiFiScan.cpp:63, checked before
+// the done bit, :144 vs :149), and every link scan on the bench ended so at
+// 6.1 s. Not changed, on purpose (arduino-esp32 2.0.17 source):
+//   - max_ms_per_chan: it sets only scan_time.active.max and the core's
+//     timeout (:63, :80); a larger one lengthens every channel's dwell (more
+//     radio time) just to move a timeout no longer looked at.
+//   - esp_wifi_scan_start() with a zeroed config: the core's scan-done
+//     handler (WiFiGeneric.cpp:1041 -> _scanDone) runs for every scan and
+//     owns the result array, scanDelete() and the status bits, so a scan
+//     started past the core would have two owners of that state. The
+//     config's unset fields (scan_time.passive, home_chan_dwell_time, :70)
+//     are the same in the blocking sync scan, which finishes in ~4 s; the
+//     log below says whether the driver itself is slow (its own event time)
+//     before that is worth the risk.
 constexpr uint32_t kLinkScanMaxMs = 10000;
+static_assert(kLinkScanMaxMs > 300 * 20, "beyond the core's own async timeout (its default 300 ms x 20)");
 tsync::link::ScanResult g_scanResults[tsync::link::kMaxScanResults];
 size_t g_scanCount = 0;
 tsync::link::ScanState g_scanState = tsync::link::ScanState::None;
 uint32_t g_scanStartMs = 0;
 uint32_t g_scanCheckedMs = 0;
+
+// The driver's own scan-done event (WIFI_EVENT_SCAN_DONE), for the log only:
+// set in the default event loop's task, read by loop(). Tells a slow scan
+// (late event) from a slow hand-over to the core's "arduino_events" task.
+volatile bool g_scanEvtSeen = false;
+volatile uint32_t g_scanEvtMs = 0;
+volatile uint8_t g_scanEvtStatus = 0;  // 0 = success
+volatile uint8_t g_scanEvtNumber = 0;  // access points found
+
+void onScanDoneEvent(void*, esp_event_base_t, int32_t, void* data) {
+  const wifi_event_sta_scan_done_t* e = static_cast<const wifi_event_sta_scan_done_t*>(data);
+  g_scanEvtMs = millis();
+  g_scanEvtStatus = e != nullptr ? static_cast<uint8_t>(e->status) : 0xFF;
+  g_scanEvtNumber = e != nullptr ? e->number : 0;
+  g_scanEvtSeen = true;
+}
+
+// Registered once, on the first link scan (the default event loop exists
+// once WiFi.mode() has run). Failure only costs the log detail.
+void hookScanDoneEvent() {
+  static bool hooked = false;
+  if (hooked) return;
+  hooked = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, onScanDoneEvent, nullptr,
+                                               nullptr) == ESP_OK;
+  if (!hooked) LOG("[link] could not hook the scan-done event (log detail only)\n");
+}
+
 bool g_linkPortal = false;  // the radio asked for the portal (PORTAL OPEN)
 
 // Unique SSIDs (the strongest access point of each), strongest first.
@@ -1050,16 +1163,29 @@ void collectScan(int16_t found) {
   }
 }
 
-void endLinkScan(bool ok, int16_t found) {
+// why: nullptr = done (found = the core's count), else why it failed.
+void endLinkScan(const char* why, int16_t found, uint32_t now) {
+  const bool ok = why == nullptr;
   if (ok) collectScan(found);
   WiFi.scanDelete();
   wifiOff();
+  // A scan that didn't finish may still hold the core's "running" mark:
+  // the next scan (this one's or the sync's) would not start.
+  if (!ok) WiFiStatusBits::clear(WIFI_SCANNING_BIT);
   g_scanState = ok ? tsync::link::ScanState::Done : tsync::link::ScanState::Failed;
   g_linkScanning = false;
+  const unsigned long took = static_cast<unsigned long>(now - g_scanStartMs);
+  char evt[64] = "no driver event";
+  if (g_scanEvtSeen) {
+    snprintf(evt, sizeof evt, "driver event at %lu ms, status %u, %u APs",
+             static_cast<unsigned long>(g_scanEvtMs - g_scanStartMs), static_cast<unsigned>(g_scanEvtStatus),
+             static_cast<unsigned>(g_scanEvtNumber));
+  }
   if (ok) {
-    LOG("[link] scan: %d access points, %u networks\n", found, static_cast<unsigned>(g_scanCount));
+    LOG("[link] scan done after %lu ms (%s): %d access points, %u networks, Wi-Fi off\n", took, evt, found,
+        static_cast<unsigned>(g_scanCount));
   } else {
-    LOG("[link] scan failed or timed out, Wi-Fi off\n");
+    LOG("[link] scan failed after %lu ms: %s (%s), Wi-Fi off\n", took, why, evt);
   }
 }
 
@@ -1069,16 +1195,32 @@ void pollLinkScan() {
   if (now - g_scanCheckedMs >= 250) {
     g_scanCheckedMs = now;
     if (!txPowerWithinCap()) {
-      LOG("[link] TX power above the cap: scan aborted\n");
-      endLinkScan(false, 0);
+      endLinkScan("TX power above the cap", 0, now);
       return;
     }
   }
-  const int16_t n = WiFi.scanComplete();
-  if (n >= 0) {
-    endLinkScan(true, n);
-  } else if (n != WIFI_SCAN_RUNNING || now - g_scanStartMs >= kLinkScanMaxMs) {
-    endLinkScan(false, 0);
+  const int bits = WiFi.getStatusBits();  // one snapshot of both bits
+  switch (tsync::pollScan((bits & WIFI_SCAN_DONE_BIT) != 0, (bits & WIFI_SCANNING_BIT) != 0, now, g_scanStartMs,
+                          kLinkScanMaxMs)) {
+    case tsync::ScanPoll::Running:
+      return;
+    case tsync::ScanPoll::Done: {
+      // _scanDone() zeroed the core's start time before it set the done
+      // bit, so this returns the count, not the core's 6 s timeout.
+      const int16_t n = WiFi.scanComplete();
+      if (n >= 0) {
+        endLinkScan(nullptr, n, now);
+      } else {
+        endLinkScan("done, but the core reports no count", 0, now);
+      }
+      return;
+    }
+    case tsync::ScanPoll::Failed:
+      endLinkScan("the core dropped it", 0, now);
+      return;
+    case tsync::ScanPoll::TimedOut:
+      endLinkScan("no scan-done within the firmware's limit", 0, now);
+      return;
   }
 }
 
@@ -1128,6 +1270,7 @@ class EspLinkHost : public tsync::link::LinkHost {
     if (g_sync.windowOpen()) return tsync::link::ScanStart::Busy;
     g_scanCount = 0;
     g_scanState = tsync::link::ScanState::Failed;
+    const uint32_t asked = millis();  // the reply waits for the start below (Wi-Fi on: up to ~1 s)
     // As for a sync attempt: station on, capped, and only then the scan.
     if (!WiFi.mode(WIFI_STA)) {
       wifiOff();
@@ -1139,14 +1282,21 @@ class EspLinkHost : public tsync::link::LinkHost {
       wifiOff();
       return tsync::link::ScanStart::Failed;
     }
+    hookScanDoneEvent();
+    // A leftover "running" mark would make scanNetworks() answer
+    // WIFI_SCAN_RUNNING without starting a scan (nothing runs now: no link
+    // scan, no window).
+    clearStaleScanMark("link");
+    g_scanEvtSeen = false;
+    const uint32_t t0 = millis();
     if (WiFi.scanNetworks(true /* async */, false /* no hidden */) != WIFI_SCAN_RUNNING) {
       wifiOff();
       return tsync::link::ScanStart::Failed;
     }
     g_linkScanning = true;
     g_scanState = tsync::link::ScanState::Running;
-    g_scanStartMs = g_scanCheckedMs = millis();
-    LOG("[link] scan started (radio's request)\n");
+    g_scanStartMs = g_scanCheckedMs = t0;
+    LOG("[link] scan started (radio's request; Wi-Fi start took %lu ms)\n", static_cast<unsigned long>(t0 - asked));
     return tsync::link::ScanStart::Started;
   }
   tsync::link::ScanState scanState() override { return g_scanState; }
@@ -1848,6 +1998,7 @@ void runPortal() {
       saved = true;
       break;
     }
+    kickUsbLog();
     delay(10);
   }
   // WiFiManager's exits (timeout, Exit button) have already shut the portal
@@ -1899,7 +2050,7 @@ void setup() {
   // write could otherwise stall the NMEA/CRSF task for 100+ ms. The price: a
   // log line written while another task holds the USB TX lock is dropped
   // silently (HWCDC::write gives up at once), and so may a line that doesn't
-  // fit the TX buffer.
+  // fit the TX buffer. (A line the core parks without sending: kickUsbLog().)
   Serial.setTxTimeoutMs(0);
 #if TSYNC_LED_PIN >= 0
   pinMode(TSYNC_LED_PIN, OUTPUT);
@@ -2035,11 +2186,13 @@ void loop() {
   // window opens until the session ends).
   if (!g_linkScanning && !updating()) g_sync.step();
   radioGuard();
+  kickUsbLog();
   // An update streams ~40 lines a second: answer them quickly.
   delay(updating() ? 2 : 20);
 #else
   g_sync.step();
   radioGuard();
+  kickUsbLog();
   delay(20);
 #endif
 }

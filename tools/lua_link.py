@@ -51,8 +51,8 @@ stream while no link client talks.
 once: scanning, joining "<ssid>" (its place in the try order, signal, candidate c of
 n heard), waiting for NTP, a failed attempt and why, then "synced via <ssid>" with
 the ESP32's UTC time, or "failed: <reason>" with advice. The ESP32 can't answer
-while its scan runs (2-4 s): a few timeouts are normal; 15 s without any reply ends
-the test. It gives up after 190 s. --compare-clock adds this computer's clock minus
+while a sync attempt starts (Wi-Fi on plus its blocking scan: ~4 s measured, up to
+~11 s): a few timeouts are normal; 15 s without any reply ends the test. It gives up after 190 s. --compare-clock adds this computer's clock minus
 the ESP32's (good to +-1-2 s). `diag` prints one DIAG: the newest window, its
 attempt, the network being joined, the last failure and the Wi-Fi driver's reason.
 A firmware older than DIAG answers ER UNKNOWN: `diag` says so, `test` falls back to
@@ -76,6 +76,13 @@ line from stdin with --password-stdin), never from the command line (`raw` refus
 ADD/PPWSET with a password), and never printed: -v and monitor show the password
 fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an echoing
 adapter), and in a line that doesn't parse they mask every run of hex digits.
+
+When the ESP32 can't answer (docs/lua-link.md section 5): while a sync attempt
+starts (~4 s, up to ~11 s: right after power-up, after SYNC, after the first ADD
+to an empty list, and 30 s later for a second attempt), and while it boots.
+`sync`, `scan`, `test` and `update` wait such a silence out (up to 15 s without any
+reply, sending the request again meanwhile); a one-shot command (`hello`, `status`,
+`list`, `time`, ...) gives up after 3 tries (~3 s): run it again.
 
 Exit codes: 0 = OK, 1 = an ER reply, no reply, a malformed reply, or an update that
 was refused, cancelled, failed or rolled back, 2 = usage error, or the serial port
@@ -628,6 +635,37 @@ class LinkError(Exception):
     """No reply, or a reply that doesn't decode."""
 
 
+class NoReply(LinkError):
+    """No reply to any try of a request: the ESP32 is busy (docs/lua-link.md section 5: it can't answer for up
+    to ~11 s while a sync attempt starts), restarting, or gone."""
+
+
+# The longest the ESP32 goes without answering while it works normally (docs/lua-link.md section 5, "When the
+# ESP32 can't answer"): a sync attempt's start (Wi-Fi on, then its blocking scan) takes up to ~11 s (measured:
+# ~4 s). No reply for this long in a row: it stopped answering.
+SILENCE_S = 15.0
+QUIET_TEXT = "no answer: the ESP32 can't answer while a sync attempt starts (up to ~11 s); waiting"
+
+
+def call_patient(link, tokens, silence=SILENCE_S, on_quiet=None):
+    """link.call(tokens), but no reply means "busy" until `silence` s have passed without one: the request goes
+    out again meanwhile, with a new id. Only for commands that are safe to run twice (reads, SYNC, SCAN, UBEGIN):
+    the ESP32 keeps requests sent while it was busy and answers them afterwards (late replies to the old ids are
+    ignored). on_quiet(): called at the first no-reply. NoReply after `silence` s without any reply."""
+    start = link.clock()
+    told = False
+    while True:
+        try:
+            return link.call(tokens)
+        except NoReply:
+            if link.clock() - start >= silence:
+                raise NoReply("no reply to %s for %d s: the ESP32 stopped answering (check its power and the "
+                              "wiring)" % (tokens[0], silence))
+            if on_quiet is not None and not told:
+                told = True
+                on_quiet()
+
+
 class ErReply(Exception):
     def __init__(self, err, detail=None):
         Exception.__init__(self, err)
@@ -777,7 +815,8 @@ class Link:
                     self.resent = True
                     self._ensure_window()
                     continue
-                raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
+                raise NoReply("no reply to %s after %d tries (the ESP32 can't answer for up to ~11 s while a "
+                              "sync attempt starts, e.g. after power-up or SYNC: try again)" % (tokens[0], tries))
             code = reply[1] if reply[0] == "ER" and len(reply) > 1 else None
             if code in self.AT_ONCE and more:
                 self.resent = True
@@ -952,6 +991,9 @@ def cmd_time(link, a, out):
     return 0
 
 
+SCAN_WAIT_S = 15.0        # SCANR says RUN: the firmware ends a scan after 10 s (kLinkScanMaxMs), plus margin
+
+
 def cmd_list(link, a, out):
     entries = read_list(link)
     if not entries:
@@ -965,14 +1007,17 @@ def cmd_list(link, a, out):
 
 
 def cmd_scan(link, a, out):
-    link.call(["SCAN"])
-    end = link.clock() + 15.0
+    # SCAN's own reply waits for Wi-Fi to start (up to ~1 s), and a sync attempt that is starting keeps the ESP32
+    # silent (then SCAN gets ER BUSY): both are no answer for a while, not an error. A repeated SCAN answers OK RUN.
+    quiet = lambda: out(QUIET_TEXT)
+    call_patient(link, ["SCAN"], on_quiet=quiet)
+    end = link.clock() + SCAN_WAIT_S
     while True:
-        d = link.call(["SCANR", "0"])
+        d = call_patient(link, ["SCANR", "0"], on_quiet=quiet)
         if d.get("run") != "1":
             break
         if link.clock() >= end:
-            raise LinkError("the scan still runs after 15 s")
+            raise LinkError("the scan still runs after %d s" % SCAN_WAIT_S)
         link.sleep(0.3)
     n = int(d["n"])
     if n == 0:
@@ -1039,7 +1084,8 @@ def _slot_cmd(word):
 
 
 def cmd_sync(link, a, out):
-    d = link.call(["SYNC"])
+    quiet = lambda: out(QUIET_TEXT)
+    d = call_patient(link, ["SYNC"], on_quiet=quiet)   # a sync attempt may be starting already
     out(d["result"])
     if not a.wait:
         return 0
@@ -1047,7 +1093,9 @@ def cmd_sync(link, a, out):
     seen_running = d["result"] == "RUNNING"
     last_state = None
     while True:
-        s = link.call(["STATUS"])
+        # Right after SYNC the attempt starts (Wi-Fi on + its blocking scan): the ESP32 is silent for ~4 s
+        # (measured), up to ~11 s; a second attempt 30 s later does the same.
+        s = call_patient(link, ["STATUS"], on_quiet=quiet)
         if s["state"] != last_state:
             out("%5.1f s  %s (%s)" % (link.clock() - start, s["state"], STATE_TEXT[s["state"]]))
             last_state = s["state"]
@@ -1069,7 +1117,7 @@ def cmd_sync(link, a, out):
 RES_TEXT = {"-": "none yet", "RUN": "running", "OK": "synced", "FAIL": "failed"}
 RETRY_S = 30              # TSYNC_RETRY_INTERVAL_S: the pause between two attempts of a window
 TEST_LIMIT_S = 190.0      # the whole test: a window lasts at most 150 s (TSYNC_WIFI_WINDOW_S), plus margin
-TEST_SILENCE_S = 15.0     # no reply for this long in a row: the ESP32 stopped answering
+TEST_SILENCE_S = SILENCE_S  # no reply for this long in a row: the ESP32 stopped answering
 TEST_POLL_S = 1.0
 NO_DIAG = "this firmware predates DIAG: update it"
 
@@ -1167,19 +1215,21 @@ class _Tester:
 
     def run(self):
         link, out = self.link, self.out
-        hello = link.call(["HELLO"])
+        # Right after power-up (or a SYNC from elsewhere) a sync attempt may be starting: wait it out.
+        quiet = lambda: out(QUIET_TEXT)
+        hello = call_patient(link, ["HELLO"], on_quiet=quiet)
         out("ESP32: firmware %s, board %s" % (hello["fw"], hello["board"]))
         try:
-            base = link.call(["DIAG"])
+            base = call_patient(link, ["DIAG"], on_quiet=quiet)
         except ErReply as e:
             if e.err != "UNKNOWN":
                 raise
             base = None
             out("%s; until then this test follows STATUS only (no attempt details, no failure reasons)"
                 % NO_DIAG)
-            self.last0 = int(link.call(["STATUS"])["last"])
+            self.last0 = int(call_patient(link, ["STATUS"], on_quiet=quiet)["last"])
         try:
-            r = link.call(["SYNC"])
+            r = call_patient(link, ["SYNC"], on_quiet=quiet)
         except ErReply as e:
             if e.err not in SYNC_REFUSED:
                 raise
@@ -1220,7 +1270,8 @@ class _Tester:
         except LinkError:
             if not self.quiet:
                 self.quiet = True
-                self.say("no answer: the ESP32 can't answer while it scans (2-4 s); retrying")
+                self.say("no answer: the ESP32 can't answer while a sync attempt starts (up to ~11 s); "
+                         "retrying")
             return None
         self.quiet = False
         return (d1, s) if d1 == d2 else None
@@ -1481,7 +1532,8 @@ def _ubegin(link, size, sha, out):
     told = False
     while True:
         try:
-            return link.call(["UBEGIN", str(size), sha])
+            # Safe to send again (section 7.2): a sync attempt starting meanwhile is no answer for a while.
+            return call_patient(link, ["UBEGIN", str(size), sha], on_quiet=lambda: out(QUIET_TEXT))
         except ErReply as e:
             if e.err != "BUSY":
                 raise
@@ -1544,7 +1596,7 @@ def cmd_update(link, a, out):
         img = check_image(image)
     except ImageError as e:
         raise UpdateFailed("%s: %s; nothing sent" % (a.file, e))
-    hello = link.call(["HELLO"])
+    hello = call_patient(link, ["HELLO"], on_quiet=lambda: out(QUIET_TEXT))   # e.g. right after power-up
     try:
         info = link.call(["UINFO"])
     except ErReply as e:

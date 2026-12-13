@@ -359,7 +359,8 @@ class Test(Base):
                   seg(9, silent=True), seg(2, "NTP", res="RUN", att=1, **HOME), seg(1, "DONE", res="OK", att=1,
                                                                                  **HOME)]
         self.assertEqual(self.run_cli(SyncESP(script), "test"), 0, self.out)
-        self.assertEqual(self.out.count("no answer: the ESP32 can't answer while it scans"), 2, self.out)
+        self.assertEqual(self.out.count("no answer: the ESP32 can't answer while a sync attempt starts"), 2,
+                         self.out)
         self.assertIn('synced via "home"', self.out)
 
     def test_silence_gives_up(self):
@@ -510,6 +511,87 @@ class Test(Base):
         rc = ll.main(["/dev/fake", "raw", "ADD", h(b"lab"), h(b"sup3rsecret!")], open_port=lambda a: port,
                      clock=port.clock, sleep=port.clock.sleep, out=out.append)
         self.assertEqual(rc, 2)
+
+
+class BootSilentESP(SyncESP):
+    """A SyncESP that doesn't answer for `quiet` s from the first line it sees (power-up: the boot and the first
+    sync attempt's start), and drops what came meanwhile."""
+
+    def __init__(self, script, quiet, **kw):
+        SyncESP.__init__(self, script, **kw)
+        self.quiet, self.t0 = quiet, None
+
+    def __call__(self, line):
+        if self.t0 is None:
+            self.t0 = self.clock()
+        if self.clock() - self.t0 < self.quiet:
+            self.lines.append(line)
+            return None
+        return SyncESP.__call__(self, line)
+
+
+class Silence(Base):
+    """docs/lua-link.md section 5: the ESP32 can't answer while a sync attempt starts (~4 s measured, up to
+    ~11 s), after SYNC, at power-up and after the first ADD. `sync --wait`, `scan`, `test` and `update` wait such
+    a silence out; 15 s without any reply is "stopped answering"."""
+
+    QUIET = "no answer: the ESP32 can't answer while a sync attempt starts"
+
+    def test_sync_wait_survives_the_attempts_start(self):
+        # The bench's case: STATUS right after SYNC went unanswered for ~4 s (3 tries in 3 s: "no reply").
+        # Up to the code's worst case, ~11 s.
+        for quiet in (4.1, 11.0):
+            script = [seg(quiet, silent=True), seg(2, res="RUN", att=1, **HOME), seg(2, "NTP", res="RUN", att=1,
+                                                                                     **HOME),
+                      seg(1, "DONE", res="OK", att=1, **HOME)]
+            self.assertEqual(self.run_cli(SyncESP(script), "sync", "--wait"), 0, self.out)
+            self.assertIn(self.QUIET, self.out)
+            self.assertInOrder(["STARTED", "CONNECT", "NTP", "DONE", "UTC time:"])
+
+    def test_sync_wait_second_attempt_silence(self):
+        # A second attempt of the window, 30 s later, starts with the same silence.
+        script = [seg(4, silent=True), seg(30, res="RUN", att=1, **HOME), seg(6, silent=True),
+                  seg(3, "NTP", res="RUN", att=2, **HOME), seg(1, "DONE", res="OK", att=2, **HOME)]
+        self.assertEqual(self.run_cli(SyncESP(script), "sync", "--wait"), 0, self.out)
+        self.assertEqual(self.out.count(self.QUIET), 2, self.out)
+
+    def test_sync_wait_gives_up_after_15s_of_silence(self):
+        esp = SyncESP([seg(1, res="RUN", att=1), seg(1000, silent=True)])
+        self.assertEqual(self.run_cli(esp, "sync", "--wait"), 1, self.out)
+        self.assertIn("no reply to STATUS for 15 s: the ESP32 stopped answering", self.out)
+        self.assertLess(self.port.clock() - 1000.0, 20)   # FakeClock starts at 1000 s
+
+    def test_sync_itself_waits_while_an_attempt_starts(self):
+        esp = BootSilentESP(SUCCESS, quiet=6.0)
+        self.assertEqual(self.run_cli(esp, "sync"), 0, self.out)
+        self.assertIn("STARTED", self.out)
+
+    def test_test_at_power_up(self):
+        # Right after power-up: the boot and the first attempt's start. HELLO waits it out.
+        esp = BootSilentESP(SUCCESS, quiet=12.0)
+        self.assertEqual(self.run_cli(esp, "test"), 0, self.out)
+        self.assertInOrder([self.QUIET, "ESP32: firmware", "sync started", 'synced via "home"'])
+
+    def test_test_gives_up_at_power_up_after_15s(self):
+        esp = BootSilentESP(SUCCESS, quiet=1000.0)
+        self.assertEqual(self.run_cli(esp, "test"), 2, self.out)
+        self.assertIn("no reply to HELLO for 15 s", self.out)
+
+    def test_scan_waits_while_an_attempt_starts(self):
+        # SCAN sent while the ESP32 is silent (a sync attempt starting, here one that has ended by the time it
+        # answers); and silence between the SCANR polls.
+        esp = BootSilentESP(SUCCESS, quiet=7.0)
+        esp.state = "DONE"
+        self.assertEqual(self.run_cli(esp, "scan"), 0, self.out)
+        self.assertIn(self.QUIET, self.out)
+        self.assertIn("-61   no  home", self.out)
+
+    def test_one_shot_commands_give_up_after_3_tries(self):
+        esp = BootSilentESP(SUCCESS, quiet=1000.0)
+        self.assertEqual(self.run_cli(esp, "status"), 1, self.out)
+        self.assertIn("no reply to STATUS after 3 tries", self.out)
+        self.assertIn("try again", self.out)
+        self.assertEqual(len(esp.lines), 3)
 
 
 if __name__ == "__main__":

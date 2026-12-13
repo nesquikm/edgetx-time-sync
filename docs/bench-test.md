@@ -15,6 +15,10 @@ second adapter for one of them.
 `pio device monitor`). Expected: `[tsync] mode NMEA, TX pin 21`, `[tsync] Lua link on UART0: RX 20, TX 6, 115200
 baud`, the networks in priority order, the scan, then `[ntp] UTC <date time>, Wi-Fi off`. No passwords
 appear in it.
+Don't time anything from the log's arrival times: the USB port is not a clock. The firmware writes it without ever
+waiting (so it can't hold up the NMEA stream), and up to bench round 1 (2026-12-13) a line could even stick in the
+ESP32 until the next one was written, minutes later; the firmware now re-arms the port every 50 ms, so a line comes
+within about that. Durations worth knowing are in the lines themselves (`flash write: N ms`, `scan done after N ms`).
 
 **(b) The NMEA output.** ESP32 **GPIO21 → 1 kΩ → Flipper pin 14 (RX)**, GND ↔ GND. Bridge at a **fixed 9600**.
 Start the checker *before* powering the ESP32, so it sees status V first:

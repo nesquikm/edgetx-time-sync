@@ -129,7 +129,8 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 - The **ESP32 only ever sends replies**, and one reply per request at most (a paced reply comes in pieces, each one
   asked for, §3.1).
 - Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id). A changing command may take
-  a few hundred ms when it writes flash.
+  a few hundred ms when it writes flash. At times the ESP32 can't answer at all for several seconds (up to ~11 s while
+  a sync attempt starts): see *When the ESP32 can't answer* in §5 for when, and what a client does then.
 - **Re-sends.** A client re-sends the same line (same id), and only in these cases:
   - no reply within 1 s, or `ER CRC` / `ER FORMAT` (the line was damaged on the way): at once. Each of these sends
     counts as a **try**; after **3 tries** the client gives up and reports the last outcome (no reply, or the `ER CRC`
@@ -154,7 +155,9 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
    after the gap start a new line. A sender writes each line in one go, and a client re-sends the whole line after
    1 s without a reply anyway.
 2. A line in that shape whose id isn't 4 hex digits is ignored. No reply.
-3. A CRC that doesn't match: `ER CRC`.
+3. A line without a well-formed CRC tail: `ER FORMAT` (the CRC is never computed). That is a line whose last five
+   bytes aren't `*` and **4 uppercase hex digits**: no `*<crc>` at all (`TS1 0004 SYNC`), a lowercase CRC even with
+   the right value (`*225f`), or more or fewer than 4 digits. Then a CRC that doesn't match: `ER CRC`.
 4. Version other than `1` (CRC correct): `ER VERSION 1`.
 5. Any other violation of §2 (CRC correct): `ER FORMAT`.
 6. **Rate limit:** at most 10 requests get past this step in any 1 s span (a sliding window); one more gets
@@ -320,19 +323,29 @@ The list the ESP32 tries, top first: the `secrets.h` networks (file order), then
 
 ### `SCAN`, `SCANR <i>`: what the ESP32 can hear
 
-`SCAN` starts a Wi-Fi scan (Wi-Fi on at the capped transmit power for ~2–4 s, at most 10 s) → `OK RUN`, also when
-one already runs. `ER BUSY` while a sync is due or running (`state` `IDLE`, `CONNECT` or `NTP`).
+`SCAN` starts a Wi-Fi scan (Wi-Fi on at the capped transmit power; the sync attempt's scan, the same scan made
+blocking, takes ~4 s on the bench with 31–42 networks in range; the firmware ends a link scan after **10 s** at most)
+→ `OK RUN`, also when one already runs. The `OK` comes once Wi-Fi has started, up to ~1 s after the request (a
+client's re-send then also gets `OK RUN`); the scan itself runs in the background, so `SCANR` is answered meanwhile.
+`ER BUSY` while a sync is due or running (`state` `IDLE`, `CONNECT` or `NTP`).
 
 `SCANR <i>` reads it:
 - `OK RUN` while the scan runs;
 - `OK <n> <i> <rssi> <open> <ssid>` for entry `i < n`: unique SSIDs (the strongest access point of each), strongest
   first, at most 16, hidden networks left out;
 - `OK <n>` for `i ≥ n`;
-- `ER NOSCAN` before any scan, `ER SCAN` if it failed.
+- `ER NOSCAN` before any scan, `ER SCAN` if it failed (no result within the 10 s, the TX power cap broke, or the
+  Wi-Fi driver dropped it). The USB log says which, and how long it took (`[link] scan done after N ms ...` /
+  `[link] scan failed after N ms: <why> ...`, with the driver's own scan-done time when it came).
+- Firmware before this change reported every scan that took over 6 s as failed (the Arduino core's own async-scan
+  timeout, 300 ms × 20): on the bench that was every link scan, at 6.1 s (round 1, 2026-12-13). It now waits for the
+  core's scan-done mark, up to its own 10 s.
 
 ### `ADD <ssid> <pass>`: add or update a portal-list network
 
-Both hex; `pass` `-` = an open network. No test join (the network may be out of range now). A known SSID keeps its
+Both hex; `pass` `-` = an open network. The password (the bytes the field decodes to) is 8–63 characters, or a
+64-character key of hex digits in **either case** (`0-9 a-f A-F`, as WPA takes it; anything else of 64 characters:
+`ER PASS`). Only the field's own encoding must be uppercase hex. No test join (the network may be out of range now). A known SSID keeps its
 slot and gets the new password; a new one goes to the bottom.
 
 → `OK ADDED <slot>`, `OK UPDATED <slot>`, `OK SAME <slot>` (identical: nothing written); or `ER SSID`, `PASS`,
@@ -395,8 +408,9 @@ Reading the fields together:
 - `why` and `code` describe the attempt's last join only (earlier candidates that failed before it aren't kept).
 
 The window counter lets a client tell its own window from an older one: read `DIAG`, send `SYNC`, and follow the
-window whose `win` is higher. The ESP32 can't answer while a scan runs (the sync attempt's scan blocks its loop for
-2–4 s), so a client expects a timeout or two right after `SYNC`.
+window whose `win` is higher. The ESP32 can't answer while a sync attempt starts (Wi-Fi on, then its scan, which
+blocks its loop: ~4 s measured, up to ~11 s), so a client expects several timeouts in a row right after `SYNC`, and
+again when the window's next attempt starts (§5, *When the ESP32 can't answer*).
 
 ### `PPWSET <pw>`, `PPWCLR`: the portal password
 
@@ -450,6 +464,41 @@ replay cache.
   (no `TS` frame, no valid CRC).
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
   when you ask for it from the radio. Don't run them in flight.
+
+### When the ESP32 can't answer
+
+The link is answered from `loop()`, so whatever blocks `loop()` delays every reply. A request that arrives meanwhile
+isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in order, when `loop()` runs again (so
+a client that re-sent gets several late replies at once, one per line it sent). Measured on the bench (round 1,
+2026-12-13, XIAO ESP32-C3, 31–42 networks in range) where marked, else from the code:
+
+| When | Silent for | Why |
+|---|---|---|
+| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`); and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **~4 s** measured (3.96–4.07 s after `SYNC`); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
+| After a restart (power-up, `UAPPLY`, the portal's end, a crash) | the boot (not measured; < 1 s est.), then a sync attempt's start as above if a network is known | `setup()` runs before `loop()` |
+| `SCAN`'s own reply | ≤ ~1 s | Wi-Fi start before the scan; the scan itself runs in the background |
+| A join moving to the next candidate | ≤ 0.3 s | it waits for the previous join's disconnect |
+| A changing command (`ADD` …) | ≤ 120 ms + the flash write (a few ms; 19–31 ms measured with a sector erase) | it waits for an NMEA pair first (§5, *Flash writes*) |
+| A `UDATA` sector chunk (§7) | ≤ 100 ms + 19–31 ms measured | as above |
+| The first request after ≥ 90 s without one (auto mode, §1.1) | the reply comes within ~0.3 s | the pin switch |
+| The Wi-Fi setup portal | answers `ER PORTAL`, with gaps while the portal scans (not measured) | WiFiManager's blocking scan |
+
+What a client does:
+- **No reply is "busy", not "gone", for 15 s.** It re-sends as §3 says; after 3 tries it may send the request again
+  (a new id) if the command is safe to run twice (`HELLO`, `STATUS`, `DIAG`, `TIME`, `NET`, `SCANR`, `SYNC`, `SCAN`,
+  `UINFO`, `UBEGIN`), and only after **15 s without any reply** in a row does it report that the ESP32 doesn't answer
+  (and show the wiring checklist). In particular after `SYNC`, after `ADD` to an empty list, and in the first ~15 s
+  after the ESP32 was powered.
+- A changing command whose tries all went unanswered may still have run (late, from the buffer; its own re-sends
+  then hit the repeat cache, §3 step 8): read the list again before sending it again. A repeat is harmless anyway:
+  `ADD` says `SAME`, and `FORGET`/`UP`/`DOWN` carry slot and SSID, so a stale one gets `ER NOSUCH`.
+- **Ignore late replies** to earlier ids (§3: a reply whose id isn't the request's is not its answer), and lines
+  that don't parse: after a silence, the late replies of up to 3 tries can arrive back to back, more than a
+  monochrome radio's 32-byte ring holds, and its next reply may arrive damaged (a re-send follows).
+- `tools/lua_link.py` does this in `sync`, `scan`, `test` and `update`; its one-shot commands (`hello`, `status`, …)
+  give up after the 3 tries with a hint to try again. 🟡 The radio tool only partly: its *Test* page waits 15 s, but
+  the Status page shows *No answer* (and opens *What to check* once) at the first request that gets no reply after 3
+  tries, e.g. right after *Sync now*.
 
 ## 6. The radio tool
 
