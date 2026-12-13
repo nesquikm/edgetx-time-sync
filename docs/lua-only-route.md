@@ -1,0 +1,98 @@
+# The LUA-only route
+
+<!-- PENDING: LUA-only route (background Lua script) -->
+For radios that have an AUX port but **no GPS mode**: every monochrome radio with an AUX port, and the colour GX10,
+T15 H7, V12, V15 and X12S (through AUX1). Which radios: [radios.md](radios.md). It also works on the radios that do
+have GPS mode, but there the [GPS port route](../README.md#the-routes) is simpler.
+
+> ⚠️ **Designed, simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build sets the clock this way on
+> an X10 and a Boxer target (simulated). The background script is new and its file name may still change.
+
+## How it works
+
+A small background Lua script runs on the radio as a *Global Function*. About every 65 s it asks the ESP32 for the
+time over the port in **LUA** mode. It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
+*Adjust RTC* is on, EdgeTX sets its clock from that sensor, exactly as it does from a GPS or a CRSF module.
+
+The path in EdgeTX 2.12.6 (✅ source, `radio/src/`):
+- `setTelemetryValue()` from Lua keeps the unit it is given, up to `UNIT_TEXT` (`lua/api_general.cpp:2071-2105`);
+  `UNIT_DATETIME` is below it (`dataconstants.h:339`);
+- a `UNIT_DATETIME` value calls `rtcAdjust()` when the radio has a real-time clock and *Adjust RTC* is on
+  (`telemetry/telemetry_sensors.cpp:139-158`);
+- `rtcAdjust()` corrects the clock (`rtc.cpp:450-494`).
+
+No receiver and no telemetry link are needed: nothing in that path checks for one.
+
+The same code exists at v2.11.9 (`lua/api_general.cpp:1999-2019`, `telemetry/telemetry_sensors.cpp:139-152`
+@v2.11.9, checked 2026-12-13), so the route may also work on EdgeTX 2.11 radios. ❓ Untested.
+
+## What you need
+
+- A radio with an AUX port, a real-time clock and EdgeTX 2.12 ([radios.md](radios.md)). Every target has the clock
+  except the iFlight Commando 8 (`targets/taranis/CMakeLists.txt:379` ✅).
+- The ESP32 wired to that port with the [one-connector wiring](install.md#3-the-wiring): GND, power, and both signal
+  wires. This route needs both directions.
+- An NMEA build of the firmware (`xiao_esp32c3` or `supermini_esp32c3`, [firmware.md](firmware.md)). The CRSF builds
+  have no Lua link.
+- The script on the SD card ([radio-tools.md](radio-tools.md#install-the-scripts)).
+
+## Setup
+
+Once for the radio:
+1. **SYS → Hardware** (the hardware page of the radio setup): set the AUX port to **`LUA`**.
+2. **Adjust RTC: ON** (SYS → Radio Settings → GPS on colour radios; the radio setup page on monochrome radios). It is
+   **off by default** (`edgetx.cpp:330` ✅), and no Lua call can switch it on. Set your **Time zone** there too: the
+   ESP32 sends UTC and the radio adds the offset (`rtc.cpp:474` ✅).
+3. Add a **Global Function** (SYS → Global Functions): switch **ON**, action **Lua Script**, file
+   `<script>` (from `/SCRIPTS/FUNCTIONS/`). The script runs whatever the *repeat* setting (it has both `run` and
+   `background`, `lua/interface.cpp:1144-1153` ✅).
+
+Once for **each model** (sensors are stored per model ✅):
+4. Make sure the model does not disable Global Functions (it can override them, `edgetx.cpp:2024-2026` ✅).
+5. Create the **Date** sensor. Either:
+   - with the script running and the ESP32 synced, open the model's telemetry page, press **Discover new sensors**,
+     wait until a sensor appears, then **Stop**. EdgeTX creates a sensor from Lua only while discovery runs
+     (`telemetry/telemetry_sensors.cpp:527` ✅); the first value is dropped, the next one counts; or
+   - add it by hand: *Add new sensor*, type **Custom**, with the ID and instance that the script uses (see the
+     comment at the top of `<script>`). A sensor added by hand works even with the unit left at *Raw*, because EdgeTX
+     looks at the unit the script passes, not the stored one (✅ simulated).
+
+## When the clock gets corrected
+
+EdgeTX's `rtcAdjust()` decides, not the script (`rtc.cpp:450-494` ✅):
+- **Only when the clock is more than 20 s off.** A drift of 20 s or less is never corrected. After a correction the
+  error is the link's delay plus up to a second of truncation.
+- **At most once a minute.** Each evaluated push uses up the 60 s window, even one that changes nothing.
+- **Never in the first 60 s after the radio powers on.** The window starts closed at boot.
+- **Not at 00:00 or 23:59 UTC.** Those minutes are skipped.
+- Every time source shares the same window (GPS, CRSF, this script).
+
+So after power-on the clock can take **a few minutes**: the first 60 s are dead; the ESP32 needs Wi-Fi and NTP
+first (normally seconds, at worst about 3 minutes); and the script asks only about every 65 s. On a radio without an
+RTC backup cell the clock is lost at every power-off, and this happens at every power-on.
+
+## Limits
+
+- **It pauses while any Lua tool is open.** A monochrome tool runs alone (`lua/interface.cpp:1031-1034` ✅); a colour
+  tool pauses the other scripts (`gui/colorlcd/standalone_lua.cpp:169-170` ✅). It resumes when the tool closes.
+- **Each model needs the sensor.** A new model without it gets no clock updates until you add it.
+- **Sensor slots:** if a model's sensor list is full, discovery stops and, on monochrome radios, EdgeTX shows a
+  "telemetry full" message (`telemetry/telemetry_sensors.cpp:606-610` ✅). Delete an unused sensor.
+- **Global Functions disabled** for a model, or the function's switch off: no updates in that model.
+- **One port in LUA mode.** The radio tool uses the same port and the same ESP32, so they share it; the script
+  pauses while the tool is open anyway.
+- Monochrome radios read the port through a 32-byte buffer. The time request is designed to fit
+  ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)).
+
+## For script authors
+
+The *Date* sensor takes two values on the **same** sensor, date first, then time (`telemetry_sensors.cpp:139-149` ✅):
+- date: `(yy << 24) | (mm << 16) | (dd << 8) | 0xFF`, with `yy` = year − 2000;
+- time: `(hh << 24) | (mi << 16) | (ss << 8)`, low byte zero.
+
+Build them with **integer operators only**. EdgeTX's Lua uses 32-bit floats, and it floors floats silently instead
+of rejecting them: `26*2^24 + ...` turns the date 2026-12-13 into the time 26:12:14 (✅ checked with EdgeTX's own
+Lua core). Pass `UNIT_DATETIME` every time: without a unit the clock is never touched. Do not rely on
+`setTelemetryValue`'s return value: it is `true` only when a sensor was just created. Protocol: [lua-link.md](lua-link.md).
+
+On EdgeTX 3.0 (main), `model.setSensor()` can create the sensor without discovery (main `lua/api_model.cpp:1912`).

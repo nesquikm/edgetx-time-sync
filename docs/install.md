@@ -1,0 +1,120 @@
+# Installing it in a radio
+
+The general steps, for any radio. A complete worked example: [TX16S MK3](install-tx16s-mk3.md). What your radio
+offers: [radios.md](radios.md). Why the wiring is what it is: [electrical.md](electrical.md).
+
+> ⚠️ **Untested on a radio.** Measure before you plug anything in. Opening a radio may affect its warranty. You do
+> this at your own risk.
+>
+> **Safety.** Take the **battery out** before opening the radio, and keep it out while soldering. Work on an ESD mat
+> or touch grounded metal first. LiPo/Li-ion packs can burn: never let a loose wire touch battery leads.
+
+## 1. Choose the route and the port
+
+Look up your radio in [radios.md](radios.md):
+- **GPS mode offered** (11 radios): use an AUX port in **GPS** mode. Recommended: nothing to set up per model.
+- **AUX port, no GPS mode:** the [LUA-only route](lua-only-route.md).
+- **No usable AUX port:** the [CRSF bay route](crsf-bay.md) (EdgeTX 2.12.1 or later).
+
+Then note what the port offers for power: switched 5 V, always-on 5 V, 3.3 V only, or nothing
+([electrical.md §1.4](electrical.md#14-where-the-esp32-gets-its-power)).
+
+## 2. Bench test
+
+Flash the ESP32, set up Wi-Fi, and test it on USB **only**, with a 3.3 V USB-UART adapter or a Flipper Zero in the
+radio's place ([bench-test.md](bench-test.md)). XIAO: attach its U.FL antenna before the first USB power-up,
+flashing included.
+
+## 3. The wiring
+
+<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
+![One connector to an AUX port](wiring-one-connector.svg)
+
+```
+ Radio AUX port                              ESP32-C3 (XIAO or SuperMini)
+ (pin order: see your radio's page, then MEASURE)
+
+   GND   ──────────────────────────────────  GND
+   5V    ──────────────────────────────────  5V     only a 4.75–5.25 V pin; otherwise a separate supply
+   RX    ◄──────────────────────[ 1 kΩ ]───  GPIO6   (XIAO D4, SuperMini 6)
+   TX    ──────[ 1 kΩ ]──────(|◄)──────────►  GPIO20  (XIAO D7, SuperMini 20)
+                         (|◄) = small-signal Schottky, band towards the radio,
+                         only if the ESP32 can be unpowered while the radio is on
+```
+
+- **Two 1 kΩ resistors**, one in each signal wire, at the ESP32 end under heat-shrink
+  ([why](electrical.md#12-why-each-signal-wire-has-a-resistor)).
+- **The diode** (BAT43, BAT85, 1N5711 or a plain BAT54) only if the ESP32's supply can be off while the radio is on,
+  e.g. a switched port whose *Port power* you turn off ([why](electrical.md#13-when-the-radio-tx-line-needs-a-schottky-diode)).
+- **Power:** from the port's 5 V pin only if it reads 4.75–5.25 V. A 3.3 V pad or no power pin: a separate 5 V supply
+  that is off whenever the radio is off. A pack voltage: a buck converter
+  ([electrical.md §1.4](electrical.md#14-where-the-esp32-gets-its-power)). Take 5 V from exactly one connector.
+
+<!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
+These four wires serve every port mode: **GPS** (the ESP32 sends NMEA on GPIO6 until the radio's Lua script talks to
+it) and **LUA** (the radio tool and the LUA-only route). GPIO21 also carries NMEA, for an
+[install with two connectors](install-tx16s-mk3.md#alternative-two-connectors).
+
+## 4. Get to the port, and measure
+
+1. **Open the radio** if the port is inside. Lift covers slowly: an internal RF module and its antenna coax may be
+   attached to them. Rest the cover beside the radio.
+2. **Measure and map every pin** before anything touches the ESP32
+   ([procedure](electrical.md#2-measure-before-you-plug-in)): GND by continuity with the battery out; the power pin
+   with the port in GPS (or LUA) mode and *Port power* ON; TX and RX with a 10 kΩ test. Check that the power pin is
+   off with the radio off, and off while it charges. Write down the colour of each wire.
+3. **Stop** if the power pin reads outside 4.75–5.25 V and you planned to use it, or if a signal pin idles above
+   3.3 V.
+
+## 5. Solder
+
+Battery out, cable unplugged from the radio:
+- use the cable's own thin wires (typically 28 AWG) or 26–30 AWG silicone wire, short but with slack to reach the
+  mounting spot;
+- iron around 330–350 °C with leaded solder (a bit hotter for lead-free); pre-tin the pads and the wire ends, then
+  join them in one quick touch;
+- each resistor at the ESP32 end: one lead cut short and soldered straight to the pad, the wire to its other lead;
+  heat-shrink over the whole part and both joints;
+- the diode, if fitted: anode lead cut short at the GPIO20 pad, the 1 kΩ between its cathode (band) and the radio's
+  TX wire. **Test it before the heat-shrink goes on**
+  ([electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed));
+- unused wires (an extra CS pin, an unused 5V): cut short and insulated, never connected;
+- check with the meter: no short between 5V and GND, and each cable pin reaches the right pad.
+
+## 6. First power-up
+
+Case still open. With the radio **off**, plug in the cable and lay the ESP32 on an insulating surface. Power the radio
+on, set the port's mode, switch its *Port power* ON if it has one, and watch: the SuperMini's LED flickers, then
+blinks fast; nothing gets warm. While Wi-Fi is on, the ESP32's 5V should stay at about **4.5 V or more** (measure at
+the wire side of the joint, never with a bare probe on the pad). If the ESP32's supply can be off while the radio is
+on, check the back-feed once ([electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed)).
+Anything odd: power off and investigate.
+
+## 7. Mount
+
+- **Kapton tape** on the board's underside and over exposed pads. XIAO: cover its **BAT+/BAT− pads**: they are live
+  whenever the board is powered, and a battery must never be connected there
+  ([electrical.md §1.5](electrical.md#15-the-esp32-boards-power-path-regulator-current)).
+- **Double-sided foam tape** to hold it.
+- The **antenna end** away from the internal RF module, its coax, metal gimbal frames and the battery.
+- **Strain relief**, so the connector carries no load; no wire across a gimbal's travel or under a screw post.
+- Close the radio (battery out) without force.
+
+## 8. Radio settings
+
+**Both routes:** **SYS → Radio Settings → GPS** (colour radios; on monochrome radios the *Adjust RTC* item is in the
+radio setup page, `gui/128x64/radio_setup.cpp:704-705` @v2.12.6 ✅):
+- **Time zone**: your offset from UTC. The ESP32 always sends UTC. EdgeTX has no automatic daylight-saving
+  switching, so change it yourself twice a year if your region uses DST.
+- **Adjust RTC: ON**. It is off by default (`edgetx.cpp:330` @v2.12.6 ✅).
+
+**GPS port route:** **SYS → Hardware**, *Serial port* section: the port = **`GPS`**, and its **Port power ON** if it
+has that toggle. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s).
+
+**LUA-only route:** the port = **`LUA`**, then follow [lua-only-route.md](lua-only-route.md).
+
+**The radio tool:** set the port to **`LUA`** while you use it ([radio-tools.md](radio-tools.md)). Only one port can
+be in GPS mode, and only one in LUA mode.
+
+To test: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2–3 minutes. Or use the tool's
+*Test*.

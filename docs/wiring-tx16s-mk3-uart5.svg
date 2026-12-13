@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="540" viewBox="0 0 940 540" font-family="Helvetica, Arial, sans-serif" font-size="14">
+  <title>edgetx-time-sync wiring: ESP32-C3 to the TX16S MK3 UART5 (AUX1) header, one connector</title>
+  <!-- PENDING: firmware auto mode (NMEA on GPIO6 until a Lua-link request arrives) -->
+  <rect x="0" y="0" width="940" height="540" fill="#ffffff"/>
+  <text x="470" y="34" text-anchor="middle" font-size="20" font-weight="bold">ESP32-C3 → TX16S MK3 UART5 / AUX1 header (one connector)</text>
+  <text x="470" y="56" text-anchor="middle" font-size="13" fill="#a00">Silkscreen order on a reported board: GND, 5V, RX, TX. MEASURE YOURS FIRST (docs/electrical.md §2)</text>
+  <rect x="40" y="90" width="260" height="320" rx="8" fill="#eef5ee" stroke="#2d6a2d" stroke-width="2"/>
+  <text x="170" y="114" text-anchor="middle" font-weight="bold">TX16S MK3 mainboard</text>
+  <text x="170" y="132" text-anchor="middle" font-size="11">UART5 / AUX1 header</text>
+  <text x="170" y="147" text-anchor="middle" font-size="11">JST-GH 4-pin, 1.25 mm</text>
+  <circle cx="284" cy="170" r="6" fill="#000"/><text x="54" y="175" font-size="13">GND</text>
+  <circle cx="284" cy="230" r="6" fill="#c00"/><text x="54" y="235" font-size="13">5V  (switched: Port power)</text>
+  <circle cx="284" cy="290" r="6" fill="#06c"/><text x="54" y="295" font-size="13">RX  (PB5)</text>
+  <circle cx="284" cy="350" r="6" fill="#c60"/><text x="54" y="355" font-size="13">TX  (PB6)</text>
+  <rect x="650" y="90" width="250" height="340" rx="8" fill="#eef2fa" stroke="#24508f" stroke-width="2"/>
+  <text x="775" y="114" text-anchor="middle" font-weight="bold">ESP32-C3 board</text>
+  <text x="775" y="132" text-anchor="middle" font-size="11">Seeed XIAO ESP32C3 / C3 SuperMini</text>
+  <circle cx="666" cy="170" r="6" fill="#000"/><text x="680" y="175" font-size="13">GND</text>
+  <circle cx="666" cy="230" r="6" fill="#c00"/><text x="680" y="235" font-size="13">5V (= USB VBUS!)</text>
+  <circle cx="666" cy="290" r="6" fill="#06c"/><text x="680" y="295" font-size="13">GPIO6 (TX, XIAO D4)</text>
+  <circle cx="666" cy="350" r="6" fill="#c60"/><text x="680" y="355" font-size="13">GPIO20 (RX, XIAO D7)</text>
+  <text x="775" y="416" text-anchor="middle" font-size="11" fill="#555">3.3 V logic, not 5 V tolerant</text>
+  <line x1="290" y1="170" x2="660" y2="170" stroke="#000" stroke-width="3"/>
+  <line x1="290" y1="230" x2="660" y2="230" stroke="#c00" stroke-width="3"/>
+  <line x1="290" y1="290" x2="660" y2="290" stroke="#06c" stroke-width="3"/>
+  <rect x="576" y="281" width="48" height="18" fill="#fff" stroke="#06c" stroke-width="2"/><text x="600" y="295" text-anchor="middle" font-size="11">1 kΩ</text>
+  <polygon points="330,284 330,296 320,290" fill="#06c"/>
+  <line x1="290" y1="350" x2="660" y2="350" stroke="#c60" stroke-width="3"/>
+  <rect x="576" y="341" width="48" height="18" fill="#fff" stroke="#c60" stroke-width="2"/><text x="600" y="355" text-anchor="middle" font-size="11">1 kΩ</text>
+  <polygon points="360,344 360,356 370,350" fill="#c60"/>
+  <text x="40" y="444" font-size="12">AUX1 = GPS normally; switch it to LUA to use the radio tool. No diode, provided that: AUX1 Port power stays ON,</text>
+  <text x="40" y="461" font-size="12">the portal is opened with the tool's Portal button (not the power-toggle trick), and the ESP32 is unplugged</text>
+  <text x="40" y="478" font-size="12">from the radio before USB is connected. Otherwise fit a small-signal Schottky in the TX wire (docs/electrical.md §3.4).</text>
+  <text x="40" y="495" font-size="12">Both 1 kΩ resistors sit at the ESP32 end, under heat-shrink.</text>
+</svg>
