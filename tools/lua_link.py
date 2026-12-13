@@ -40,10 +40,10 @@ STATUS only.
 
 `update FILE` installs a new firmware over the link (docs/lua-link.md, section 7).
 FILE is the app image firmware-<env>.bin that CI and tools/merge_bin.sh publish,
-never merged-*.bin (that one starts with the bootloader: flash it over USB). The
-file is checked first (ESP32-C3 app image, TimeSync descriptor, board and variant
-equal to the running firmware's, size, its appended SHA-256): nothing is sent if
-it doesn't fit. It asks before installing (add --yes to skip that). The transfer
+never merged-*.bin (that one starts with the bootloader: flash it over USB) nor
+update-*.bin (otadata + app: flash it over USB at 0xe000). The file is checked
+first (ESP32-C3 app image, TimeSync descriptor, board and variant equal to the
+running firmware's, size, its appended SHA-256): nothing is sent if it doesn't fit. It asks before installing (add --yes to skip that). The transfer
 takes about 3 minutes at 115200 baud over a USB-UART adapter, about the same over the
 Flipper's bridge; progress goes to stderr. Ctrl-C before the end cancels (the
 running firmware is untouched). Afterwards the ESP32 restarts and the new firmware
@@ -471,6 +471,7 @@ DESC_LEN = 64
 APP_DESC_MAGIC = 0xABCD5432
 CHIP_ESP32C3 = 0x0005
 MERGED_APP_OFFSET = 0x10000   # where merged-*.bin carries the app (after the bootloader)
+UPDATE_APP_OFFSET = 0x2000    # where update-*.bin carries the app (after boot_app0, the otadata)
 
 IMAGE_TEXT = {
     "SMALL": "too small for a firmware image (%d bytes at least)" % MIN_IMAGE,
@@ -483,6 +484,8 @@ IMAGE_TEXT = {
             "link updates)",
     "MERGED": "this is a merged-*.bin (bootloader + partitions + app, for flashing over USB): use "
               "firmware-<env>.bin",
+    "UPDATEBIN": "this is an update-*.bin (otadata + app, for flashing over USB at 0xe000): use "
+                 "firmware-<env>.bin",
     "HASH": "damaged: its SHA-256 doesn't match the digest at its end",
 }
 
@@ -538,7 +541,7 @@ def parse_descriptor(d):
 def check_image(data):
     """A whole image file (bytes) -> {board, variant, version, size, sha256 (64 uppercase hex)}.
 
-    Checks the head as the ESP32 will, recognises a merged-*.bin, and recomputes the appended
+    Checks the head as the ESP32 will, recognises a merged-*.bin or update-*.bin, and recomputes the appended
     SHA-256 (of every byte but the last 32), so a damaged file is refused before anything is sent.
     """
     if len(data) < MIN_IMAGE:
@@ -546,9 +549,10 @@ def check_image(data):
     try:
         info = check_head(data[:HEAD_LEN])
     except ImageError:
-        app = data[MERGED_APP_OFFSET:MERGED_APP_OFFSET + HEAD_LEN]
-        if len(app) == HEAD_LEN and app[0] == 0xE9 and _u32(app, 32) == APP_DESC_MAGIC:
-            raise ImageError("MERGED")
+        for offset, code in ((MERGED_APP_OFFSET, "MERGED"), (UPDATE_APP_OFFSET, "UPDATEBIN")):
+            app = data[offset:offset + HEAD_LEN]
+            if len(app) == HEAD_LEN and app[0] == 0xE9 and _u32(app, 32) == APP_DESC_MAGIC:
+                raise ImageError(code)
         raise
     digest = data[-32:]
     if hashlib.sha256(data[:-32]).digest() != digest:
@@ -1555,7 +1559,7 @@ def build_parser():
     p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
     p.add_argument("--yes", action="store_true", help="required")
     p = sub.add_parser("update", help="install a new firmware over the link (firmware-<env>.bin, never "
-                                      "merged-*.bin; about 3 min at 115200)")
+                                      "merged-*.bin or update-*.bin; about 3 min at 115200)")
     p.add_argument("file", help="the app image: firmware-<env>.bin from CI or tools/merge_bin.sh")
     p.add_argument("--yes", action="store_true", help="don't ask before installing")
     p = sub.add_parser("raw", help="send one request, print the reply and its decode (not ADD/PPWSET with a "

@@ -398,7 +398,8 @@ hardware.
 ### 7.1 The image
 
 The file is the **app image** `firmware-<env>.bin` that CI and `tools/merge_bin.sh` publish (not `merged-*.bin`,
-which starts with the bootloader). The ESP32 checks its first **352 bytes** before it writes anything to flash:
+which starts with the bootloader, nor `update-*.bin`, which starts with the otadata: both are for USB; both clients
+refuse them by name). The ESP32 checks its first **352 bytes** before it writes anything to flash:
 
 | Offset | Bytes | Must be |
 |---|---|---|

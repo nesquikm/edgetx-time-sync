@@ -184,6 +184,9 @@ do
     [P .. "firmware-xiao_esp32c3.bin"] = good,
     [P .. "B-UPPER.BIN"] = make_image({ version = "2.0.1" }),
     [P .. "merged-xiao_esp32c3.bin"] = make_image({ patch = { [24] = le32(0x3FCD5820) } }),
+    -- boot_app0 (otadata: one entry, sequence 1 and its CRC; 0xFF elsewhere), then the app at 0x2000
+    [P .. "update-xiao_esp32c3.bin"] = "\1\0\0\0" .. string.rep("\255", 24) .. "\x9A\x98\x43\x47" ..
+      string.rep("\255", 0x1000 - 32) .. "\0\0\0\0" .. string.rep("\255", 0x1000 - 4) .. good,
     [P .. "firmware-supermini_esp32c3.bin"] = make_image({ board = "SUPERMINI" }),
     [P .. "firmware-xiao_esp32c3_crsf.bin"] = make_image({ variant = "CRSF" }),
     [P .. "tiny.bin"] = string.rep("\xE9", 100),
@@ -195,11 +198,12 @@ do
   }
   local F = new_fs(files)
   local list, found = U.list(F.fs, INFO)
-  eq(found, 6, "list: 6 .bin files (case-insensitive; no ._ files, no '.bin', no .binx)")
+  eq(found, 7, "list: 7 .bin files (case-insensitive; no ._ files, no '.bin', no .binx)")
   local names = {}
   for i, v in ipairs(list) do names[i] = v.name end
   eq(table.concat(names, ","), "B-UPPER.BIN,firmware-supermini_esp32c3.bin,firmware-xiao_esp32c3.bin," ..
-    "firmware-xiao_esp32c3_crsf.bin,merged-xiao_esp32c3.bin,tiny.bin", "list: sorted by name")
+    "firmware-xiao_esp32c3_crsf.bin,merged-xiao_esp32c3.bin,tiny.bin,update-xiao_esp32c3.bin",
+    "list: sorted by name")
   local by = {}
   for _, v in ipairs(list) do by[v.name] = v end
   check(by["firmware-xiao_esp32c3.bin"].ok and by["firmware-xiao_esp32c3.bin"].version == "2.0.0", "list: good one ok")
@@ -208,12 +212,14 @@ do
   eq(by["firmware-xiao_esp32c3.bin"].path, P .. "firmware-xiao_esp32c3.bin", "list: path")
   check(by["B-UPPER.BIN"].ok, "list: upper-case .BIN ok")
   check(has(by["merged-xiao_esp32c3.bin"].why, "merged-*.bin starts with the bootloader"), "list: merged explained")
+  eq(by["update-xiao_esp32c3.bin"].why, U.UPDATEBIN, "list: update-*.bin explained")
+  check(has(U.UPDATEBIN, "0xe000") and has(U.UPDATEBIN, "firmware-<env>.bin"), "update-*.bin: points to firmware-<env>.bin")
   eq(by["firmware-supermini_esp32c3.bin"].why, "for SUPERMINI, this ESP32 is a XIAO", "list: board")
   check(has(by["firmware-xiao_esp32c3_crsf.bin"].why, "CRSF build"), "list: CRSF")
   eq(by["tiny.bin"].why, "too small (100 bytes)", "list: too small (not even opened)")
   eq(F.open_handles, 0, "list: every file closed")
   eq(F.max_read, 352, "list: reads at most 352 bytes at once")
-  eq(F.bytes_read, 5 * (352 + 32), "list: only head and tail read")
+  eq(F.bytes_read, 6 * (352 + 32), "list: only head and tail read")
   eq(#F.errors, 0, "list: io used as EdgeTX allows")
   -- the folder missing: dir() returns nothing
   local list2, found2 = U.list(new_fs({}, true).fs, INFO)

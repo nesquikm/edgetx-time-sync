@@ -99,12 +99,16 @@ function M.parse_desc(d)
 end
 
 M.MERGED = "not a TimeSync app image (merged-*.bin starts with the bootloader: use firmware-<env>.bin)"
+M.UPDATEBIN = "not a TimeSync app image (update-*.bin is for USB at 0xe000: use firmware-<env>.bin)"
+-- update-*.bin starts with boot_app0.bin (the otadata): this entry (sequence 1, its CRC), then 0xFF
+local OTADATA_APP0 = "\1\0\0\0" .. string.rep("\255", 24) .. "\x9A\x98\x43\x47"
 
 -- Checks the first 352 bytes and the size against the running firmware (a UINFO reply:
 -- board, variant, max). Returns {ok=true, board=, variant=, version=} or {ok=false, why=}.
 function M.check_head(head, size, info)
   local function bad(why) return { ok = false, why = why } end
   if size < M.MIN_SIZE or #head < M.HEAD then return bad("too small (" .. size .. " bytes)") end
+  if sub(head, 1, 32) == OTADATA_APP0 then return bad(M.UPDATEBIN) end
   if byte(head, 1) ~= 0xE9 then return bad("not an ESP32 firmware image") end
   local segs = byte(head, 2)
   if segs < 1 or segs > 16 then return bad("not an ESP32 firmware image (segment count)") end

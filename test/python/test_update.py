@@ -471,6 +471,26 @@ class ImageCheck(unittest.TestCase):
         self.assertEqual(self.reason(bytes(boot) + b"\xff" * (0x10000 - len(boot)) + make_image()[:351]),
                          "SEGMENT")
 
+    def test_update_bin(self):
+        # update-*.bin: boot_app0 (the otadata: one entry selecting app0, then 0xFF) at 0, the app at
+        # 0x2000; flashed over USB at 0xe000. Refused with a pointer to firmware-<env>.bin.
+        otadata = bytearray(b"\xff" * 0x2000)
+        otadata[0:4] = (1).to_bytes(4, "little")
+        otadata[28:32] = bytes.fromhex("9a984347")
+        otadata[0x1000:0x1004] = b"\0\0\0\0"
+        upd = bytes(otadata) + make_image()
+        self.assertEqual(self.reason(upd), "UPDATEBIN")
+        self.assertIn("firmware-<env>.bin", str(ll.ImageError("UPDATEBIN")))
+        self.assertIn("0xe000", str(ll.ImageError("UPDATEBIN")))
+        # a broken app at 0x2000: the plain reason
+        bad = bytearray(upd)
+        bad[0x2000 + 32] ^= 1
+        self.assertEqual(self.reason(bytes(bad)), "MAGIC")
+        r = Run(self, upd, "--yes")
+        self.assertEqual(r.rc, 1)
+        self.assertIn("this is an update-*.bin", r.out)
+        self.assertEqual(r.port.written, [])                  # refused before a byte was sent
+
     def test_head_alone(self):
         self.assertEqual(ll.check_head(make_image()[:352])["board"], "XIAO")
         with self.assertRaises(ll.ImageError) as cm:
@@ -1305,7 +1325,8 @@ class Update(unittest.TestCase):
     def test_help_mentions_update(self):
         text = ll.build_parser().format_help()
         self.assertIn("update", text)
-        self.assertIn("never merged-*.bin", text)
+        self.assertIn("never merged-*.bin or update-*.bin", " ".join(text.split()))
+        self.assertIn("update-*.bin (otadata + app: flash it over USB at 0xe000)", " ".join(ll.__doc__.split()))
 
 
 if __name__ == "__main__":
