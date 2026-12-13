@@ -258,7 +258,8 @@ end
 
 -- yml: read_settings() result or nil; lua_port: serialGetLuaPort or nil.
 -- -> { gps = "AUX1" | "AUX2" | nil, lua = "AUX1" | "AUX2" | "USB-VCP" | nil,
---      live = true when lua came from serialGetLuaPort, known = radio.yml was read }
+--      live = true when lua came from serialGetLuaPort, known = radio.yml was read,
+--      stale = radio.yml still has the live LUA port in GPS mode }
 function M.roles(yml, lua_port)
   local r = { known = (yml and yml.ok) and true or false }
   for _, k in ipairs({ "AUX1", "AUX2" }) do
@@ -272,6 +273,13 @@ function M.roles(yml, lua_port)
     r.live = true
     r.lua = nil
     if nr ~= nil then r.lua = PORT_NAMES[nr] or tostring(name or nr) end
+    -- The live LUA port can't be the GPS port too (one mode per port): radio.yml lags a change
+    -- just made (written up to 15 s later, storage/storage.h:28-29 WRITE_DELAY_10MS). Then only
+    -- the other AUX port can be GPS.
+    if r.gps and r.gps == r.lua then
+      local o = OTHER[r.gps]
+      r.gps, r.stale = (mode_of(yml, o) == "GPS") and o or nil, true
+    end
   end
   return r
 end
@@ -723,6 +731,7 @@ function M.howto(info)
   -- 2. the GPS port, its power
   why = nil
   if p.gps_ok then mark = "ok"
+  elseif r.stale then mark, why = "unknown", "not saved yet (still " .. modes(yml) .. "): reopen soon"
   elseif have then mark, why = "bad", "no port is set to GPS (" .. modes(yml) .. ")"
   else mark, why = "unknown", CANT end
   line("2. " .. (p.gps or "The NMEA wire's AUX port") .. " = GPS: the ESP32 sends the time there.", mark)
@@ -764,6 +773,7 @@ function M.howto(info)
     line("EdgeTX 2.12 can't tell a script which port is in LUA mode; these marks")
     line("come from the saved settings (" .. M.YML .. ").")
   end
+  line("EdgeTX saves a changed setting up to 15 s later: then reopen this page.")
   if not have then line("Can't read " .. M.YML .. ": " .. tostring(yml and yml.why or "not read") .. ".") end
   return out
 end

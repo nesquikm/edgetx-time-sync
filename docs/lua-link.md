@@ -378,7 +378,8 @@ names the real ports; it assumes neither AUX1 nor AUX2. Screens:
   in LUA mode (`serialGetLuaPort()`; EdgeTX 2.12 can't tell a script that), and the GPS port's power (the ESP32 is
   assumed to take its power there) live from `serialGetPower` where it exists. Radios without a switchable AUX 5 V,
   and the simulator, have no `serialGetPower`: the mark then says "not switchable: check your wiring" (unless the
-  saved setting says ON), never "OFF".
+  saved setting says ON), never "OFF". EdgeTX writes a changed setting to `radio.yml` up to 15 s later, so after
+  changing a port, reopen the page; where the live LUA port clashes with the file, the GPS mark says so.
 - **Networks**: the priority list; `secrets.h` entries greyed (read-only); portal entries with *Up*, *Down*,
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).

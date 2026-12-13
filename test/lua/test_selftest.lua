@@ -896,7 +896,15 @@ do -- port roles and the plan (what to recommend from them)
   eq(roles({ { "AUX2", "GPS", 1 } }), "AUX2/nil", "roles: GPS only")
   eq(roles({ { "AUX1", "LUA", 0 } }), "nil/AUX1", "roles: LUA only")
   eq(roles({ { "AUX1", "GPS", 1 }, { "VCP", "LUA", 0 } }), "AUX1/USB-VCP", "roles: LUA on the USB-VCP")
-  eq(roles(STD_PORTS, function() return 0, "AUX1" end), "AUX1/AUX1", "roles: serialGetLuaPort wins over the file")
+  -- serialGetLuaPort wins over the file, and the live LUA port is never the GPS port too: radio.yml
+  -- lags a change by up to 15 s (here it still says GPS on AUX1, LUA on AUX2)
+  eq(roles(STD_PORTS, function() return 0, "AUX1" end), "nil/AUX1", "roles: serialGetLuaPort wins over a stale file")
+  check(ST.roles(read(yml({ tz = 1, ports = STD_PORTS })), function() return 0, "AUX1" end).stale and
+    not ST.roles(read(yml({ tz = 1, ports = STD_PORTS })), function() return 1, "AUX2" end).stale, "roles: stale only on a clash")
+  eq(roles({ { "AUX1", "GPS", 1 }, { "AUX2", "GPS", 1 } }, function() return 0, "AUX1" end), "AUX2/AUX1",
+    "roles: live LUA on AUX1: GPS only on the other port")
+  eq(roles({ { "AUX1", "LUA", 0 }, { "AUX2", "GPS", 1 } }, function() return 1, "AUX2" end), "nil/AUX2",
+    "roles: live LUA on AUX2, the file still says GPS there")
   eq(roles(STD_PORTS, function() return nil end), "AUX1/nil", "roles: serialGetLuaPort nil: no LUA port")
   eq(roles(STD_PORTS, function() return 2 end), "AUX1/USB-VCP", "roles: serialGetLuaPort 2 without a name")
   local r = ST.roles(nil)
@@ -1005,6 +1013,13 @@ do
   check(has(s, "no port is in LUA mode"), "howto 3.0: no LUA port said")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 1, "AUX2" end }))
   eq(m[1], "ok", "howto 3.0: LUA on AUX2")
+  -- the file lags a swap just made: AUX1 is LUA now (live), the file still says AUX1 = GPS
+  m, s = marks(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }))
+  check(m[1] == "ok" and m[2] == "unknown" and has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and
+    has(s, "2. AUX2 = GPS") and has(s, "not saved yet (still AUX1: GPS, AUX2: LUA): reopen soon"),
+    "howto 3.0: live LUA on AUX1 is not also called the GPS port; the file's lag said")
+  check(has(s, "EdgeTX saves a changed setting up to 15 s later: then reopen this page."), "howto: the save delay said")
+  short_lines(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }), "stale file")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 2 end }))
   check(m[1] == "bad" and has(s, "LUA is on USB-VCP: the ESP32's link needs an AUX port"), "howto 3.0: LUA on USB-VCP (no name)")
   check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto 3.0: LUA on the VCP: the free AUX port asked")
