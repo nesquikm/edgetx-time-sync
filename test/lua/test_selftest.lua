@@ -928,6 +928,8 @@ end
 local function short_lines(list, what)
   for _, l in ipairs(list) do
     check(#l.text <= 74, "howto " .. what .. ": short line (" .. #l.text .. "): " .. l.text)
+    -- an unknown port's stand-in at the start of a line is capitalised ("The LUA port's ...")
+    check(not string.find(l.text, "^ ? ? ?the %u+ port"), "howto " .. what .. ": a capital at the line start: " .. l.text)
   end
 end
 

@@ -349,9 +349,11 @@ replay cache.
 `radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* as
 **TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), any colour screen: the layout follows
 `LCD_W` (800×480, 480×272, 480×320, 320×480 and 320×240 are tested; narrow screens wrap rows and stack fields). On a
-B&W radio it only says that it needs a colour screen. In *SYS → Hardware*, set the AUX port wired to the link to
-**LUA** and the one wired to the NMEA output to **GPS** (only one port per mode). The tool reads which port has which
-role from the radio's settings (below) and names the real ports; it assumes neither AUX1 nor AUX2. Screens:
+B&W radio it only says that it needs a colour screen, if the radio has the memory to compile the tool at all (not
+tried on one: compiling `main.lua` takes about 200 KB on a host Lua, so EdgeTX may report "not enough memory"
+instead). In *SYS → Hardware*, set the AUX port wired to the link to **LUA** and the one wired to the NMEA output to
+**GPS** (only one port per mode). The tool reads which port has which role from the radio's settings (below) and
+names the real ports; it assumes neither AUX1 nor AUX2. Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open

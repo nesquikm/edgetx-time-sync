@@ -494,10 +494,11 @@ local function new_world(opts)
       end
     end
   end
-  -- Every shown object fits (checked after each refresh): no widget wider than MAXW, nor than
-  -- its box's inner width (box w - 2 * PAD_OUTLINE with a flexFlow, lua_lvgl_widget.cpp:1542-1557;
-  -- x + w without one); a FLOW_ROW's widths plus flexPad between them fit its inner width. LVGL's
-  -- flex layout skips hidden objects, so only shown ones count.
+  -- Every object fits (checked after each refresh): no widget wider than MAXW, nor than its box's
+  -- inner width (box w - 2 * PAD_OUTLINE with a flexFlow, lua_lvgl_widget.cpp:1542-1557; x + w
+  -- without one), hidden ones too, since they show later in states a test may not reach; a
+  -- FLOW_ROW's shown widths plus flexPad between them fit its inner width (LVGL's flex layout
+  -- skips hidden objects, so only shown ones count in a row's sum).
   W.fit_runs, W.fit_bad = 0, {}
   local function bad(msg)
     if W.fit_bad[msg] then return end
@@ -508,7 +509,8 @@ local function new_world(opts)
   local function fit(list, room, flow, pad, where)
     local sum, n = 0, 0
     for _, o in ipairs(list) do
-      if o.alive and o.cur.visible ~= false then
+      if o.alive then
+        local shown = o.cur.visible ~= false
         local w = o.p.w or (o.kind == "toggle" and TOGGLE_W) or nil
         local name = where .. " > " .. o.kind .. " '" .. tostring(o.cur.text or o.p.text or "") .. "'"
         if not w then
@@ -517,7 +519,7 @@ local function new_world(opts)
           local x = flow == nil and (o.p.x or 0) or 0
           if x + w > room then bad(string.format("%s: %d wide at %d, room %d", name, w, x, room)) end
           if w > MAXW then bad(string.format("%s: %d wide, over W = %d", name, w, MAXW)) end
-          sum, n = sum + w, n + 1
+          if shown then sum, n = sum + w, n + 1 end
           if FULL[o.kind] then
             fit(o.children, o.p.flexFlow and (w - 2 * PAD.OUTLINE) or w, o.p.flexFlow, o.p.flexPad or PAD.OUTLINE, name)
           end

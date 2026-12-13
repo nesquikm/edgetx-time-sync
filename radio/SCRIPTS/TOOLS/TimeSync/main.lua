@@ -10,6 +10,11 @@
 --    api_colorlcd_lvgl.cpp for colorlcd, api_stdlcd.cpp otherwise). On a B&W radio the global is
 --    nil: run() draws a short refusal with lcd.drawText and returns 1 on EVT_VIRTUAL_EXIT
 --    (util/hw_defs/lua_keys.jinja:70, generated for every radio); init() touches nothing.
+--    ASSUMED, not tried on a B&W radio: that one can compile this file at all. EdgeTX compiles the
+--    whole .lua before init() (lua/interface.cpp luaLoadScriptFileToState), and on a host Lua 5.3
+--    with LUA_32BITS that takes about 200 KB; B&W targets put no cap on Lua (taranis/board.h:51
+--    LUA_MEM_MAX 0) but have far less free RAM, so EdgeTX may show its own "not enough memory"
+--    error instead. A small main.lua that loads the rest with loadScript would make sure.
 --  * Layout: LCD_W/LCD_H are globals on every radio (lua/api_general.cpp:3409-3410), lvgl.page is
 --    always the full screen (lua_lvgl_widget.cpp:2698-2701), and only FLOW_ROW/FLOW_COLUMN are
 --    exported (api_colorlcd_lvgl.cpp:1362-1363: no wrap flow). So rows are packed here (pack/rows):

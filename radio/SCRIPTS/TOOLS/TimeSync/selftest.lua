@@ -709,6 +709,7 @@ function M.howto(info)
   local r = M.roles(yml, info.lua_port)
   local p = M.plan(r.gps, r.lua)
   local lua = p.lua or "the LUA port"
+  local Lua = p.lua or "The LUA port" -- at the start of a line
   -- 1. the LUA port
   local mark, why
   if p.lua_ok then mark = "ok"
@@ -745,11 +746,11 @@ function M.howto(info)
     line("   Port power ON on the GPS port: the ESP32 takes its power there.", mark)
   end
   if why then detail(why) end
-  line("   " .. lua .. "'s Port power doesn't matter: its 5V pin isn't wired.")
+  line("   " .. Lua .. "'s Port power doesn't matter: its 5V pin isn't wired.")
   -- 3.-6. what no script can see
   line("3. Wiring, at the ESP32 end:")
   line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
-  line("   " .. lua .. " TX -> 1 kOhm -> small Schottky (band towards the radio)")
+  line("   " .. Lua .. " TX -> 1 kOhm -> small Schottky (band towards the radio)")
   line("      -> ESP32 RX (GPIO20, XIAO D7)")
   line("   GND to GND; " .. lua .. "'s 5V (and CS, if any) stay unconnected.")
   line("4. Firmware: an NMEA build (the *_crsf and NOLINK builds have no link);")
