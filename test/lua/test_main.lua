@@ -238,12 +238,12 @@ local FULL = { box = true, page = true } -- full metatable: child constructors a
 local MODAL = { confirm = true, menu = true, message = true }
 
 -- The AUX2 receive buffer: a 512-byte circular DMA ring without overflow detection
--- (boards/generic_stm32/aux_ports.cpp:32-37, stm32_serial_driver.cpp stm32_serial_get_byte). When
--- more than 512 bytes are unread, the writer laps the reader: the reader then sees only the
--- newest (unread % 512) bytes.
+-- (boards/generic_stm32/aux_ports.cpp:32-37, stm32_serial_driver.cpp stm32_serial_get_byte). It is
+-- empty when the read and write positions are equal, so it holds at most 511 unread bytes: from 512
+-- on, the writer laps the reader, which then sees only the newest (unread % 512) bytes.
 local RING = 512
 local function ring(rx)
-  if #rx <= RING then return rx end
+  if #rx < RING then return rx end
   local keep = #rx % RING
   return keep == 0 and "" or string.sub(rx, -keep)
 end
@@ -1089,7 +1089,7 @@ s = T.screen_text()
 check(has(s, "No network saved.") and not has(s, "Past the end"), "nets: empty list, no error")
 count("ui: partial lines")
 
--- 9c. more than 512 stale bytes: the ring laps, only the newest (unread % 512) bytes are left
+-- 9c. more than 511 stale bytes: the ring laps, only the newest (unread % 512) bytes are left
 local junk = string.rep("y", 1000) .. "\nTS1 0001 OK 1 1.0.0 XIAO 5*E360\n"
 local R = new_world({ stale = junk })
 eq(R.rx, string.sub(junk, -(#junk % 512)), "ring: the mock keeps the newest unread % 512 bytes")
