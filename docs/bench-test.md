@@ -178,7 +178,7 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   `status` (idle: the rows fill in), `sync` (*Sync now*: *Sync attempt starting…* shows during the 7-8 s silence,
   then *joining Wi-Fi*, then *done*; never *No answer*), `nets` (the saved list: *Networks (tried top first)* and an
   entry `1. …`), `scan` (*Add from scan*: `SCAN` runs, the list comes, *Choose a network* picks the second one into
-  *Add a network*; nothing is saved), `test` (the Test page through a whole sync), `mono-status` (Status, waiting
+  *Add a network*, its name filled in as *Network: …*, never the typed-name field; nothing is saved), `test` (the Test page through a whole sync), `mono-status` (Status, waiting
   up to 40 s for *Sync: done*: opened right after the port-open boot it reads `STATUS` through the boot's sync
   attempt), `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and `mono-clock` (*Test clock*). The mono
   scenarios also fail on *Garbled reply*. `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on

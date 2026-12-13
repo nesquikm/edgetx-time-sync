@@ -223,6 +223,21 @@ class Screens(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("never showed '1. home'", bad)
 
+    def test_scan_checks_the_pick_on_a_device(self):
+        # "Add a network" shows whether or not the pick filled the name in: on a device (no fixture names),
+        # only the fixed "Network: <ssid>" line, and never the typed-name field, show that it did.
+        sc = lb.SCREENS["scan"]
+        steps = [st[1] for st in sc["steps"] if st[0] == "wait"]
+        self.assertLess(steps.index("Add a network"), steps.index("Network: "))
+        self.assertIn("Network name (SSID):", sc["never"])
+        import io
+        s = lb.StepScript([("wait", "Add a network", 1), ("wait", "Network: ", 1)], io.StringIO())
+        s.on_screen(0.0, "# TimeSync / Add a network\nNetwork name (SSID):")
+        for i in range(30):
+            if s.events(0.05 * i) == "END":
+                break
+        self.assertIn("'Network: ' did not show", s.failed or "")
+
     def test_mono_status_waits_for_done(self):
         # Audit P3: "Sync: done" within ~15 s failed after a port-open boot whose NTP was slow (c3, c5).
         sc = lb.SCREENS["mono-status"]

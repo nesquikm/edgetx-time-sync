@@ -795,20 +795,23 @@ local function silence_then_garbled(garbled)
   check(W.wait("Network home"), "c2: status up")
   W.tick(10)
   W.E.deaf_until, W.E.garble = W.t + 400, garbled -- the next STATUS goes into 4 s of silence
-  local t0, sends, noanswer = W.t, 0, false
+  local t0, sends, noanswer, garbled_msg = W.t, 0, false, false
   for _ = 1, 500 do -- 25 s
     W.tick(1)
     if has(W.text(), "No answer") then noanswer = true end
+    if has(W.text(), "Garbled") then garbled_msg = true end
     if W.E.garble == 0 and W.t > W.E.deaf_until + 400 then break end
   end
   for _, wr in ipairs(W.writes) do if wr.t >= t0 and string.sub(wr.s, 1, 4) == "TS1 " then sends = sends + 1 end end
-  return W, noanswer, sends
+  return W, noanswer, sends, garbled_msg
 end
 
 do
   for _, n in ipairs({ 1, 2 }) do
-    local W, noanswer = silence_then_garbled(n)
+    local W, noanswer, _, garbled_msg = silence_then_garbled(n)
     check(not noanswer, "c2, " .. n .. " damaged after the copy: never 'No answer'")
+    -- (the page's next request clears an error, so the end screen alone can't tell: watched throughout)
+    check(not garbled_msg, "c2, " .. n .. " damaged after the copy: never 'Garbled' (a try left)")
     check(W.wait("Network home", 200) and not has(W.text(), "Garbled"), "c2, " .. n .. " damaged: status read: " .. W.text())
     local unheard = W.E.unheard or 0
     eq(unheard, 2, "c2, " .. n .. " damaged: the request and one copy went into the silence")
@@ -843,6 +846,39 @@ do -- replies that keep arriving damaged: after the 3 tries (the copy not among 
   eq(req, 3, "garbled, no silence: STATUS sent 3 times")
   eq(rx, 2, "garbled, no silence: RXWIN before tries 2 and 3")
   count("timeouts")
+end
+
+do -- a damaged reply, then the ESP32 goes quiet for good (unplugged, restarting): the last try heard
+  -- nothing, so "No answer", not "Garbled": a reply's start at an earlier try is not enough (spec §6.2)
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "garbled, then gone: status up")
+  W.tick(10)
+  W.E.garble, W.E.garble_only = 1, "STATUS"
+  for _ = 1, 200 do
+    if W.E.garble == 0 then break end
+    W.tick(1)
+  end
+  eq(W.E.garble, 0, "garbled, then gone: the damaged reply went out")
+  W.E.online = false
+  local noanswer = W.wait("No answer", 600)
+  check(noanswer and not has(W.text(), "Garbled"), "garbled, then gone: 'No answer': " .. W.text())
+  count("timeouts")
+end
+
+do -- PORTAL OPEN whose OK never arrived (executed, its reply lost): the silence's copy gets ER PORTAL,
+  -- which means the first one opened it: done (the copy is a re-send, though not a try)
+  local W = world({ yml = yml() })
+  W.start() W.open(5)
+  local n = 0
+  W.E.sync_script = function(E)
+    n = n + 1
+    if n == 2 then E.portal_open, E.drop = true, 1 end -- RXWIN answered; PORTAL OPEN runs, no reply
+  end
+  W.key(EVT.ENTER)
+  check(W.wait("Portal open", 400), "portal, reply lost: the copy's ER PORTAL counts as opened: " .. W.text())
+  eq(n, 3, "portal, reply lost: RXWIN, PORTAL OPEN and its one copy")
+  count("portal")
 end
 
 -- Audit G4: a real radio, the ESP32 in auto mode, the tool opened while NMEA still runs on the link's

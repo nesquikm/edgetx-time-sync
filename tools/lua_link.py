@@ -904,6 +904,11 @@ class Link:
         if self.last_request_at is not None and now - self.last_request_at >= self.IDLE_S:
             self.window_set = False     # the pin may have gone back to NMEA, the window with it
         self.last_request_at = now
+        if not self.in_window:
+            # A reply's start counts from the request's own RXWIN on (mono.lua's cur.ts, set by any "TS1 " the
+            # request hears, RXWIN's replies included); the RXWIN request() made by _ensure_window() inside this
+            # one keeps it, as mono.lua's RXWIN steps share the request's state.
+            self.ts_seen = False
         self._ensure_window()
         rid = "%04X" % self._take_id()
         line = encode_line(rid, tokens, request=True)
@@ -915,7 +920,6 @@ class Link:
         self.resent = False
         heard = self.clock()            # a silence counts from the request, or the last reply bytes
         self.reply_rx_at = None
-        self.ts_seen = False
         self._send_line(line, shown)
         tries = 1
         while True:
@@ -2906,6 +2910,56 @@ def client_checks():
             check(False, "silence, copy, %d garbled: %s" % (garbled, e))
         want = ["RXWIN", "STATUS", "STATUS", "STATUS"] + ["RXWIN", "STATUS"] * garbled
         check(sent_cmds(port.written) == want, "silence, copy, %d garbled: sent %r" % (garbled, sent_cmds(port.written)))
+    # g. Noise alone (NMEA on a wrongly wired port), never a reply's start: NoReply, not Garbled.
+    nmea = b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n"
+    port = FakePort(lambda req: nmea)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        link.call(["STATUS"])
+        check(False, "noise only: no error")
+    except Garbled as e:
+        check(False, "noise only: Garbled, want NoReply: %s" % e)
+    except NoReply:
+        pass
+    # h. A damaged reply, then the ESP32 goes quiet (RXWIN still answered, the request never): the last try
+    #    heard nothing, so NoReply; a reply's start at an earlier try is not enough (mono.lua: "No answer").
+    n_h = [0]
+
+    def damaged_then_quiet(req):
+        if b" RXWIN " in req:
+            return reply_to(req, ["OK", "24"])
+        n_h[0] += 1
+        return b"TS1 0000 OK \x00\xff\n" if n_h[0] == 1 else None
+    port = FakePort(damaged_then_quiet)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        link.call(["STATUS"])
+        check(False, "damaged, then quiet: no error")
+    except Garbled as e:
+        check(False, "damaged, then quiet: Garbled, want NoReply: %s" % e)
+    except NoReply:
+        pass
+    # i. Damaged replies, then noise alone at the last try, RXWIN's own answer lost in it: Garbled, as
+    #    mono.lua says (its cur.ts holds across the request's RXWIN steps); the RXWIN request() made inside
+    #    the request kept what the request had heard (before, it started from "nothing heard": NoReply).
+    n_i = [0]
+
+    def damaged_then_noise(req):
+        n_i[0] += 1
+        if n_i[0] == 1:
+            return reply_to(req, ["OK", "24"])  # the first RXWIN
+        if n_i[0] <= 4:
+            return b"TS1 0000 OK \x00\xff\n" if b" STATUS" in req else reply_to(req, ["OK", "24"])
+        return nmea
+    port = FakePort(damaged_then_noise)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        link.call(["STATUS"])
+        check(False, "damaged, then noise: no error")
+    except Garbled:
+        pass
+    except LinkError as e:
+        check(False, "damaged, then noise: %r, want Garbled" % e)
 
     # An RXWIN answered with another window is an error, not a silent "no reply".
     port = FakePort(lambda req: reply_to(req, ["OK", "32"]) if b"RXWIN" in req else reply_to(req, ["OK"]))

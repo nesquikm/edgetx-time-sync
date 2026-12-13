@@ -498,9 +498,13 @@ SCREENS = {
     "scan": dict(kind="color", desc="Add from scan: SCAN runs, the list comes, one is picked",
                  steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
                         ("press", "Add from scan"), ("wait", "Choose a network", 20), ("press", "Choose a network"),
-                        ("wait", "## menu", 3), ("menu", 2), ("wait", "Add a network", 3), ("sleep", 1)],
+                        ("wait", "## menu", 3), ("menu", 2), ("wait", "Add a network", 3),
+                        ("wait", "Network: ", 1), ("sleep", 1)],
                  want=["Add from scan", "Choose a network", "Add a network"],
-                 emu_want=["neighbour-5G", "Network: cafe"], never=[NO_ANSWER["color"]]),
+                 emu_want=["neighbour-5G", "Network: cafe"],
+                 # the pick fills the name in (a fixed "Network: <ssid>" line); the typed-name field would mean
+                 # the pick was lost, which "Add a network" alone can't tell on a device
+                 never=[NO_ANSWER["color"], "Network name (SSID):"]),
     "test": dict(kind="color", desc="Test: the radio-side checks and the clock test",
                  steps=[("wait", "Clock: synced", 15), ("press", "Test"), ("wait", "Synced: NTP set", 40),
                         ("sleep", 2)],
