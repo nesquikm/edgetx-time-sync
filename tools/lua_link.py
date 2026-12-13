@@ -1545,7 +1545,7 @@ def build_parser():
     p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
     p.add_argument("--yes", action="store_true", help="required")
     p = sub.add_parser("update", help="install a new firmware over the link (firmware-<env>.bin, never "
-                                      "merged-*.bin; ~2-3 min at 115200)")
+                                      "merged-*.bin; about 3 min at 115200)")
     p.add_argument("file", help="the app image: firmware-<env>.bin from CI or tools/merge_bin.sh")
     p.add_argument("--yes", action="store_true", help="don't ask before installing")
     p = sub.add_parser("raw", help="send one request, print the reply and its decode (not ADD/PPWSET with a "
