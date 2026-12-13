@@ -7,7 +7,10 @@
 # Steps to cut a release: RELEASING.md.
 #
 # Writes into <outdir> (the release's assets, and nothing else):
-#   merged-<env>.bin                       for the 4 environments (tools/merge_bin.sh): USB, at 0x0;
+#   merged-<env>.bin                       for the 4 environments (tools/merge_bin.sh): USB, at 0x0
+#                                          (the first install: it erases the settings);
+#   update-<env>.bin                       for the 4 environments: USB, at 0xe000 (an update that
+#                                          keeps the settings): boot_app0 + app, from 0xe000 on;
 #   firmware-<env>.bin                     the app images of the 2 NMEA environments, for an update
 #                                          over the Lua link (the CRSF builds have no link, so their
 #                                          app images aren't published: USB takes the merged image);
@@ -29,6 +32,8 @@
 #     -dirty build, no other commit, no NOLINK build, no other board or variant;
 #   - a merged image whose app at 0x10000 isn't byte for byte the firmware-<env>.bin of its build
 #     (for the CRSF environments read from the build folder, not published);
+#   - an update image that isn't byte for byte the merged image from 0xe000 to its end (the end of
+#     the app);
 #   - the private-build marker (TSYNC-PRIVATE-BUILD, src/main.cpp) in any file it wrote;
 #   - a local path in any file it wrote or in a CRSF firmware-<env>.bin it compared: /Users/,
 #     /private/, /var/folders/, /home/<anyone but runner>/, or a PlatformIO package path
@@ -51,7 +56,7 @@ set -euo pipefail
 die() { echo "package_release.sh: $*" >&2; exit 1; }
 usage() { die "usage: $0 <version> <outdir> [--repo-url URL] [--no-build [--build-dir DIR]] [--allow-local-paths]"; }
 
-ENVS="xiao_esp32c3 supermini_esp32c3 xiao_esp32c3_crsf supermini_esp32c3_crsf"  # merged-<env>.bin
+ENVS="xiao_esp32c3 supermini_esp32c3 xiao_esp32c3_crsf supermini_esp32c3_crsf"  # merged-, update-<env>.bin
 APP_ENVS="xiao_esp32c3 supermini_esp32c3"  # firmware-<env>.bin: the ones with the Lua link
 MARKER='TSYNC-PRIVATE-BUILD'  # must match kPrivateBuildMarker in src/main.cpp
 LUA_DIR='radio/SCRIPTS/TOOLS/TimeSync'
@@ -131,7 +136,7 @@ finished=0
 clean_out() {
   [ "$finished" -eq 0 ] || return 0
   local name
-  for name in $(for e in $ENVS; do echo "merged-$e.bin"; done) \
+  for name in $(for e in $ENVS; do echo "merged-$e.bin update-$e.bin"; done) \
               $(for e in $APP_ENVS; do echo "firmware-$e.bin"; done) \
               "TimeSync-lua-$version.zip" release-notes.md SHA256SUMS; do
     rm -f "$out/$name"
@@ -151,9 +156,11 @@ else
 fi
 for env in $ENVS; do
   [ -f "$src/merged-$env.bin" ] || die "$src/merged-$env.bin is missing"
+  [ -f "$src/update-$env.bin" ] || die "$src/update-$env.bin is missing"
   # Every merged image is checked against its build's app image; only the NMEA ones are published.
   [ -f "$src/firmware-$env.bin" ] || die "$src/firmware-$env.bin is missing"
   cp "$src/merged-$env.bin" "$out/merged-$env.bin"
+  cp "$src/update-$env.bin" "$out/update-$env.bin"
 done
 for env in $APP_ENVS; do
   cp "$src/firmware-$env.bin" "$out/firmware-$env.bin"
@@ -246,6 +253,10 @@ for env in envs:
         die("%s is too short or doesn't start with a bootloader" % merged_name)
     if merged[0x10000:0x10000 + len(app)] != app:
         die("%s: the app at 0x10000 isn't %s" % (merged_name, app_name))
+    # The update image is flashed at 0xe000: otadata (boot_app0), then the app at 0x10000.
+    update_name = "update-%s.bin" % env
+    if read(update_name) != merged[0xE000:0x10000 + len(app)]:
+        die("%s isn't %s from 0xe000 to the end of its app" % (update_name, merged_name))
 
 # The notes.
 with open(os.path.join(root, ".github", "release-notes.md"), encoding="utf-8") as f:
@@ -260,8 +271,8 @@ with open(os.path.join(out, "release-notes.md"), "w", encoding="utf-8", newline=
 
 # Exactly the asset set, each one named in the notes.
 assets = sorted(n for n in os.listdir(out) if n != "release-notes.md")
-want_assets = sorted(["merged-%s.bin" % e for e in envs] + ["firmware-%s.bin" % e for e in app_envs]
-                     + [zip_name])
+want_assets = sorted(["merged-%s.bin" % e for e in envs] + ["update-%s.bin" % e for e in envs]
+                     + ["firmware-%s.bin" % e for e in app_envs] + [zip_name])
 if assets != want_assets:
     die("unexpected files in %s: %s" % (out, " ".join(sorted(set(assets) ^ set(want_assets)))))
 for name in want_assets + ["SHA256SUMS"]:

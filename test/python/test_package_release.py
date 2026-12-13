@@ -52,18 +52,22 @@ def make_merged(app):
     boot = bytearray(b"\xff" * 0x10000)
     boot[0:4] = b"\xe9\x03\x02\x20"
     boot[0x8000:0x8004] = b"\xaa\x50\x01\x02"
+    boot[0xE000:0xE004] = b"\x01\x00\x00\x00"  # otadata (boot_app0): sequence 1, then its CRC
+    boot[0xE01C:0xE020] = b"\x9a\x98\x43\x47"
+    boot[0xF000:0xF004] = b"\x00\x00\x00\x00"
     return bytes(boot) + app
 
 
 def write_images(folder, version, apps=None):
-    """merged-<env>.bin and firmware-<env>.bin for every environment, as merge_bin.sh writes."""
+    """merged-, update- and firmware-<env>.bin for every environment, as merge_bin.sh writes:
+    update-<env>.bin is the merged image from 0xe000 on."""
     os.makedirs(folder, exist_ok=True)
     for env in ENVS:
         app = (apps or {}).get(env) or make_app(env, version)
-        with open(os.path.join(folder, "firmware-%s.bin" % env), "wb") as f:
-            f.write(app)
-        with open(os.path.join(folder, "merged-%s.bin" % env), "wb") as f:
-            f.write(make_merged(app))
+        merged = make_merged(app)
+        for name, data in (("firmware", app), ("merged", merged), ("update", merged[0xE000:])):
+            with open(os.path.join(folder, "%s-%s.bin" % (name, env)), "wb") as f:
+                f.write(data)
 
 
 def git(repo, *args):
@@ -154,14 +158,16 @@ class PackageRelease(unittest.TestCase):
     def test_the_full_set(self):
         r = self.ok()
         zip_name = "TimeSync-lua-%s.zip" % VERSION
-        assets = sorted(["merged-%s.bin" % e for e in ENVS] + ["firmware-%s.bin" % e for e in APP_ENVS]
-                        + [zip_name])
+        assets = sorted(["merged-%s.bin" % e for e in ENVS] + ["update-%s.bin" % e for e in ENVS]
+                        + ["firmware-%s.bin" % e for e in APP_ENVS] + [zip_name])
         self.assertEqual(sorted(os.listdir(self.out)),
                          sorted(assets + ["SHA256SUMS", "release-notes.md"]))
-        self.assertEqual(len(assets), 7)  # the CRSF app images stay out: USB takes the merged image
-        for env in APP_ENVS:
-            with open(os.path.join(self.images, "firmware-%s.bin" % env), "rb") as f:
-                self.assertEqual(self.file("firmware-%s.bin" % env), f.read())
+        self.assertEqual(len(assets), 11)  # the CRSF app images stay out: USB takes an image
+        for name in [a for a in assets if a.endswith(".bin")]:
+            with open(os.path.join(self.images, name), "rb") as f:
+                self.assertEqual(self.file(name), f.read())
+        for env in ENVS:  # the update image is the merged one from 0xe000 on
+            self.assertEqual(self.file("update-%s.bin" % env), self.file("merged-%s.bin" % env)[0xE000:])
         sums = self.file("SHA256SUMS").decode()
         self.assertEqual(sums, "".join("%s  %s\n" % (hashlib.sha256(self.file(n)).hexdigest(), n)
                                        for n in assets))
@@ -233,6 +239,7 @@ class PackageRelease(unittest.TestCase):
         self.assertNotIn("{{", notes)
         for env in ENVS:
             self.assertIn("`merged-%s.bin`" % env, notes)
+            self.assertIn("update-%s.bin" % env, notes)
         for env in APP_ENVS:
             self.assertIn("`firmware-%s.bin`" % env, notes)
         for env in ENVS:
@@ -280,7 +287,8 @@ class PackageRelease(unittest.TestCase):
 
     def test_refuses_a_missing_image(self):
         for name in ("merged-supermini_esp32c3_crsf.bin", "firmware-xiao_esp32c3.bin",
-                     "firmware-xiao_esp32c3_crsf.bin"):
+                     "firmware-xiao_esp32c3_crsf.bin", "update-xiao_esp32c3.bin",
+                     "update-supermini_esp32c3_crsf.bin"):
             os.remove(os.path.join(self.images, name))
             self.refused(name + " is missing")
             write_images(self.images, self.expected)
@@ -358,6 +366,38 @@ class PackageRelease(unittest.TestCase):
         with open(os.path.join(self.images, "merged-supermini_esp32c3_crsf.bin"), "wb") as f:
             f.write(make_merged(other))
         self.refused("the app at 0x10000 isn't firmware-supermini_esp32c3_crsf.bin")
+
+    def update_refused(self, env, change):
+        path = os.path.join(self.images, "update-%s.bin" % env)
+        with open(path, "rb") as f:
+            data = bytearray(f.read())
+        data = change(data)
+        with open(path, "wb") as f:
+            f.write(bytes(data))
+        self.refused("update-%s.bin isn't merged-%s.bin from 0xe000 to the end of its app" % (env, env))
+        write_images(self.images, self.expected)
+
+    def test_refuses_an_update_image_that_isnt_the_merged_tail(self):
+        def flip(at):
+            def change(data):
+                data[at] ^= 0x01
+                return data
+            return change
+        for env in ENVS:  # one byte off: in otadata, at the app's start, in its middle, at its end
+            for at in (0, 0x1C, 0x1000, 0x1FFF, 0x2000, 0x2000 + 288, 0x2000 + 3000, -1):
+                self.update_refused(env, flip(at))
+        self.update_refused("xiao_esp32c3", lambda d: d[:-1])  # one byte short
+        self.update_refused("xiao_esp32c3", lambda d: d + b"\xff")  # one byte long
+        self.update_refused("xiao_esp32c3", lambda d: d[0x2000:])  # the app alone
+        self.update_refused("xiao_esp32c3", lambda d: b"\xff" * 0x2000 + d)  # starting at 0xc000
+        self.update_refused("xiao_esp32c3", lambda d: d[0x1000:])  # starting at 0xf000
+        # Another build's update image (its own merged image's tail).
+        other = make_merged(make_app("supermini_esp32c3_crsf", self.expected, size=6001))[0xE000:]
+        self.update_refused("supermini_esp32c3_crsf", lambda d: bytearray(other))
+        # Another environment's.
+        with open(os.path.join(self.images, "update-supermini_esp32c3.bin"), "rb") as f:
+            sibling = f.read()
+        self.update_refused("xiao_esp32c3", lambda d: bytearray(sibling))
 
     def test_refuses_a_crsf_build_of_another_commit(self):
         self.check_descriptor_refused("xiao_esp32c3_crsf", self.expected + "-dirty")
@@ -457,7 +497,8 @@ class PackageRelease(unittest.TestCase):
 
     def test_refuses_notes_that_dont_name_an_asset(self):
         notes = open(NOTES, "rb").read()
-        for name in (b"`firmware-supermini_esp32c3.bin`", b"`merged-xiao_esp32c3_crsf.bin`", b"SHA256SUMS"):
+        for name in (b"`firmware-supermini_esp32c3.bin`", b"`merged-xiao_esp32c3_crsf.bin`", b"SHA256SUMS",
+                     b"update-supermini_esp32c3.bin", b"update-xiao_esp32c3_crsf.bin"):
             self.put(".github/release-notes.md", notes.replace(name, b"x"))
             self.refused("doesn't name the asset %s" % name.decode().strip("`"))
 
