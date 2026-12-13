@@ -30,7 +30,13 @@
 //   - its originate timestamp is the transmit timestamp of one of the
 //     requests sent to that server in this attempt (each request carries 64
 //     random bits there, so a stray or forged reply can't match);
-//   - its transmit timestamp is not zero.
+//   - its transmit timestamp is not zero;
+//   - its round trip (request sent to reply read) is at most kMaxRoundTripMs.
+//     The delay correction below assumes the two directions took equally
+//     long; a reply that took longer was usually held up on one of them (or
+//     read late: loop() can be paused, up to 15 s while a link reply waits
+//     for its pin), so its time could be off by up to half the round trip.
+//     It is counted as a bad reply and the server is asked again as usual.
 // The time is the server's transmit time plus half the round trip less the
 // server's own processing time (the usual NTP delay correction), at the
 // moment the reply was read; the clock is set to it with microseconds.
@@ -53,6 +59,7 @@ constexpr uint32_t kResendMs = 2000;     // and asked again every 2 s
 constexpr uint32_t kDnsRetryMs = 1000;   // a failed lookup is asked again after this
 constexpr uint32_t kDnsWaitMs = 10000;   // a lookup with no result by then is asked again
 constexpr uint8_t kMaxSends = 16;        // requests remembered per server (30 s / 2 s + 1)
+constexpr uint32_t kMaxRoundTripMs = 1000;  // a slower answer is not used: its time is off by up to half of it
 
 // The 48-byte request: LI 0, version 4, mode 3 (client), everything zero but
 // the transmit timestamp, which carries `cookie` (the reply's originate).
@@ -68,6 +75,7 @@ enum class Check : uint8_t {
   NoTransmitTime,  // transmit timestamp zero
   WrongOriginate,  // not an answer to any request sent to that server
   WrongSource,     // not from a server's address and port 123
+  SlowRoundTrip,   // an answer, but its round trip is over kMaxRoundTripMs
 };
 const char* checkText(Check c);
 
@@ -124,8 +132,8 @@ class Session {
   void onSent(uint8_t server, uint64_t cookie, uint64_t t1Us, bool ok);
   // A datagram from srcAddr:srcPort (network-order address, host-order port),
   // read at t4Us (nowMs: the same moment in ms). Ok: it is the answer; *unixUs = the Unix time at t4Us, and
-  // the attempt is over (running() false). Anything else is ignored (and
-  // counted for the log), and the attempt goes on.
+  // the attempt is over (running() false). Anything else (SlowRoundTrip
+  // included) is ignored (and counted for the log), and the attempt goes on.
   Check onReply(uint32_t srcAddr, uint16_t srcPort, const uint8_t* buf, size_t len, uint64_t t4Us, uint32_t nowMs,
                 int64_t* unixUs);
 

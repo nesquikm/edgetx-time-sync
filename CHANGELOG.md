@@ -34,10 +34,10 @@ need this firmware.
   `RXWIN` (replies paced in pieces for radios whose serial receive buffer holds 31 bytes) (§4 of
   [lua-link.md](docs/lua-link.md)).
 - **Its own NTP client.** All three servers are looked up at once and asked 1.5 s apart, each again every 2 s, and
-  the first valid reply sets the clock (corrected for the round trip). lwIP's SNTP client, used before, waited a
-  random 0–5 s and then 15 s per server: one lost reply cost 15 s, two the whole 30 s attempt. Server order:
-  `time.cloudflare.com`, `time.google.com`, `pool.ntp.org` (`pool.ntp.org` was first). `STATUS` names the server that
-  answered, and the USB log says what each server did when an answer was slow or none came.
+  the first valid reply read within 1 s sets the clock (corrected for the round trip). lwIP's SNTP client, used
+  before, waited a random 0–5 s and then 15 s per server: one lost reply cost 15 s, two the whole 30 s attempt.
+  Server order: `time.cloudflare.com`, `time.google.com`, `pool.ntp.org` (`pool.ntp.org` was first). `STATUS` names
+  the server that answered, and the USB log says what each server did when an answer was slow or none came.
 - **The Wi-Fi setup access point is now `TimeSync-Setup`** (v0.1.0: `TX16S-TimeSync`).
 - **Firmware updates over the link:** a new firmware's first boot waits for the radio's confirming request before
   it starts Wi-Fi (2 s at most), with Wi-Fi off, so the confirmation's flash write never meets a join; the tool's

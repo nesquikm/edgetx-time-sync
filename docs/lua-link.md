@@ -536,8 +536,10 @@ USB port-open reset, a crash or a brownout still wait for it, and the quick-powe
   looks up all three servers at once, `time.cloudflare.com`, `time.google.com`, `pool.ntp.org`
   (`TSYNC_NTP_SERVER_1..3`), then asks the first at once, the second 1.5 s later and the third 3 s later, and each
   of them again every 2 s, until a reply checks out (server mode, stratum 1–15, not unsynchronised, an answer to
-  one of its own requests, which carry 64 random bits as their transmit time). That reply sets the clock, corrected
-  for half the round trip, and the attempt ends at once; a lost exchange costs ~2 s. A kiss-o'-death reply stops
+  one of its own requests, which carry 64 random bits as their transmit time, read within 1 s of being asked for).
+  That reply sets the clock, corrected for half the round trip, and the attempt ends at once. A reply read later
+  than 1 s (held up on the way, or read late) is not used, as its time could be off by up to half its round trip;
+  the server is just asked again; a lost exchange costs ~2 s. A kiss-o'-death reply stops
   that server being asked in this attempt; a failed DNS lookup is retried after 1 s. The attempt still ends at 30 s
   (`TSYNC_NTP_TIMEOUT_S`) without an answer. Before 2026-12-14 lwIP's SNTP client asked one server at a time
   after a random 0–5 s start delay and waited 15 s before the next: on the bench (2026-12-13) about 1 exchange in 8
@@ -545,7 +547,7 @@ USB port-open reset, a crash or a brownout still wait for it, and the quick-powe
   server that answered (`[ntp] UTC … via <server>`); when that wasn't the first request's quick answer, an
   `[ntp] answered after N ms: …` line follows, and on `[ntp] timeout` the same list shows each server's address (if
   DNS gave one) and what it did (`answered`, `asked, no answer (N requests)`, `no address (DNS failed N times)`,
-  bad replies, a kiss-o'-death).
+  bad replies such as `round trip over 1 s`, a kiss-o'-death).
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
   when you ask for it from the radio. Don't run them in flight.
 

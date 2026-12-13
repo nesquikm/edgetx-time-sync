@@ -110,6 +110,8 @@ static void test_check_reply() {
   reply(b, 42, 0, 0, 0, 3);  // a kiss-o'-death (stratum 0, LI 3 as RFC 5905 sends it)
   TEST_ASSERT_TRUE(tsync::ntp::checkReply(b, 48, &r) == Check::KissOfDeath);
   TEST_ASSERT_EQUAL_HEX32(0x52415445, r.kissCode);  // "RATE"
+  reply(b, 42, kTs, kTs, 0, 0);  // stratum 0 with LI 0 and timestamps: still a kiss-o'-death, never a time
+  TEST_ASSERT_TRUE(tsync::ntp::checkReply(b, 48, &r) == Check::KissOfDeath);
   reply(b, 42, kTs, kTs, 16);
   TEST_ASSERT_TRUE(tsync::ntp::checkReply(b, 48, &r) == Check::BadStratum);
   reply(b, 42, kTs, kTs, 255);
@@ -240,7 +242,9 @@ static void test_first_good_reply_wins() {
   TEST_ASSERT_EQUAL_STRING("not asked yet", t);
 }
 
-// A late answer to an earlier request counts, timed from that request.
+// A late answer to an earlier request is matched to that request, and timed
+// from it: within kMaxRoundTripMs it counts; later it is a bad reply (its
+// time could be off by half its round trip) and the attempt goes on.
 static void test_late_answer_to_an_earlier_request() {
   Driver d;
   d.s.start(0);
@@ -249,13 +253,68 @@ static void test_late_answer_to_an_earlier_request() {
   for (uint32_t t = 0; t <= 4000; t += 10) d.run(t);  // server 1: 0, 2, 4 s
   TEST_ASSERT_EQUAL_UINT8(3, d.sendCount[0]);
   uint8_t b[48];
-  reply(b, Driver::cookie(0, 1));  // the one sent at 2 s, read at 4.1 s
+  reply(b, Driver::cookie(0, 1));  // the one sent at 2 s, read at 4.1 s: 2.1 s round trip
   int64_t u = 0;
-  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 4100000, 4100, &u) == Check::Ok);
-  TEST_ASSERT_TRUE(u == kUnix * 1000000 + 1050000);
-  char t[80];
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 4100000, 4100, &u) == Check::SlowRoundTrip);
+  TEST_ASSERT_EQUAL_INT64(0, u);
+  TEST_ASSERT_TRUE(d.s.running());
+  TEST_ASSERT_EQUAL_UINT8(0, d.s.answeredBy());
+  char t[96];
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("answered (request 2 of 3)", t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (3 requests), 1 bad reply (round trip over 1 s)", t);
+  // The one sent at 4 s, read 1 s later (the limit itself): it counts.
+  reply(b, Driver::cookie(0, 2));
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 5000000, 5000, &u) == Check::Ok);
+  TEST_ASSERT_TRUE(u == kUnix * 1000000 + 500000);
+  d.s.describe(0, t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("answered (request 3 of 3), 1 bad reply (round trip over 1 s)", t);
+}
+
+// A reply with a zero originate answers nothing, even if a request had gone
+// out with a zero transmit timestamp (the firmware never sends one).
+static void test_zero_originate() {
+  Session s;
+  s.start(0);
+  for (int guard = 0; guard < 8 && s.poll(0).kind != Kind::None; ++guard) {
+  }
+  s.onDns(0, true, kAddr[0], 0);
+  const Session::Action a = s.poll(0);
+  TEST_ASSERT_TRUE(a.kind == Kind::Send);
+  s.onSent(0, 0, 0, true);
+  uint8_t b[48];
+  reply(b, 0);
+  int64_t u = 0;
+  TEST_ASSERT_TRUE(s.onReply(kAddr[0], 123, b, 48, 50000, 50, &u) == Check::WrongOriginate);
+  TEST_ASSERT_TRUE(s.running());
+}
+
+// The round-trip limit, to the microsecond: 1 s counts, 1 s + 1 us doesn't;
+// a reply read before its request went out (a broken clock) doesn't either.
+static void test_round_trip_limit() {
+  for (int k = 0; k < 3; ++k) {
+    Driver d;
+    d.s.start(0);
+    d.run(0);
+    d.resolveAll(0);
+    d.run(0);  // server 1's request, t1 = 0
+    uint8_t b[48];
+    reply(b, Driver::cookie(0, 0));
+    int64_t u = 0;
+    if (k == 0) {
+      TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 1000000, 1000, &u) == Check::Ok);
+      TEST_ASSERT_TRUE(u == kUnix * 1000000 + 500000);
+    } else if (k == 1) {
+      TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 1000001, 1000, &u) == Check::SlowRoundTrip);
+      TEST_ASSERT_TRUE(d.s.running());
+    } else {
+      // Read 1 us before its request went out.
+      for (uint32_t t = 0; t <= 2000; t += 10) d.run(t);  // second request at 2 s, t1 = 2000000
+      reply(b, Driver::cookie(0, 1));
+      TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 1999999, 2000, &u) == Check::SlowRoundTrip);
+      TEST_ASSERT_TRUE(d.s.running());
+    }
+  }
+  TEST_ASSERT_EQUAL_STRING("round trip over 1 s", tsync::ntp::checkText(Check::SlowRoundTrip));
 }
 
 // Replies that don't check out are counted and ignored; the attempt goes on.
@@ -449,9 +508,11 @@ static void test_request_ring() {
   int64_t u = 0;
   reply(b, Driver::cookie(0, 1));  // overwritten
   TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 34100000, 34100, &u) == Check::WrongOriginate);
-  reply(b, Driver::cookie(0, 2));  // the oldest still held
+  reply(b, Driver::cookie(0, 2));  // the oldest still held: matched (and too late)
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 34100000, 34100, &u) == Check::SlowRoundTrip);
+  reply(b, Driver::cookie(0, 17));  // the latest, sent at 34 s
   TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 34100000, 34100, &u) == Check::Ok);
-  TEST_ASSERT_TRUE(u == kUnix * 1000000 + (34100000 - 4000000) / 2);
+  TEST_ASSERT_TRUE(u == kUnix * 1000000 + 50000);
 }
 
 // A new attempt forgets the last one.
@@ -568,6 +629,8 @@ int main(int, char**) {
   RUN_TEST(test_schedule);
   RUN_TEST(test_first_good_reply_wins);
   RUN_TEST(test_late_answer_to_an_earlier_request);
+  RUN_TEST(test_round_trip_limit);
+  RUN_TEST(test_zero_originate);
   RUN_TEST(test_bad_replies_are_ignored);
   RUN_TEST(test_kiss_of_death);
   RUN_TEST(test_dns_failures);

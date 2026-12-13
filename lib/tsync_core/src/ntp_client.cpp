@@ -66,6 +66,8 @@ const char* checkText(Check c) {
       return "no transmit time";
     case Check::WrongOriginate:
       return "not an answer to our request";
+    case Check::SlowRoundTrip:
+      return "round trip over 1 s";
     case Check::WrongSource:
       break;
   }
@@ -233,6 +235,13 @@ Check Session::onReply(uint32_t srcAddr, uint16_t srcPort, const uint8_t* buf, s
       if (s.badReplies < 255) ++s.badReplies;
       s.lastBad = c;
       return c;
+    }
+    // Read too long after it was asked for: its time can't be trusted.
+    // (Unsigned: one read before its request went out is far over too.)
+    if (t4Us - match->t1Us > static_cast<uint64_t>(kMaxRoundTripMs) * 1000u) {
+      if (s.badReplies < 255) ++s.badReplies;
+      s.lastBad = Check::SlowRoundTrip;
+      return Check::SlowRoundTrip;
     }
     s.answered = true;
     s.answeredSeq = match->seq;
