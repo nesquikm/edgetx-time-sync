@@ -195,7 +195,7 @@ The firmware keeps the power demand low on purpose:
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
   power-up, so with the defaults **all Wi-Fi activity ends within about 3 minutes of the ESP32 powering up**
-  (3 s + 150 s, plus up to ~4 s for a blocking scan to return). The setup portal, which only opens on request, is
+  (3 s + 150 s, plus up to ~8 s for a blocking scan to return: 6.8–7.8 s measured, bench round 3). The setup portal, which only opens on request, is
   separate.
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
@@ -267,7 +267,7 @@ engineering precautions (🟡), not measured results:
   Keep the antenna (the PCB antenna end of a SuperMini, or the XIAO's flexible U.FL antenna) **clear of metal gimbal
   frames and of the battery**.
 - To be extra safe, **power the radio on and wait about 3 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
-  to 1, which limits Wi-Fi to roughly the first minute (≤ ~70 s: the ~3 s start delay, a scan of up to ~4 s,
+  to 1, which limits Wi-Fi to roughly the first minute (≤ ~71 s: the ~3 s start delay, a scan of up to ~8 s,
   at most 30 s of joins however many networks are known, and the 30 s NTP timeout).
 
 ### 1.9 Pins on the ESP32

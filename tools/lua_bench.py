@@ -11,6 +11,8 @@ transmit FIFO (511 usable bytes, overflow DROPPED and counted) drained at 115200
 
     tools/lua_bench.py run /dev/cu.usbserial-XXXX --image firmware-xiao_esp32c3.bin [--old-image older.bin]
     tools/lua_bench.py run --emu                      # against test/hw/esp32_emu.cpp on a pseudo-terminal
+    tools/lua_bench.py screens /dev/cu.usbserial-XXXX [--screen sync]   # the REAL tool's screens, headless
+    tools/lua_bench.py screens --emu [--scan-ms 7800 --join-hold-ms 380]
     tools/lua_bench.py emu [--trial-s 20] [--busy-s 8]  # just the emulator: prints its PTY, Ctrl-C ends it
     tools/lua_bench.py image OUT.bin --version 0.3.0+emu [--board XIAO] [--size 935000]
     tools/lua_bench.py sd DIR --image F.bin [--cancel-at N] [--mode info]   # an SD tree for test/edgetx/bridge.sh
@@ -34,6 +36,10 @@ Scenarios (--scenario, repeatable; default: all, in this order; each one is a fr
                    boot RB (the ESP32 rolled back by itself)
 Every scenario prints its log, a PASS/FAIL verdict from the tool's own result and a follow-up HELLO/UINFO, and
 the data phase's throughput (from UBEGIN's answer; the wait before it is printed apart).
+
+`screens` runs radio/SCRIPTS/TOOLS/TimeSync/main.lua itself (color.lua with an lvgl mock, or mono.lua and its
+pages with an lcd mock and a 32-byte ring: test/hw/screen_mock.lua), presses buttons or keys from a script and
+prints what each screen shows over time (scenarios: SCREENS below; docs/bench-test.md (f)).
 """
 import argparse
 import fcntl
@@ -172,9 +178,15 @@ class Radio:
         self.fd, self.sd, self.lua, self.period = fd, sd, lua, period_ms / 1000.0
         self.ring, self.out = ring, out
 
-    def run(self, limit_s, cut_at=None, cut_s=0.0, log_prefix="    "):
-        p = subprocess.Popen([self.lua, os.path.join(HW, "edgetx_shim.lua"), self.sd, SD_TOOL + "lbench.lua",
-                              str(self.ring)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    def run(self, limit_s, cut_at=None, cut_s=0.0, log_prefix="    ", script=None, screen=None, events=None,
+            on_screen=None):
+        """script: the tool on the SD card (lbench.lua); screen: "color" or "mono" runs it with the screen mock
+        (test/hw/screen_mock.lua); events(elapsed_s) -> the step's event token or None, once per run() step;
+        on_screen(elapsed_s, text) each time the screen's text changes. Ends when run() returns non-zero, the
+        limit passes, or events() returns "END"."""
+        cmd = [self.lua, os.path.join(HW, "edgetx_shim.lua"), self.sd, script or SD_TOOL + "lbench.lua",
+               str(self.ring)] + ([screen] if screen else [])
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         kv, logs = {}, []
         st = {"tx_drops": 0, "rx_overruns": 0, "rx_overruns_before": 0, "runs": 0, "late_runs": 0, "max_fifo": 0,
               "cut": None, "rx_bytes": 0, "tx_bytes": 0}
@@ -219,7 +231,12 @@ class Radio:
                             fifo[0:0] = chunk[w:]
                 if now >= nxt:
                     ticks = base + int((now - t0) * 100)
-                    p.stdin.write("%s %d %s\n" % ("I" if first else "R", ticks, rx.hex().upper() or "-"))
+                    ev = events(now - t0) if (events and not first) else None
+                    if ev == "END":
+                        kv.setdefault("end_reason", "script done")
+                        break
+                    p.stdin.write("%s %d %s%s\n" % ("I" if first else "R", ticks, rx.hex().upper() or "-",
+                                                     " " + ev if ev else ""))
                     p.stdin.flush()
                     first = False
                     rx = bytearray()
@@ -236,6 +253,10 @@ class Radio:
                         if line.startswith("L "):
                             logs.append(line[2:])
                             print(log_prefix + line[2:], file=self.out, flush=True)
+                        elif line.startswith("S "):
+                            text = "" if line[2:] == "-" else bytes.fromhex(line[2:]).decode("latin-1")
+                            if on_screen:
+                                on_screen(now - t0, text)
                         elif line.startswith("K "):
                             k, _, v = line[2:].partition(" ")
                             kv[k] = v
@@ -441,6 +462,196 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
     return all(ok for _, ok, _ in results)
 
 
+# ----------------------------------------------------------------------------------- the tool's screens
+# Each scenario is a fresh run of the REAL tool (main.lua -> color.lua or mono.lua and its pages) on the screen
+# mock (test/hw/screen_mock.lua), driven by a script of steps:
+#   ("wait", text, s)   until the screen shows text (a substring), at most s seconds (else the scenario fails)
+#   ("press", text)     a colour button with that text      ("key", "ENTER"|"EXIT"|"NEXT"|"PREV")  a mono key
+#   ("menu", n) / ("confirm",)  answer the open lvgl.menu / lvgl.confirm      ("sleep", s)  let it run
+# and checks over the whole run: "want" texts that must have shown at some point, "never" texts that must not.
+SILENCE_TEXT = {"color": "Sync attempt starting", "mono": "doesn't answer while it scans"}
+NO_ANSWER = {"color": "No answer from the ESP32", "mono": "stopped answering"}
+SCREENS = {
+    "status": dict(kind="color", desc="Status, idle: the rows fill in and stay",
+                   steps=[("wait", "Clock: synced", 10), ("sleep", 6)],
+                   want=["ESP32 firmware", "Sync schedule:", "NTP server:"], never=[NO_ANSWER["color"]]),
+    "sync": dict(kind="color", desc="Sync now: the silence while the attempt starts reads as one, never as no answer",
+                 steps=[("wait", "Clock: synced", 15), ("press", "Sync now"), ("wait", "Sync started", 5),
+                        ("wait", SILENCE_TEXT["color"], 6), ("wait", "Sync schedule: joining Wi-Fi", 15),
+                        ("wait", "Sync schedule: done", 15), ("sleep", 3)],
+                 want=[SILENCE_TEXT["color"], "Sync schedule: joining Wi-Fi"], never=[NO_ANSWER["color"]]),
+    "nets": dict(kind="color", desc="Networks: the saved list",
+                 steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
+                        ("sleep", 4)],
+                 want=["Networks (tried top first)", "home"], never=[NO_ANSWER["color"]]),
+    "scan": dict(kind="color", desc="Add from scan: SCAN runs, the list comes, one is picked",
+                 steps=[("wait", "Clock: synced", 15), ("press", "Networks"), ("wait", "Add from scan", 5),
+                        ("press", "Add from scan"), ("wait", "Choose a network", 20), ("press", "Choose a network"),
+                        ("wait", "## menu", 3), ("menu", 2), ("wait", "Network: cafe", 3), ("sleep", 1)],
+                 want=["Add from scan", "neighbour-5G", "Network: cafe"], never=[NO_ANSWER["color"]]),
+    "test": dict(kind="color", desc="Test: the radio-side checks and the clock test",
+                 steps=[("wait", "Clock: synced", 15), ("press", "Test"), ("wait", "Synced: NTP set", 40),
+                        ("sleep", 2)],
+                 want=["ESP32 clock (UTC)", "Difference", "doesn't answer while it scans"],
+                 never=[NO_ANSWER["color"], "The ESP32 doesn't answer: see What to check", "stopped answering"]),
+    "mono-status": dict(kind="mono", desc="mono Status (31-byte ring, RXWIN 24 pieces)",
+                        steps=[("wait", "TimeSync", 3), ("key", "ENTER"), ("wait", "Sync: ", 10), ("sleep", 5)],
+                        want=["Firmware ", "Sync: done"], never=["No answer", NO_ANSWER["mono"]]),
+    "mono-sync": dict(kind="mono", desc="mono Sync now (31-byte ring): waits through the silence",
+                      steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "NEXT"), ("key", "ENTER"),
+                             ("wait", SILENCE_TEXT["mono"], 8), ("wait", "Synced.", 30), ("sleep", 2)],
+                      want=[SILENCE_TEXT["mono"], "Synced."], never=["No answer", NO_ANSWER["mono"]]),
+    "mono-clock": dict(kind="mono", desc="mono Test clock",
+                       steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "ENTER"), ("sleep", 10)],
+                       want=["TimeSync Test clock", "Difference"], never=["No answer", NO_ANSWER["mono"]]),
+}
+SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "mono-status", "mono-sync", "mono-clock"]
+
+
+def flat(text):
+    """The screen's lines as one line of words (the mono tool wraps at 21 columns): what a step matches."""
+    words = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith("> "):
+            line = line[2:]
+        words.append(line)
+    return " ".join(words)
+
+
+def shows(text, want):
+    return want in text or want in flat(text)
+
+
+class StepScript:
+    """events() for Radio.run: walks the steps against the screen's text; records the timeline."""
+
+    def __init__(self, steps, out, prefix="    "):
+        self.steps, self.i, self.out, self.prefix = list(steps), 0, out, prefix
+        self.text, self.timeline, self.since, self.failed = "", [], 0.0, None
+
+    def on_screen(self, t, text):
+        """Prints the whole screen when its title changes, else only the lines that changed (+ new, - gone)."""
+        old = self.text.split("\n") if self.text else []
+        new = text.split("\n")
+        self.text = text
+        self.timeline.append((t, text))
+        if not old or old[0] != new[0]:
+            print("%s--- %6.2f s" % (self.prefix, t), file=self.out)
+            for line in new:
+                print(self.prefix + "  | " + line, file=self.out)
+        else:
+            gone = [l for l in old if l not in new]
+            came = [l for l in new if l not in old]
+            print("%s--- %6.2f s%s" % (self.prefix, t, "" if gone or came else "  (order changed)"), file=self.out)
+            for line in gone:
+                print(self.prefix + "  - " + line, file=self.out)
+            for line in came:
+                print(self.prefix + "  + " + line, file=self.out)
+        self.out.flush()
+
+    def events(self, t):
+        if self.i >= len(self.steps):
+            return "END"
+        step = self.steps[self.i]
+        what = step[0]
+        if what == "wait":
+            if shows(self.text, step[1]):
+                self._next(t)
+            elif t - self.since > step[2]:
+                self.failed = "%r did not show within %d s" % (step[1], step[2])
+                return "END"
+            return None
+        if what == "sleep":
+            if t - self.since >= step[1]:
+                self._next(t)
+            return None
+        self._next(t)
+        print("%s>>> %6.2f s  %s" % (self.prefix, t, " ".join(str(x) for x in step)), file=self.out, flush=True)
+        if what == "press":
+            return "P" + step[1].encode("latin-1").hex().upper()
+        if what == "key":
+            return "K" + step[1]
+        if what == "menu":
+            return "M%d" % step[1]
+        if what == "confirm":
+            return "C"
+        raise ValueError(step)
+
+    def _next(self, t):
+        self.i += 1
+        self.since = t
+
+
+def make_screen_sd(sd):
+    """An SD tree with the whole tool (main.lua and every page) and a radio.yml (LUA on AUX2, GPS on AUX1)."""
+    tool = os.path.join(sd, SD_TOOL.strip("/"))
+    os.makedirs(tool, exist_ok=True)
+    for f in os.listdir(TOOL_DIR):
+        if f.endswith(".lua"):
+            shutil.copyfile(os.path.join(TOOL_DIR, f), os.path.join(tool, f))
+    for name in os.listdir(tool):
+        if name.endswith(".luac"):
+            os.remove(os.path.join(tool, name))
+    os.makedirs(os.path.join(sd, "RADIO"), exist_ok=True)
+    with open(os.path.join(sd, "RADIO", "radio.yml"), "w") as fh:
+        fh.write("semver: 2.12.6\r\nboard: tx16smk3\r\ntimezoneMinutes: 0\r\ntimezone: -5\r\nadjustRTC: 1\r\n"
+                 "serialPort: \r\n   AUX1:\r\n      mode: GPS\r\n      power: 1\r\n"
+                 "   AUX2:\r\n      mode: LUA\r\n      power: 0\r\n")
+
+
+def screen_verdict(sc, script, kind):
+    """(ok, reasons): every step done, every "want" text seen, no "never" text ever shown."""
+    bad = []
+    if script.failed:
+        bad.append(script.failed)
+    elif script.i < len(sc["steps"]):
+        bad.append("stopped at step %d of %d" % (script.i + 1, len(sc["steps"])))
+    for w in sc.get("want", []):
+        if not any(shows(text, w) for _, text in script.timeline):
+            bad.append("never showed %r" % w)
+    for n in sc.get("never", []):
+        hits = [t for t, text in script.timeline if shows(text, n)]
+        if hits:
+            bad.append("showed %r at %.2f s" % (n, hits[0]))
+    return not bad, bad
+
+
+def run_screens(a, port, out=sys.stdout):
+    make_screen_sd(a.sd)
+    names = a.screen or SCREEN_ORDER
+    fd = open_tty(port)
+    results = []
+    try:
+        for name in names:
+            sc = SCREENS[name]
+            print("\n=== %s: %s" % (name, sc["desc"]), file=out, flush=True)
+            ring = a.mono_ring if sc["kind"] == "mono" else 512
+            radio = Radio(fd, a.sd, a.lua, period_ms=a.period_ms if sc["kind"] == "color" else 100, ring=ring, out=out)
+            script = StepScript(sc["steps"], out)
+            kv, logs, st = radio.run(a.screen_limit_s, script=SD_TOOL + "main.lua", screen=sc["kind"],
+                                     events=script.events, on_screen=script.on_screen)
+            ok, bad = screen_verdict(sc, script, sc["kind"])
+            errs = [l for l in logs if l.startswith("script error")]
+            if errs:
+                ok, bad = False, bad + errs
+            if st["tx_drops"] or st["rx_overruns"]:
+                ok = False
+                bad.append("%d TX bytes dropped, %d RX ring overruns" % (st["tx_drops"], st["rx_overruns"]))
+            print("    radio: %d run() calls, ring %d, max TX FIFO %d bytes, %d RX overruns, %d bytes in, %d out"
+                  % (st["runs"], ring, st["max_fifo"], st["rx_overruns"], st["rx_bytes"], st["tx_bytes"]), file=out)
+            print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": " + "; ".join(bad)), file=out,
+                  flush=True)
+            results.append((name, ok))
+            time.sleep(a.gap_s)
+    finally:
+        close_tty(fd)
+    print("\n=== summary", file=out)
+    for name, ok in results:
+        print("%s %s" % ("PASS" if ok else "FAIL", name), file=out)
+    return all(ok for _, ok in results)
+
+
 # ------------------------------------------------------------------------------------- the emulator
 EMU_SRC = ["link_handler", "lua_link", "update_session", "image_check", "sha256", "network_manager",
            "network_priority", "sync_diag", "civil_time", "sync_policy", "wifi_sync", "portal_networks"]
@@ -459,11 +670,33 @@ def build_emu(out_dir):
     return exe
 
 
+def emu_sync_args(a):
+    """The emulator's sync model options (screens, emu), when given."""
+    cmd = []
+    for opt in ("nets", "boot_sync", "scan_ms", "join_hold_ms", "join_ms", "ntp_ms", "link_scan_ms", "hold"):
+        v = getattr(a, opt, None)
+        if v is not None:
+            cmd += ["--" + opt.replace("_", "-"), str(v)]
+    return cmd
+
+
+def add_emu_sync_opts(p):
+    p.add_argument("--nets", help="emulator: SSIDs on its portal list (comma-separated)")
+    p.add_argument("--boot-sync", type=int, choices=[0, 1], help="emulator: a sync attempt at every boot")
+    p.add_argument("--scan-ms", type=int, help="emulator: an attempt's blocking scan (7000; round 3: 6800-7800)")
+    p.add_argument("--join-hold-ms", type=int, help="emulator: the join's start, loop blocked (350)")
+    p.add_argument("--join-ms", type=int, help="emulator: CONNECT after the scan (1500)")
+    p.add_argument("--ntp-ms", type=int, help="emulator: NTP (500)")
+    p.add_argument("--link-scan-ms", type=int, help="emulator: the link's SCAN (7000)")
+    p.add_argument("--hold", type=int, choices=[0, 1], help="emulator: the trial boot's 2 s sync hold (1)")
+
+
 def start_emu(a, log_path):
     exe = build_emu(a.work)
     cmd = [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)]
     if getattr(a, "busy_s", 0):
         cmd += ["--busy-s", str(a.busy_s)]  # Wi-Fi in use for that long from start: UBEGIN gets ER BUSY
+    cmd += emu_sync_args(a)
     log = open(log_path, "w")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True)
     line = p.stdout.readline()
@@ -501,12 +734,28 @@ def main(argv=None):
     r.add_argument("--emu-fw", default="0.2.0+emu", help="--emu: the version it runs at power-up")
     r.add_argument("--busy-s", type=int, default=0,
                    help="--emu: Wi-Fi busy for the first N s (a sync running): UBEGIN meets ER BUSY")
+    add_emu_sync_opts(r)
+    c = sub.add_parser("screens", help="run the REAL tool's screens headless (main.lua: color.lua, mono.lua)")
+    c.add_argument("port", nargs="?", help="the serial device the ESP32's link is on")
+    c.add_argument("--emu", action="store_true", help="against test/hw/esp32_emu.cpp on a pseudo-terminal")
+    c.add_argument("--screen", action="append", choices=SCREEN_ORDER, help="(repeatable; default: all)")
+    c.add_argument("--mono-ring", type=int, default=32, help="the monochrome radio's receive ring (32: 31 usable)")
+    c.add_argument("--period-ms", type=int, default=50, help="ms between the colour tool's run() calls")
+    c.add_argument("--screen-limit-s", type=float, default=90, help="a scenario's time limit")
+    c.add_argument("--gap-s", type=float, default=1.0, help="pause between scenarios")
+    c.add_argument("--lua", default=default_lua())
+    c.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"))
+    c.add_argument("--trial-s", type=int, default=20)
+    c.add_argument("--boot-ms", type=int, default=1500)
+    c.add_argument("--emu-fw", default="0.3.0+emu")
+    add_emu_sync_opts(c)
     e = sub.add_parser("emu", help="run the emulator alone (prints its PTY)")
     e.add_argument("--trial-s", type=int, default=20)
     e.add_argument("--boot-ms", type=int, default=1500)
     e.add_argument("--emu-fw", default="0.2.0+emu")
     e.add_argument("--busy-s", type=int, default=0, help="Wi-Fi busy for the first N s: UBEGIN meets ER BUSY")
     e.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"))
+    add_emu_sync_opts(e)
     i = sub.add_parser("image", help="write a synthetic app image")
     i.add_argument("out")
     i.add_argument("--version", required=True)
@@ -539,7 +788,30 @@ def main(argv=None):
         os.makedirs(a.work, exist_ok=True)
         exe = build_emu(a.work)
         os.execv(exe, [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)] +
-                 (["--busy-s", str(a.busy_s)] if a.busy_s else []))
+                 (["--busy-s", str(a.busy_s)] if a.busy_s else []) + emu_sync_args(a))
+    if a.cmd == "screens":
+        os.makedirs(a.work, exist_ok=True)
+        a.sd = os.path.join(a.work, "sd-screens")
+        chk = subprocess.run([a.lua, "-e", "if math.maxinteger ~= 2147483647 then os.exit(1) end"])
+        if chk.returncode != 0:
+            raise SystemExit("%s is not a Lua 5.3 built with -DLUA_32BITS (EdgeTX's): set --lua or $LUA" % a.lua)
+        emu = None
+        if a.emu:
+            if a.nets is None:
+                a.nets = "home,cafe"
+            emu, port = start_emu(a, os.path.join(a.work, "emu-screens.log"))
+            print("emulator on %s (log: %s)" % (port, os.path.join(a.work, "emu-screens.log")))
+        elif not a.port:
+            raise SystemExit("screens needs a serial port (or --emu)")
+        else:
+            port = a.port
+        try:
+            ok = run_screens(a, port)
+        finally:
+            if emu:
+                emu.terminate()
+                emu.wait(timeout=5)
+        return 0 if ok else 1
 
     # run
     if a.trial_s is None:

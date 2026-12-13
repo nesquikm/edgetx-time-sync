@@ -35,7 +35,7 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
 - **Sync now**: opens a sync window at once, as at power-up. The ESP32 can't answer while the attempt starts (about
-  3-7 s, at most ~11 s: Wi-Fi on and its scan): meanwhile the page says *Sync attempt starting...* and keeps asking.
+  3-8 s, at most ~11 s: Wi-Fi on and its scan): meanwhile the page says *Sync attempt starting...* and keeps asking.
   The same after the first network is added to an empty list (or any list change after the ESP32 gave up), which
   starts a sync at once.
 - **Test**: syncs now and narrates it: scanning, joining *network* (its place in your priority list, its signal),
@@ -110,7 +110,7 @@ widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet ru
   `/RADIO/radio.yml`), the difference, and whether EdgeTX will correct it (more than 20 s). *ENTER* sets the clock
   now, as on the colour tool, and says whether EdgeTX took it.
 - **Sync now**: starts a sync and follows it (joining Wi-Fi, NTP, synced or failed). The ESP32 doesn't answer for
-  about 3-7 s (at most ~11 s) while the attempt starts; the page says so and keeps waiting: one `STATUS` (and one
+  about 3-8 s (at most ~11 s) while the attempt starts; the page says so and keeps waiting: one `STATUS` (and one
   copy of it) and no `SYNC` sent again meanwhile, so nothing piles up that the 31-byte buffer would lose afterwards.
   It gives up only after 15 s without any reply.
 - **Networks**: the priority list (`*` = from `secrets.h`, fixed). *ENTER* on a portal entry: **Up**, **Down**,

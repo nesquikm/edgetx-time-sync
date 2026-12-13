@@ -161,9 +161,9 @@ All at tag v2.12.6:
   up to about 1 s behind. That is irrelevant next to the 20 s threshold.
 - Time zone and DST are the radio's settings, not ours.
 - With the defaults Wi-Fi may be active during the first **~3 minutes** after the ESP32 powers up (two attempts; the
-  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~4 s for a
+  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~8 s for a
   blocking scan to return). Wait about 3 minutes after power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1
-  (about 1 minute worst case, ≤ ~70 s: the ~3 s start delay, a scan of up to ~4 s, at most 30 s of joins
+  (about 1 minute worst case, ≤ ~71 s: the ~3 s start delay, a scan of up to ~8 s, at most 30 s of joins
   however many networks are known, and the 30 s NTP timeout). The setup portal, which only runs when you ask for
   it, is separate.
 - At most **5 networks** in the portal (a full list refuses new ones), and up to 3 of the known networks in range get

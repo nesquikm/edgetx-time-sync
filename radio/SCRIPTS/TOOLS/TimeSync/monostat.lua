@@ -56,7 +56,7 @@ function status.step(now)
   end
 end
 
--- Sync now: SYNC, then STATUS every second. The ESP32 is silent while the attempt starts (~3-7 s,
+-- Sync now: SYNC, then STATUS every second. The ESP32 is silent while the attempt starts (~3-8 s,
 -- at most ~11 s): mono.lua waits through it (no SYNC re-sent; TIMEOUT only after 15 s of silence).
 local sync = {}
 

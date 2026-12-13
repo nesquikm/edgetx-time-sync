@@ -28,10 +28,14 @@ M.FIFO_CAP = 480      -- the radio's 512-byte TX FIFO, with a margin (§7.3 rule
 M.DRAIN = 110         -- bytes per 10 ms tick the UART surely sends (11 bytes/ms; 115200 baud: 11.52)
 M.BUSY_RETRY = 200    -- ticks between UBEGINs while the ESP32's Wi-Fi is busy
 M.BUSY_GIVEUP = 18000 -- ticks (3 minutes) of ER BUSY, then give up
+M.HELLO_FIRST = 20    -- ticks from UAPPLY's OK to the first HELLO: the ESP32 restarts ~0.1 s after the OK
+                      -- and is up ~0.5 s later; a HELLO it misses times out (1 s) and goes again, so the
+                      -- second comes at ~1.2 s, inside the 2 s that a trial boot holds its first sync attempt
+                      -- for the confirmation (spec §7.4; before: the first at 1 s, the second at ~2 s)
 M.HELLO_EVERY = 100   -- ticks between HELLOs after UAPPLY
 M.REBOOT_WAIT = 3000  -- ticks (30 s) to wait for the restarted ESP32
 M.SILENCE = 1500      -- ticks: no reply at all for 15 s = no answer (spec §5): until then a TIMEOUT
-                      -- is a busy ESP32 (a sync attempt's start: ~3-7 s, at most ~11 s)
+                      -- is a busy ESP32 (a sync attempt's start: ~3-8 s, at most ~11 s)
 M.MAX_FILES = 20      -- files listed (each costs two small reads)
 M.EST_RATE = 4000     -- bytes/s for the "about N minutes" estimate (test/lua models ~4.1 KB/s)
 
@@ -455,7 +459,7 @@ function M.new_transfer(o)
   local hello_at, hello_busy, on_hello, on_uinfo
   local function to_reboot()
     t.phase, t.reboot_t = "reboot", now
-    hello_at, hello_busy = now + M.HELLO_EVERY, false
+    hello_at, hello_busy = now + M.HELLO_FIRST, false
   end
 
   on_uapply = function(res)

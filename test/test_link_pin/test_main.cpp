@@ -198,6 +198,10 @@ struct Esp {
     int64_t nmeaJitterMax = 0;  // the NMEA task runs up to this late each period
     bool newline = true;        // the lone LF + settle after a switch (control runs turn it off)
     uint32_t seed = 7;
+    // The NMEA task can't run in [stallAt, stallAt + stallLen) (higher-priority
+    // Wi-Fi work at a join's start, bench round 3); 0 = never.
+    int64_t stallAt = 0, stallLen = 0;
+    bool dropLate = false;  // control: the firmware before round 4 dropped output after kLinkPinWaitMs
   };
   Options opt;
   Lcg rnd;
@@ -217,10 +221,14 @@ struct Esp {
   int64_t nextLoop = 0;
   int requests = 0;  // valid requests seen
   int dropped = 0;   // outputs dropped in NMEA mode
+  int lateDropped = 0;  // outputs dropped because the hand-over came late (dropLate only)
+  int heldCount = 0;  // outputs held for a late hand-over (link_pin.h HeldOutput)
+  int readWhileHeld = 0;  // bytes fed while output was held (must stay 0)
   int replies = 0;   // outputs sent
   std::vector<int64_t> newlineAt, replyAt;
   // The loop task's state while it blocks in linkSend().
   enum class Wait { None, Pin, Settle } wait = Wait::None;
+  HeldOutput heldOut;
   int64_t waitSince = 0;
   std::string held;
   bool lfBeforeReply = false;
@@ -278,15 +286,36 @@ struct Esp {
     }
     if (wait == Wait::Pin) {
       if (!pin.linkReady()) {
-        if (t - waitSince < 300 * kMs) return t + kMs;  // delay(1)
-        ++dropped;
+        if (t - waitSince < static_cast<int64_t>(kLinkPinWaitMs) * kMs) return t + kMs;  // delay(1)
         wait = Wait::None;
-        held.clear();
+        if (opt.dropLate) {
+          ++lateDropped;
+          held.clear();
+        } else {
+          // linkSend() keeps it: the loop goes on, reads nothing more
+          heldOut.hold(held.size(), ms(t));
+          ++heldCount;
+          return t + kLoopDelay;
+        }
       } else if (!afterReady(t)) {
         return waitSince + kLinkSettleMs * kMs;
       }
     }
+    if (heldOut.held()) {  // linkPoll(): flushHeldOutput()
+      if (pin.linkReady()) {
+        heldOut.clear();
+        waitedForPin = true;
+        if (!afterReady(t)) return waitSince + kLinkSettleMs * kMs;
+      } else if (heldOut.stale(ms(t))) {
+        heldOut.clear();
+        held.clear();
+        ++lateDropped;
+      } else {
+        return t + kLoopDelay;  // nothing is read, the partial-line timer doesn't run either
+      }
+    }
     while (rxNext < rx.size() && rx[rxNext].at <= t) {
+      if (heldOut.held()) ++readWhileHeld;
       const size_t n = h.feed(rx[rxNext++].b);
       if (n == 0) continue;
       const bool request = h.lastLine() == LineKind::Request;
@@ -336,6 +365,9 @@ struct Esp {
       if (periodAt < 0) {  // when the task really runs this period
         const int64_t late = opt.nmeaJitterMax > 0 ? rnd.range(0, opt.nmeaJitterMax / kMs) * kMs : 0;
         periodAt = nextPeriod + late;
+        if (opt.stallLen > 0 && periodAt >= opt.stallAt && periodAt < opt.stallAt + opt.stallLen) {
+          periodAt = opt.stallAt + opt.stallLen;  // held off: it runs once the stall ends
+        }
       }
       const int64_t p = periodAt;
       const int64_t l = nextLoop;
@@ -957,6 +989,79 @@ static void test_hold_edges() {
   checkWholeSentences(esp, esp.linkPin());
 }
 
+// The NMEA task held off for longer than kLinkPinWaitMs right when the first
+// request comes (bench round 3: the hand-over took more than 300 ms
+// during a join, and the reply was dropped): the reply is held, not dropped,
+// goes out once the pin is the link's (lone LF, settle, then TIME rebuilt from
+// the clock), within the client's 1 s timeout, and nothing more is read
+// meanwhile. The control (the old drop) loses the first try.
+static void test_late_hand_over_holds_the_reply() {
+  int cases = 0;
+  for (int64_t stall : {400 * kMs, 550 * kMs, 700 * kMs}) {
+    for (int64_t phase = 0; phase < 100 * kMs; phase += 13 * kMs) {
+      for (bool control : {false, true}) {
+        Esp::Options o;
+        o.nmeaJitterMax = 5 * kMs;
+        o.seed = static_cast<uint32_t>(phase / kMs) + 1;
+        o.stallAt = 3 * kSec + phase - 10 * kMs;  // starts just before the request's LF
+        o.stallLen = stall;
+        o.dropLate = control;
+        Esp esp(o);
+        LuaRadio radio;
+        radio.seed = o.seed;
+        radio.asks = {3 * kSec + phase};
+        radio.run(esp, 8 * kSec);
+        TEST_ASSERT_EQUAL_INT(1, radio.ok);
+        if (control) {
+          TEST_ASSERT_EQUAL_INT(1, esp.lateDropped);
+          TEST_ASSERT_EQUAL_INT(0, radio.firstTryOk);  // the re-send 1 s later got it
+          continue;
+        }
+        TEST_ASSERT_EQUAL_INT(0, esp.lateDropped);
+        TEST_ASSERT_EQUAL_INT(1, esp.heldCount);
+        TEST_ASSERT_EQUAL_INT(0, esp.readWhileHeld);
+        TEST_ASSERT_EQUAL_INT(1, radio.firstTryOk);
+        TEST_ASSERT_EQUAL_INT(1, esp.requests);
+        TEST_ASSERT_EQUAL_UINT(1, esp.replyAt.size());
+        // After the stall, with the lone LF and the settle wait first.
+        TEST_ASSERT_TRUE(esp.replyAt[0] >= o.stallAt + stall);
+        TEST_ASSERT_EQUAL_UINT(1, esp.newlineAt.size());
+        TEST_ASSERT_TRUE(esp.replyAt[0] - esp.newlineAt[0] >= static_cast<int64_t>(kLinkSettleMs) * kMs);
+        TEST_ASSERT_TRUE(esp.replyAt[0] - (3 * kSec + phase) < 1 * kSec);
+        // TIME tells the clock as the reply goes out, not when it was asked.
+        Frame f;
+        const std::string& r = radio.replies[0];
+        TEST_ASSERT_TRUE(parseLine(r.data(), r.size(), kMaxReplyLine, kMaxReplyFields, f) == Parse::Ok);
+        int32_t utc = 0;
+        TEST_ASSERT_TRUE(decodeInt(f.field[0], f.fieldLen[0], 1, INT32_MAX, &utc));
+        const int64_t want = (esp.host.utcAtZero * kSec + esp.replyAt[0] + kSec / 2) / kSec;
+        TEST_ASSERT_EQUAL_INT64(want, utc);
+        checkNoCutBytes(esp);
+        checkWholeSentences(esp, esp.linkPin());
+        ++cases;
+      }
+    }
+  }
+  TEST_ASSERT_TRUE(cases >= 20);
+}
+
+// HeldOutput itself: held until cleared, stale after kLinkHeldMaxMs (wrap-safe).
+static void test_held_output() {
+  HeldOutput h;
+  TEST_ASSERT_FALSE(h.held());
+  TEST_ASSERT_FALSE(h.stale(123));
+  h.hold(42, 0xFFFFFF00u);
+  TEST_ASSERT_TRUE(h.held());
+  TEST_ASSERT_EQUAL_UINT(42, h.size());
+  TEST_ASSERT_EQUAL_UINT32(0x200, h.heldMs(0x100u));
+  TEST_ASSERT_FALSE(h.stale(0xFFFFFF00u + kLinkHeldMaxMs - 1));
+  TEST_ASSERT_TRUE(h.stale(0xFFFFFF00u + kLinkHeldMaxMs));
+  h.clear();
+  TEST_ASSERT_FALSE(h.held());
+  TEST_ASSERT_EQUAL_UINT32(0, h.heldMs(5));
+  TEST_ASSERT_TRUE(kLinkPinWaitMs >= 300);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_auto_pin_state_machine);
@@ -967,5 +1072,7 @@ int main() {
   RUN_TEST(test_control_without_newline_the_first_reply_suffers);
   RUN_TEST(test_hold_time_and_return_to_nmea);
   RUN_TEST(test_hold_edges);
+  RUN_TEST(test_late_hand_over_holds_the_reply);
+  RUN_TEST(test_held_output);
   return UNITY_END();
 }

@@ -15,7 +15,7 @@
 --    without a request (the ESP32's auto mode resets the window after 90 s), and drains the port
 --    before each request. TIME is never paced, nor any reply of at most 30 bytes.
 --  * A silence is a hold-up, not a lost line (spec §5: a sync attempt's start keeps the ESP32 from
---    answering for ~3-7 s, at most ~11 s): whatever is sent meanwhile is answered afterwards, back to
+--    answering for ~3-8 s, at most ~11 s): whatever is sent meanwhile is answered afterwards, back to
 --    back, and more than 31 bytes of that is lost. So during a silence the tool sends the request
 --    once more (an identical copy queued behind the first gets no reply of its own; never SYNC) and
 --    no second "+" for the same piece (every copy would get it), and gives up only after 15 s

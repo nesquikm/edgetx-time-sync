@@ -31,6 +31,7 @@
 // reroute may still come.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace tsync {
@@ -41,6 +42,41 @@ namespace link {
 // worse) has read the NMEA fragments out of its RX ring (32 bytes on
 // monochrome radios) before the reply arrives.
 constexpr uint32_t kLinkSettleMs = 100;
+
+// linkSend() (src/main.cpp) waits this long in one go for the NMEA task to
+// hand the pin over (it does so at its next 100 ms period).
+constexpr uint32_t kLinkPinWaitMs = 300;
+// Output whose hand-over came later than kLinkPinWaitMs is kept (HeldOutput)
+// and goes out once the pin is the link's, for up to this long: a client
+// gives up after 15 s without any reply anyway.
+constexpr uint32_t kLinkHeldMaxMs = 15000;
+
+// Output (a reply, or a piece of one: Handler::reply()) that waits for the
+// pin. Until bench round 3 linkSend() dropped it after kLinkPinWaitMs: on a
+// trial boot whose confirmation (an otadata write) came during the join, the
+// NMEA task was held off for longer than that, and the reply to the radio's
+// HELLO was lost (2026-12-13; the tool re-sent and recovered after
+// ~1 s). Now the loop keeps it and reads nothing more meanwhile (so
+// Handler::reply() stays what it is), runs on (the sync schedule waits too),
+// and sends it at the first poll that finds the pin ready (the lone LF and
+// the settle wait first, if due, and TIME rebuilt from the clock).
+class HeldOutput {
+ public:
+  void hold(size_t n, uint32_t nowMs) {
+    n_ = n;
+    sinceMs_ = nowMs;
+  }
+  bool held() const { return n_ > 0; }
+  size_t size() const { return n_; }
+  // Held for longer than kLinkHeldMaxMs: drop it (and log it).
+  bool stale(uint32_t nowMs) const { return held() && nowMs - sinceMs_ >= kLinkHeldMaxMs; }
+  uint32_t heldMs(uint32_t nowMs) const { return held() ? nowMs - sinceMs_ : 0; }
+  void clear() { n_ = 0; }
+
+ private:
+  size_t n_ = 0;
+  uint32_t sinceMs_ = 0;
+};
 
 enum class PinMode : uint8_t { Nmea, Link };
 enum class PinSwitch : uint8_t { None, ToLink, ToNmea };

@@ -113,7 +113,7 @@ local function world(o)
     log = {}, pending = nil, online = true, rxwin = true, blind_until = 0, plus = 0, portal_open = false,
   }
   W.esp = E
-  W.radio = o.rtc or (1765000000 + 2 * 3600) -- local time: UTC + 2 h (radio.yml timezone: 2)
+  W.radio = o.rtc or (1765000000 - 5 * 3600) -- local time: UTC - 5 h (radio.yml timezone: -5)
   local queue = {} -- {at, bytes}
   local function deliver(bytes)
     W.rx = W.rx .. bytes
@@ -317,7 +317,7 @@ local function world(o)
         local d = W.pushes[#W.pushes - 1].v
         local utc = ST.days_from_civil((d >> 24) + 2000, (d >> 16) & 255, (d >> 8) & 255) * 86400 +
           (v >> 24) * 3600 + ((v >> 16) & 255) * 60 + ((v >> 8) & 255)
-        local tz = 2 * 3600
+        local tz = -5 * 3600
         if math.abs(W.radio - tz - utc) > 20 then W.radio = utc + tz W.adjusted = (W.adjusted or 0) + 1 end
       end
       return false
@@ -399,7 +399,7 @@ end
 local function yml(o)
   o = o or {}
   local t = { "semver: 2.12.6", "board: boxer", "currModelFilename: \"model1.yml\"" }
-  if o.tz ~= false then t[#t + 1] = "timezone: " .. (o.tz or 2) end
+  if o.tz ~= false then t[#t + 1] = "timezone: " .. (o.tz or -5) end
   if o.tzm then t[#t + 1] = "timezoneMinutes: " .. o.tzm end
   t[#t + 1] = "adjustRTC: " .. (o.adj or 1)
   if o.gfoff then t[#t + 1] = "radioGFDisabled: " .. o.gfoff end
@@ -590,7 +590,7 @@ local function utc_of_push(W, i)
     ((t >> 16) & 255) * 60 + ((t >> 8) & 255)
 end
 
-do -- the clocks agree (radio = UTC + 2 h, radio.yml timezone 2): fine
+do -- the clocks agree (radio = UTC - 5 h, radio.yml timezone -5): fine
   local W = world({ yml = yml() })
   W.start() W.open(2)
   eq(W.title, "TimeSync Test clock", "test: title")
@@ -605,7 +605,7 @@ do -- the clocks agree (radio = UTC + 2 h, radio.yml timezone 2): fine
 end
 
 do -- 3 min off: the verdict, ENTER sets it (fresh TIME first), EdgeTX takes it, the page says so
-  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185 })
+  local W = world({ yml = yml(), rtc = 1765000000 - 5 * 3600 - 185 })
   W.start() W.open(2)
   check(W.wait("Difference -3 min 5 s"), "off: difference -3 min 5 s: " .. W.text())
   check(has(W.text(), "ENTER: set the clock now."), "off: ENTER offered")
@@ -623,7 +623,7 @@ do -- 3 min off: the verdict, ENTER sets it (fresh TIME first), EdgeTX takes it,
 end
 
 do -- EdgeTX doesn't take it (its once-a-minute check used up, Adjust RTC off): said, with what to check
-  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185, adjust = false })
+  local W = world({ yml = yml(), rtc = 1765000000 - 5 * 3600 - 185, adjust = false })
   W.start() W.open(2)
   check(W.wait("ENTER: set the clock now."), "not taken: offered")
   W.key(EVT.ENTER)
@@ -633,7 +633,7 @@ do -- EdgeTX doesn't take it (its once-a-minute check used up, Adjust RTC off): 
 end
 
 do -- no Date sensor in the model: no push, the page says where to go
-  local W = world({ yml = yml(), rtc = 1765000000 + 2 * 3600 - 185, sensors = {} })
+  local W = world({ yml = yml(), rtc = 1765000000 - 5 * 3600 - 185, sensors = {} })
   W.start() W.open(2)
   check(W.wait("ENTER: set the clock now."), "no sensor: offered")
   W.key(EVT.ENTER)
@@ -643,7 +643,7 @@ do -- no Date sensor in the model: no push, the page says where to go
 end
 
 do -- 23:59 UTC: no push (EdgeTX skips the minute); the ESP32 without time; radio.yml unreadable
-  local W = world({ yml = yml(), rtc = 1765065570 + 2 * 3600 - 300 })
+  local W = world({ yml = yml(), rtc = 1765065570 - 5 * 3600 - 300 })
   W.E.utc = 1765065570 -- 2025-12-06 23:59:30 UTC
   W.E.utc_live = false
   W.start() W.open(2)

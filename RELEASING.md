@@ -20,7 +20,8 @@ build time.
    pre-release with the release set: `merged-<env>.bin` (the first install over USB, at 0x0) and
    `update-<env>.bin` (an update over USB that keeps the settings, at 0xe000) for all four environments,
    `firmware-<env>.bin` for the two NMEA ones (`xiao_esp32c3`, `supermini_esp32c3`), `TimeSync-lua-X.Y.Z.zip`
-   and `SHA256SUMS`, with
+   (the radio's scripts as on the SD card: the tool in `SCRIPTS/TOOLS/TimeSync/` and the LUA-only route's
+   background clock `SCRIPTS/FUNCTIONS/tsync.lua`) and `SHA256SUMS`, with
    [.github/release-notes.md](.github/release-notes.md) as its text. Check the release page when it's done.
 
 ## What the workflow checks

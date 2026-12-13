@@ -34,12 +34,16 @@ it also says whether the ESP32 is still trying or gave up for this power-up.
 
 --rxwin W (16..200) emulates a monochrome radio, whose LUA port buffers only 31
 bytes: the tool first sends RXWIN W, then reads every reply longer than W bytes
-piece by piece, asking for each next piece with a "+<offset>" line (docs/lua-link.md,
-section 3.1). It warns if more than W bytes (plus the LFs of a pin switch) arrive
-after one request or "+" line (30 for replies of at most 30 bytes, which are never
-paced): a real monochrome radio would have lost them. After
-a timeout it sends RXWIN again (the ESP32 may have restarted). `update` keeps up to
-four UDATA lines in flight even then (a monochrome radio must keep one).
+piece by piece, asking for each next piece once with a "+<offset>" line
+(docs/lua-link.md, section 3.1). It warns if more than W bytes (plus the LFs of a
+pin switch) arrive after one request or "+" line (30 for replies of at most 30
+bytes, which are never paced): a real monochrome radio would have lost them. Its
+timeouts follow the monochrome tool (mono.lua, section 6.2): when nothing at all
+came (the ESP32 is busy, e.g. a sync attempt's scan), it re-sends the same line
+(same id) once, sends no RXWIN and no second "+", and waits until 15 s without any
+reply; RXWIN goes again only after bytes that made no whole reply, a "+" piece
+still missing 12 s later, or 80 s without a request. `update` keeps up to four
+UDATA lines in flight even then (a monochrome radio must keep one).
 Without --rxwin it sends RXWIN 0 first (whole replies; again after a timeout that
 ended in a cut reply), so a window that an earlier --rxwin session (or a monochrome
 radio) left on the ESP32 can't cut the replies; a firmware without RXWIN answers
@@ -56,8 +60,8 @@ stream while no link client talks.
 once: scanning, joining "<ssid>" (its place in the try order, signal, candidate c of
 n heard), waiting for NTP, a failed attempt and why, then "synced via <ssid>" with
 the ESP32's UTC time, or "failed: <reason>" with advice. The ESP32 can't answer
-while a sync attempt starts (Wi-Fi on plus its blocking scan: ~4 s measured, up to
-~11 s): a few timeouts are normal; 15 s without any reply ends the test. It gives up after 190 s. --compare-clock adds this computer's clock minus
+while a sync attempt starts (Wi-Fi on plus its blocking scan: ~7-8 s measured, up
+to ~11 s): a few timeouts are normal; 15 s without any reply ends the test. It gives up after 190 s. --compare-clock adds this computer's clock minus
 the ESP32's (good to +-1-2 s). `diag` prints one DIAG: the newest window, its
 attempt, the network being joined, the last failure and the Wi-Fi driver's reason.
 A firmware older than DIAG answers ER UNKNOWN: `diag` says so, `test` falls back to
@@ -83,7 +87,7 @@ fields of ADD/PPWSET lines as <hidden> (also lines received back, e.g. from an e
 adapter), and in a line that doesn't parse they mask every run of hex digits.
 
 When the ESP32 can't answer (docs/lua-link.md section 5): while a sync attempt
-starts (~4 s, up to ~11 s: right after power-up, after SYNC, after the first ADD
+starts (~7-8 s, up to ~11 s: right after power-up, after SYNC, after the first ADD
 to an empty list, and 30 s later for a second attempt), and while it boots.
 `sync`, `scan`, `test` and `update` wait such a silence out (up to 15 s without any
 reply, sending the request again meanwhile); a one-shot command (`hello`, `status`,
@@ -648,7 +652,7 @@ class NoReply(LinkError):
 
 # The longest the ESP32 goes without answering while it works normally (docs/lua-link.md section 5, "When the
 # ESP32 can't answer"): a sync attempt's start (Wi-Fi on, then its blocking scan) takes up to ~11 s (measured:
-# ~4 s). No reply for this long in a row: it stopped answering.
+# 7.1-7.6 s, bench round 3). No reply for this long in a row: it stopped answering.
 SILENCE_S = 15.0
 QUIET_TEXT = "no answer: the ESP32 can't answer while a sync attempt starts (up to ~11 s); waiting"
 
@@ -657,19 +661,34 @@ def call_patient(link, tokens, silence=SILENCE_S, on_quiet=None):
     """link.call(tokens), but no reply means "busy" until `silence` s have passed without one: the request goes
     out again meanwhile, with a new id. Only for commands that are safe to run twice (reads, SYNC, SCAN, UBEGIN):
     the ESP32 keeps requests sent while it was busy and answers them afterwards (late replies to the old ids are
-    ignored). on_quiet(): called at the first no-reply. NoReply after `silence` s without any reply."""
+    ignored). on_quiet(): called at the first no-reply. NoReply after `silence` s without any reply.
+
+    With --rxwin (a monochrome radio's client, section 6.2) Link.request() itself waits out a silence of up to
+    `silence` s with the SAME id (one re-send of the identical line, nothing else), so this takes no new id
+    during a silence: a second id would be a second line queued behind the first, and its reply a second
+    burst into a 31-byte ring (bench round 3, bug 1)."""
     start = link.clock()
-    told = False
-    while True:
-        try:
-            return link.call(tokens)
-        except NoReply:
-            if link.clock() - start >= silence:
-                raise NoReply("no reply to %s for %d s: the ESP32 stopped answering (check its power and the "
-                              "wiring)" % (tokens[0], silence))
-            if on_quiet is not None and not told:
-                told = True
-                on_quiet()
+    told = [False]
+
+    def quiet():
+        if on_quiet is not None and not told[0]:
+            told[0] = True
+            on_quiet()
+    paced = bool(getattr(link, "rxwin", None))
+    if paced:
+        link.on_quiet, link.silence = quiet, silence
+    try:
+        while True:
+            try:
+                return link.call(tokens)
+            except NoReply:
+                if link.clock() - start >= silence:
+                    raise NoReply("no reply to %s for %d s: the ESP32 stopped answering (check its power and "
+                                  "the wiring)" % (tokens[0], silence))
+                quiet()
+    finally:
+        if paced:
+            link.on_quiet, link.silence = None, SILENCE_S
 
 
 class ErReply(Exception):
@@ -688,7 +707,14 @@ class Link:
     reset_input_buffer; read() returns within a short port timeout).
 
     rxwin (16..200): reply pacing like a monochrome radio (section 3.1): RXWIN first, then
-    each reply longer than rxwin bytes is read piece by piece ("+<offset>" lines).
+    each reply longer than rxwin bytes is read piece by piece ("+<offset>" lines), each piece
+    asked for once. Timeouts as mono.lua handles them (section 6.2): bytes came but no whole
+    reply (noise, a cut line, a restart that forgot the window), or a "+" piece still missing
+    LOST_S after its last bytes: RXWIN again, then the same line (3 tries); NOTHING came (the
+    ESP32 is busy: a sync attempt's scan): the same line (same id) once more, no RXWIN, no second
+    "+", and wait until `silence` s without any reply (NoReply then); IDLE_S without a request:
+    RXWIN again first (auto mode resets the window after 90 s). So a silence leaves at most
+    the request and one identical copy queued, which the firmware answers once.
     rxwin 0: whole replies, and RXWIN 0 before the first request, so a window an earlier client
     left behind can't cut the replies (round 2, B2); again before a re-send whose timeout ended in
     a reply's first piece without its LF (a window still set). Sent once otherwise: a restart sets
@@ -696,8 +722,9 @@ class Link:
     None: never send RXWIN (library use)."""
 
     PIECE_GAP = 0.05      # s without a byte in a partial line: ask for the next piece
-    PIECE_REASK = 0.3     # s without an answer to a "+" line: ask again (same offset)
     WHOLE_MAX = 30        # bytes: a reply this short (TIME's, RXWIN's, OK STARTED...) is never paced
+    LOST_S = 12.0         # rxwin: a piece still missing this long after the reply's last bytes won't come
+    IDLE_S = 80.0         # rxwin: no request for this long: RXWIN again first (section 3.1 step 1)
 
     # Re-sends of the same line (docs/lua-link.md section 3).
     TRIES = 3                        # sends that got no reply, ER CRC or ER FORMAT
@@ -724,6 +751,11 @@ class Link:
         self.next_id = start_id if start_id is not None else random.randint(1, 0xFFFF)
         self.buf = b""
         self.drained = False
+        self.silence = SILENCE_S      # rxwin: no reply at all for this long: NoReply
+        self.on_quiet = None          # rxwin: called at a request's first timeout without any byte
+        self.asked_off = None         # rxwin: the offset the last "+" asked for (each piece once)
+        self.reply_rx_at = None       # rxwin: when bytes of a reply ("TS...") last arrived
+        self.last_request_at = None   # rxwin: when the last request was made (IDLE_S)
 
     def _take_id(self):
         rid = self.next_id
@@ -743,12 +775,19 @@ class Link:
         self.port.write(data)
         self.rx_since_send = 0
 
+    def _send_line(self, line, shown):
+        if self.verbose:
+            self.log("> " + shown)
+        self._write(line)
+        self.asked_off = None
+
     def read_line(self, deadline, pace=False):
         """The next non-empty line (bytes, no terminator) before `deadline`, or None.
 
         pace: with rxwin set, a partial line that stops growing is a paced reply: ask for the
-        rest with "+<bytes so far>", and give each piece the full timeout again."""
-        last_rx = asked = self.clock()
+        rest with "+<bytes so far>" (once per piece: a second "+" would be answered too), and
+        give each piece the full timeout again."""
+        last_rx = self.clock()
         while True:
             m = re.search(rb"[\r\n]", self.buf)
             while m:
@@ -776,15 +815,16 @@ class Link:
                     # A piece of a reply: the next one gets the full timeout again. Noise (a
                     # wrong pin, NMEA read at 115200) doesn't keep the timeout from firing.
                     deadline = max(deadline, last_rx + self.timeout)
+                    self.reply_rx_at = last_rx
             elif (pace and self.rxwin and self.buf.startswith(b"TS") and now - last_rx >= self.PIECE_GAP
-                  and (asked <= last_rx or now - asked >= self.PIECE_REASK)):
+                  and self.asked_off != len(self.buf)):
                 # Only a reply's start is asked for more, never noise without an LF.
                 self._check_window()
                 ask = b"+%d\n" % len(self.buf)
                 if self.verbose:
                     self.log("> " + ask.decode().rstrip("\n"))
                 self._write(ask)
-                asked = self.clock()
+                self.asked_off = len(self.buf)
 
     def _check_window(self):
         """With rxwin: warn if more bytes came after the last line sent than a monochrome
@@ -806,6 +846,8 @@ class Link:
         """
         if not self.drained:
             self.drain()
+        if self.rxwin:
+            return self._request_paced(tokens, tries_max)
         self._ensure_window()
         rid = "%04X" % self._take_id()
         line = encode_line(rid, tokens, request=True)
@@ -820,10 +862,9 @@ class Link:
             reply = self._await(rid)
             more = tries < (tries_max or self.TRIES)
             if reply is None:
-                # The ESP32 may have restarted: a window W is gone, so it goes again before the re-send.
                 # Window 0 is a restart's own state, so it goes again only when the timeout looks like a
                 # window someone else left: a reply's start without its LF (a paced first piece).
-                if self.rxwin or (self.rxwin == 0 and self.buf.startswith(b"TS")):
+                if self.rxwin == 0 and self.buf.startswith(b"TS"):
                     self.window_set = False
                 self.buf = b""              # a partial line (a paced reply's pieces) is stale now
                 if more:
@@ -843,16 +884,87 @@ class Link:
                 continue
             return reply
 
+    def _request_paced(self, tokens, tries_max=None):
+        """request() with --rxwin: the timeouts of a monochrome radio's tool (mono.lua, section 6.2; see the
+        class docstring). NoReply after `self.silence` s without any reply, or after the tries when bytes
+        kept coming without a reply."""
+        now = self.clock()
+        if self.last_request_at is not None and now - self.last_request_at >= self.IDLE_S:
+            self.window_set = False     # the pin may have gone back to NMEA, the window with it
+        self.last_request_at = now
+        self._ensure_window()
+        rid = "%04X" % self._take_id()
+        line = encode_line(rid, tokens, request=True)
+        shown = redact(line)
+        tries_max = tries_max or self.TRIES
+        backoffs = 0
+        once = False                    # the one re-send during a silence
+        told = False
+        self.resent = False
+        heard = self.clock()            # a silence counts from the request, or the last reply bytes
+        self.reply_rx_at = None
+        self._send_line(line, shown)
+        tries = 1
+        while True:
+            r = self.next_reply(self.clock() + self.timeout, (rid,))
+            if r is not None:
+                reply = r[1]
+                code = reply[1] if reply[0] == "ER" and len(reply) > 1 else None
+                if code in self.AT_ONCE and tries < tries_max:
+                    tries += 1
+                    self.resent = True
+                    self._send_line(line, shown)
+                    continue
+                if code in self.BACKOFF and backoffs < self.MAX_BACKOFFS:
+                    backoffs += 1
+                    self.sleep(self.BACKOFF[code])
+                    self._send_line(line, shown)
+                    continue
+                return reply
+            now = self.clock()
+            if self.reply_rx_at is not None:
+                heard = max(heard, self.reply_rx_at)
+            partial = self.buf.startswith(b"TS")
+            got = self.rx_since_send > 0
+            lost = partial and now - heard >= self.LOST_S
+            if (got or lost) and tries < tries_max:
+                # Noise, a damaged or cut reply (a restart forgets the window), or a piece that won't
+                # come: RXWIN again, then the same line.
+                tries += 1
+                self.resent = True
+                self.window_set = False
+                self.buf = b""
+                self._ensure_window()
+                self._send_line(line, shown)
+                continue
+            if not got and now - heard < self.silence:
+                # Silent: the ESP32 is busy (a sync attempt's scan, section 5). It keeps a half-sent reply
+                # and answers what queued afterwards: one identical copy (never SYNC, nor while a piece
+                # is pending), no RXWIN, no second "+".
+                if self.on_quiet is not None and not told:
+                    told = True
+                    self.on_quiet()
+                if not (once or partial or tokens[0] == "SYNC"):
+                    once = True
+                    self.resent = True
+                    self._send_line(line, shown)
+                continue
+            self.buf = b""
+            raise NoReply("no reply to %s (%d tries, %.0f s without any reply; the ESP32 can't answer for up "
+                          "to ~11 s while a sync attempt starts)" % (tokens[0], tries, now - heard))
+
     def _ensure_window(self):
-        """RXWIN <rxwin> before the first request and after every timeout (section 3.1), unless
-        rxwin is None."""
+        """RXWIN <rxwin> before the first request (section 3.1), unless rxwin is None; again when
+        window_set was cleared: with rxwin W after bytes without a reply, a lost piece, or IDLE_S
+        without a request; with rxwin 0 after a cut reply."""
         if self.rxwin is None or self.window_set or self.in_window:
             return
         self.in_window = True
         resent = self.resent            # RXWIN's own request() resets it: the caller's re-send
         d = None                        # state must survive (PORTAL/UAPPLY take a re-sent ER as OK)
         try:
-            d = self.call(["RXWIN", str(self.rxwin)], tries_max=1)
+            # With a window W, RXWIN is the request until it is answered (mono.lua): 3 tries against noise.
+            d = self.call(["RXWIN", str(self.rxwin)], tries_max=None if self.rxwin else 1)
         except ErReply as e:
             if e.err == "UNKNOWN":
                 if self.rxwin:
@@ -861,7 +973,11 @@ class Link:
             # Any other ER (PORTAL, CRC, RATE...): no window yet. The request itself goes out and
             # gets its own answer (during the portal: ER PORTAL, which a re-sent PORTAL takes as OK).
         except LinkError:
-            # No reply: with a window W the request after it tries again. RXWIN 0 counts as sent: an
+            # With a window W nothing else goes out until RXWIN is answered (mono.lua does the same: a
+            # request queued behind an unanswered RXWIN would be a second reply in one burst).
+            if self.rxwin:
+                raise
+            # No reply. RXWIN 0 counts as sent: an
             # ESP32 that was busy (a scan) still reads it from its RX buffer, and one that restarted
             # is at 0 anyway; so a silent ESP32 costs one extra second, not one per request.
             if self.rxwin == 0:
@@ -1121,7 +1237,7 @@ def cmd_sync(link, a, out):
     seen_running = d["result"] == "RUNNING"
     last_state = None
     while True:
-        # Right after SYNC the attempt starts (Wi-Fi on + its blocking scan): the ESP32 is silent for ~4 s
+        # Right after SYNC the attempt starts (Wi-Fi on + its blocking scan): the ESP32 is silent for ~7-8 s
         # (measured), up to ~11 s; a second attempt 30 s later does the same.
         s = call_patient(link, ["STATUS"], on_quiet=quiet)
         if s["state"] != last_state:
@@ -1774,7 +1890,8 @@ def build_parser():
     ap.add_argument("--timeout", type=float, default=1.0, help="seconds to wait for a reply (default 1.0)")
     ap.add_argument("--rxwin", type=int, default=0, metavar="W",
                     help="pace replies like a monochrome radio: RXWIN W (16..200) first, then read each "
-                         "reply in pieces of at most W bytes")
+                         "reply in pieces of at most W bytes; during a silence re-send the same line once "
+                         "and wait up to 15 s (no RXWIN), as the monochrome tool does")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="print every line sent/received (passwords hidden, also in lines echoed back)")
     sub = ap.add_subparsers(dest="command", metavar="COMMAND")
@@ -2347,8 +2464,9 @@ def client_checks():
     check(encode_text(pw) not in text and pw.decode() not in text, "-v: password shown")
     check("> TS1 1234 ADD 6C6162 <hidden>*" in text, "-v: ADD line not shown hidden: %r" % logs)
     check("> TS1 1234 PPWSET <hidden>*" in text, "-v: PPWSET line not shown hidden: %r" % logs2)
-    # 7. --rxwin: RXWIN first, a paced reply read piece by piece, a lost piece asked again,
-    #    RXWIN again after a timeout (the ESP32 restarted), and firmware without RXWIN.
+    # 7. --rxwin: RXWIN first, a paced reply read piece by piece (each piece asked for once), a lost
+    #    piece (12 s) or bytes without a reply: RXWIN and the request again; a silence: the same line
+    #    once more, no RXWIN (mono.lua, section 6.2); and firmware without RXWIN.
     st = ["OK", "1", "1765000000", "1764999000", "DONE", "OFF", "SET", "S", "-61", "686F6D65",
           "pool.ntp.org", "0", "0"]
     drop = [0]
@@ -2368,7 +2486,8 @@ def client_checks():
     check(port.written[0].startswith(b"TS1 0100 RXWIN 24*"), "rxwin: first line %r" % port.written[0])
     check(pacer.pluses == [b"+24\n", b"+48\n", b"+72\n"], "rxwin: asked %r" % pacer.pluses)
     check(link.pacing_errors == 0, "rxwin: pacing errors")
-    # A "+" whose answer is lost is asked again.
+    # A "+" whose answer is lost is not asked again (a second "+" queued behind the first during a
+    # silence would be answered too): 12 s later the piece counts as lost, RXWIN and the request again.
     lost = [True]
     inner = FakePacer(status)
 
@@ -2380,16 +2499,46 @@ def client_checks():
         return r
     port = FakePort(lossy)
     link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
+    t0 = port.clock()
     link.call(["STATUS"])
-    check(inner.pluses == [b"+24\n", b"+48\n", b"+48\n", b"+72\n"], "rxwin lost piece: %r" % inner.pluses)
-    # A timeout: RXWIN goes out again before the same request.
+    check(inner.pluses == [b"+24\n", b"+48\n", b"+24\n", b"+48\n", b"+72\n"], "rxwin lost piece: %r" % inner.pluses)
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"STATUS", b"RXWIN", b"STATUS"], "rxwin lost piece: sent %r" % sent)
+    check(port.clock() - t0 >= Link.LOST_S, "rxwin lost piece: gave up on it after %.1f s" % (port.clock() - t0))
+    # A timeout without any byte (busy): the same line (same id) once more, no RXWIN.
     pacer = FakePacer(status)
     port = FakePort(pacer)
     link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
     drop[0] = 1
     link.call(["STATUS"])
     sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
-    check(sent == [b"RXWIN", b"STATUS", b"RXWIN", b"STATUS"], "rxwin after timeout: %r" % sent)
+    check(sent == [b"RXWIN", b"STATUS", b"STATUS"], "rxwin after a silent timeout: %r" % sent)
+    check(port.written[1] == port.written[2], "rxwin after a silent timeout: not the same line")
+    # Bytes without a reply (a damaged line, or a restart that forgot the window): RXWIN again first.
+    garble = [1]
+
+    def garbled(req):
+        if b" STATUS" in req and garble[0]:
+            garble[0] -= 1
+            return b"TS1 0101 OK 1 17650\x00\xff\n"
+        return status(req)
+    pacer = FakePacer(garbled)
+    port = FakePort(pacer)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    link.call(["STATUS"])
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"STATUS", b"RXWIN", b"STATUS"], "rxwin after a garbled reply: %r" % sent)
+    # 80 s without a request: RXWIN again first (auto mode resets the window after 90 s).
+    pacer = FakePacer(status)
+    port = FakePort(pacer)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
+    link.call(["STATUS"])
+    port.clock.sleep(30)
+    link.call(["STATUS"])
+    port.clock.sleep(Link.IDLE_S)
+    link.call(["STATUS"])
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"STATUS", b"STATUS", b"RXWIN", b"STATUS"], "rxwin after 80 s idle: %r" % sent)
     # Old firmware: ER UNKNOWN to RXWIN is a clear error.
     port = FakePort(lambda req: reply_to(req, ["ER", "UNKNOWN"]))
     link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24)
@@ -2468,7 +2617,7 @@ def client_checks():
         check(False, "rxwin stalled piece: %s" % e)
 
     # 11. --rxwin and a re-send: PORTAL OPEN's OK is lost, the ESP32 is in the portal now, so the
-    #     re-sent PORTAL (and the RXWIN that goes before it after the timeout) get ER PORTAL.
+    #     re-sent PORTAL (the same line: a silence sends no RXWIN) gets ER PORTAL.
     #     That is still "opened" (RESENT_OK), as without --rxwin: RXWIN's own request must not
     #     reset the re-send state, nor may its ER PORTAL escape as the command's error.
     portal = [False]
@@ -2488,7 +2637,7 @@ def client_checks():
     except (LinkError, ErReply) as e:
         check(False, "rxwin re-sent PORTAL: %s" % e)
     sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
-    check(sent == [b"RXWIN", b"PORTAL", b"RXWIN", b"PORTAL"], "rxwin re-sent PORTAL: sent %r" % sent)
+    check(sent == [b"RXWIN", b"PORTAL", b"PORTAL"], "rxwin re-sent PORTAL: sent %r" % sent)
     # 12. Without --rxwin (rxwin 0): RXWIN 0 first, so a window an earlier client left (B2: every
     #     reply cut at 24 bytes) can't break plain commands; again after a timeout; an old firmware's
     #     ER UNKNOWN and the portal's ER PORTAL are ignored.
@@ -2562,6 +2711,73 @@ def client_checks():
     port = FakePort(lambda req: reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"]))
     Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100).call(["HELLO"])
     check(len(port.written) == 1, "rxwin None: %r" % port.written)
+
+    # 13. --rxwin through a 7 s stall (bench round 3, bug 1): SYNC, then call_patient STATUS while the
+    #     ESP32's loop is held up. What queues meanwhile is answered after the stall, back to back, a copy
+    #     of the line just answered skipped (section 5); "+" lines get their piece. The client must leave
+    #     at most one line's answer queued: no RXWIN, no new id, no second "+" during the silence, so
+    #     nothing arrives in a burst larger than the window (no pacing warning) and the STATUS decodes.
+    class StallEsp:
+        def __init__(self, clock, stall_s):
+            self.clock, self.stall_s = clock, stall_s
+            self.until = None
+            self.queue = []
+            self.pacer = FakePacer(self.answer)
+            self.lines = []
+
+        def answer(self, line):
+            _, tokens = parse_line(line, request=True)
+            if tokens[0] == "SYNC":
+                self.until = self.clock() + 0.6 + self.stall_s   # the attempt starts ~0.6 s later
+                return reply_to(line, ["OK", "STARTED"])
+            return reply_to(line, st)
+
+        def __call__(self, line):
+            self.lines.append((self.clock(), line))
+            if self.until is not None and self.clock() < self.until:
+                self.queue.append(line)
+                return None
+            return self.pacer(line)
+
+        def release(self):
+            out, prev = b"", None
+            for line in self.queue:
+                if line != prev or line.startswith(b"+"):
+                    out += self.pacer(line) or b""
+                prev = line
+            self.queue, self.until = [], None
+            return out
+
+    class StallPort(FakePort):
+        def read(self, n=1):
+            esp = self.responder
+            if esp.until is not None and self.clock() >= esp.until:
+                self.rx += esp.release()
+            return FakePort.read(self, n)
+
+    for stall_s in (7.0, 7.8):
+        clock = FakeClock()
+        esp = StallEsp(clock, stall_s)
+        port = StallPort(esp, clock)
+        logs, quiet = [], []
+        link = Link(port, clock=clock, sleep=clock.sleep, start_id=0x0200, rxwin=24, log=logs.append)
+        try:
+            check(link.call(["SYNC"])["result"] == "STARTED", "stall %.1f s: SYNC" % stall_s)
+            clock.sleep(0.7)            # sync --wait asks STATUS a second later: inside the stall
+            d = call_patient(link, ["STATUS"], on_quiet=lambda: quiet.append(1))
+            check(d.get("ntp") == "pool.ntp.org", "stall %.1f s: STATUS decoded %r" % (stall_s, d))
+        except (LinkError, ErReply) as e:
+            check(False, "stall %.1f s: %s" % (stall_s, e))
+        check(link.pacing_errors == 0, "stall %.1f s: pacing warnings %r" % (stall_s, logs))
+        req = [(rid, tokens[0]) for rid, tokens in
+               (parse_line(l, request=True) for _, l in esp.lines if l.startswith(b"TS1"))]
+        check([c for _, c in req].count("RXWIN") == 1, "stall %.1f s: RXWIN more than once: %r" % (stall_s, req))
+        ids = {rid for rid, c in req if c == "STATUS"}
+        check(len(ids) == 1, "stall %.1f s: STATUS under %d ids" % (stall_s, len(ids)))
+        check([c for _, c in req].count("STATUS") == 2, "stall %.1f s: STATUS sent %r" % (stall_s, req))
+        check(sum(1 for _, l in esp.lines if l.startswith(b"+")) == 3,
+              "stall %.1f s: '+' lines %r" % (stall_s, [l for _, l in esp.lines if l.startswith(b"+")]))
+        check(quiet == [1], "stall %.1f s: on_quiet %r" % (stall_s, quiet))
 
     # An RXWIN answered with another window is an error, not a silent "no reply".
     port = FakePort(lambda req: reply_to(req, ["OK", "32"]) if b"RXWIN" in req else reply_to(req, ["OK"]))

@@ -6,6 +6,9 @@
 TimeSync **{{VERSION}}**: CI build of commit `{{COMMIT}}` (the tag `{{TAG}}`). The TimeSync tool and the USB log
 show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
+Coming from **v0.1.0**: that firmware's Wi-Fi setup network is still called **`TX16S-TimeSync`** until you update
+it; this release's is **`TimeSync-Setup`**.
+
 ## Which file for what
 
 | File | What it is | Use it for |
@@ -54,7 +57,6 @@ XIAO: **attach the U.FL antenna before the first USB power-up**, flashing includ
 ## Update from the radio (colour radios; NMEA builds with the Lua link wired)
 
 Monochrome radios update over USB only (above).
-
 
 1. Copy `firmware-<env>.bin` onto the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`**.
 2. Update the radio's tool from the same release (the zip below).

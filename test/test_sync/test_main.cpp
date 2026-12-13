@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "join_watch.h"
+#include "trial_hold.h"
 #include "wifi_sync.h"
 
 using namespace tsync;
@@ -1026,6 +1027,140 @@ static void test_watch_keeps_the_failing_reason() {
   TEST_ASSERT_EQUAL_UINT16(0, w.failReason());
 }
 
+
+// ---------------------------------------------------------- trial boot hold --
+// loop() on a trial boot (src/main.cpp syncHeld(), trial_hold.h): every 20 ms
+// it reads the link (a request that has arrived: requestSeen(), the first one
+// confirms the image, an otadata write, here a record of whether the radio was
+// on), then steps the schedule unless the hold says wait. The scan blocks
+// 7.4 s (round 3's worst boot scan). requestAt: the first request (-1: none);
+// more: later requests (the tool's follow-up). Returns {confirmed at, radio on
+// at the confirm, attempt started at, the follow-up requests that came while
+// the radio was on}.
+struct TrialRun {
+  uint32_t confirmAt = 0, attemptAt = 0;
+  bool radioOnAtConfirm = false;
+  int followUpsDuringScan = 0;
+};
+static TrialRun trialBoot(bool trial, bool useHold, int32_t requestAt, std::initializer_list<int32_t> more = {}) {
+  FakeHal hal;
+  hal.now = 200;  // loop() starts ~0.2 s after the restart (millis() 0)
+  hal.joinBlocksMs = 7400;
+  hal.connectAfterMs = 9000;
+  SyncMachine m(hal, kFirmware);
+  TrialSyncHold hold;
+  hold.begin(trial, hal.now);
+  m.begin(true);
+  TrialRun r;
+  bool onTrial = trial;
+  bool first = true;
+  auto nextMore = more.begin();
+  for (int pass = 0; pass < 2000 && hal.now < 30000; ++pass) {
+    if (first && requestAt >= 0 && hal.now >= static_cast<uint32_t>(requestAt)) {
+      first = false;
+      hold.request(hal.now);
+      if (onTrial) {
+        onTrial = false;  // requestSeen() -> confirmImage()
+        r.confirmAt = hal.now;
+        r.radioOnAtConfirm = hal.radio;
+        hold.confirmed(hal.now);
+      }
+    }
+    while (!first && nextMore != more.end() && hal.now >= static_cast<uint32_t>(*nextMore)) {
+      hold.request(hal.now);  // read late if the loop was blocked: count it as that
+      if (hal.radio) ++r.followUpsDuringScan;
+      ++nextMore;
+    }
+    const bool held = useHold && hold.holding(hal.now);
+    if (!held) {
+      const int before = hal.joins;
+      const uint32_t t = hal.now;
+      m.step();
+      if (hal.joins > before && r.attemptAt == 0) r.attemptAt = t;
+    }
+    hal.now += 20;
+  }
+  return r;
+}
+
+static void test_trial_hold_confirms_before_the_scan() {
+  // update.lua's second HELLO (~1.2 s after UAPPLY's OK): confirmed with Wi-Fi off; with no other request
+  // the attempt starts kTrialFollowUpMs later.
+  for (int32_t at : {250, 600, 1100, 1300, 1900}) {
+    const TrialRun r = trialBoot(true, true, at);
+    TEST_ASSERT_TRUE(r.confirmAt >= static_cast<uint32_t>(at) && r.confirmAt < static_cast<uint32_t>(at) + 20);
+    TEST_ASSERT_FALSE(r.radioOnAtConfirm);
+    TEST_ASSERT_TRUE(r.attemptAt >= r.confirmAt + kTrialFollowUpMs && r.attemptAt <= r.confirmAt + kTrialFollowUpMs + 20);
+  }
+  // The tool's follow-up (UINFO 50 ms after HELLO's reply, then a HELLO/UINFO check 0.5 s later) is answered
+  // before the attempt: it starts 1 s after the last of them.
+  const TrialRun f = trialBoot(true, true, 1200, {1260, 1760, 1810});
+  TEST_ASSERT_EQUAL(0, f.followUpsDuringScan);
+  TEST_ASSERT_TRUE(f.attemptAt >= 1810 + kTrialFollowUpMs && f.attemptAt <= 1810 + kTrialFollowUpMs + 40);
+  // A tool that never pauses (a request every 500 ms): the attempt starts kTrialFollowUpMaxMs after the
+  // confirmation anyway.
+  const TrialRun chatty =
+      trialBoot(true, true, 1200, {1700, 2200, 2700, 3200, 3700, 4200, 4700, 5200, 5700, 6200});
+  TEST_ASSERT_TRUE(chatty.attemptAt >= chatty.confirmAt + kTrialFollowUpMaxMs &&
+                   chatty.attemptAt <= chatty.confirmAt + kTrialFollowUpMaxMs + 20);
+  // No request: the attempt starts kTrialSyncHoldMs after the boot, and the late request confirms during
+  // the attempt (as before the hold).
+  const TrialRun late = trialBoot(true, true, 2300);
+  TEST_ASSERT_TRUE(late.attemptAt >= 200 + kTrialSyncHoldMs && late.attemptAt <= 200 + kTrialSyncHoldMs + 20);
+  TEST_ASSERT_TRUE(late.confirmAt >= late.attemptAt + 7400);
+  TEST_ASSERT_TRUE(late.radioOnAtConfirm);
+  const TrialRun never = trialBoot(true, true, -1);
+  TEST_ASSERT_TRUE(never.attemptAt >= 200 + kTrialSyncHoldMs && never.attemptAt <= 200 + kTrialSyncHoldMs + 20);
+  // Not a trial boot: nothing waits, requests or not.
+  const TrialRun normal = trialBoot(false, true, 1200, {1300});
+  TEST_ASSERT_EQUAL_UINT32(200, normal.attemptAt);
+  // Control, round 3's firmware (no hold): the HELLO at 1.2 s waits out the scan and confirms during the join,
+  // and so does its follow-up.
+  const TrialRun r3 = trialBoot(true, false, 1200, {1260});
+  TEST_ASSERT_EQUAL_UINT32(200, r3.attemptAt);
+  TEST_ASSERT_TRUE(r3.confirmAt >= 200 + 7400);
+  TEST_ASSERT_TRUE(r3.radioOnAtConfirm);
+  TEST_ASSERT_EQUAL(1, r3.followUpsDuringScan);
+}
+
+static void test_trial_hold_edges() {
+  TrialSyncHold h;
+  TEST_ASSERT_FALSE(h.holding(0));  // never begun: no hold
+  h.begin(false, 100);
+  h.confirmed(150);  // not a trial: nothing to follow up
+  TEST_ASSERT_FALSE(h.holding(160));
+  h.begin(true, 0xFFFFFF00u);  // wrap-safe
+  TEST_ASSERT_TRUE(h.holding(0xFFFFFF00u));
+  TEST_ASSERT_TRUE(h.holding(0xFFFFFF00u + kTrialSyncHoldMs - 1));
+  TEST_ASSERT_FALSE(h.holding(0xFFFFFF00u + kTrialSyncHoldMs));
+  TEST_ASSERT_TRUE(h.expired());
+  h.confirmed(0xFFFFFF00u + kTrialSyncHoldMs + 5);  // too late: the hold stays ended
+  TEST_ASSERT_FALSE(h.holding(0xFFFFFF00u + kTrialSyncHoldMs + 6));
+  h.begin(true, 0);
+  TEST_ASSERT_FALSE(h.expired());
+  h.release();
+  TEST_ASSERT_FALSE(h.holding(1));
+  TEST_ASSERT_FALSE(h.expired());
+  // The follow-up across the wrap: quiet for kTrialFollowUpMs ends it, requests extend it up to the cap.
+  h.begin(true, 0xFFFFFC00u);
+  h.request(0xFFFFFE00u);
+  h.confirmed(0xFFFFFE00u);
+  h.confirmed(0xFFFFFF00u);  // a second confirmation changes nothing
+  TEST_ASSERT_TRUE(h.holding(0xFFFFFE00u + kTrialFollowUpMs - 1));
+  h.request(0xFFFFFE00u + 900);
+  TEST_ASSERT_TRUE(h.holding(0xFFFFFE00u + 900 + kTrialFollowUpMs - 1));
+  TEST_ASSERT_FALSE(h.holding(0xFFFFFE00u + 900 + kTrialFollowUpMs));
+  TEST_ASSERT_FALSE(h.expired());
+  TEST_ASSERT_EQUAL_UINT32(900 + kTrialFollowUpMs, h.sinceConfirm(0xFFFFFE00u + 900 + kTrialFollowUpMs));
+  h.begin(true, 0);
+  h.confirmed(500);
+  for (uint32_t t = 500; t < 500 + kTrialFollowUpMaxMs; t += 400) {
+    h.request(t);
+    TEST_ASSERT_TRUE(h.holding(t));
+  }
+  TEST_ASSERT_FALSE(h.holding(500 + kTrialFollowUpMaxMs));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -1071,5 +1206,7 @@ int main(int, char**) {
   RUN_TEST(test_watch_unpinned_counts_any);
   RUN_TEST(test_watch_new_join_starts_clean);
   RUN_TEST(test_watch_keeps_the_failing_reason);
+  RUN_TEST(test_trial_hold_confirms_before_the_scan);
+  RUN_TEST(test_trial_hold_edges);
   return UNITY_END();
 }

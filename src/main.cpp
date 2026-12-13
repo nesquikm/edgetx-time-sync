@@ -35,12 +35,14 @@
 #include "network_manager.h"
 #include "network_priority.h"
 #include "nmea.h"
+#include "nmea_gap.h"
 #include "portal_guard.h"
 #include "portal_html.h"
 #include "power_cycle_trigger.h"
 #include "secure_zero.h"
 #include "sync_diag.h"
 #include "sync_policy.h"
+#include "trial_hold.h"
 #include "wifi_sync.h"
 
 // WiFiManager must get this project's bounds-checked DNSServer (lib/DNSServer),
@@ -117,6 +119,8 @@ volatile bool g_ledManual = false;  // setup() drives the LED itself meanwhile
 volatile int32_t g_lastSyncUnix = 0;   // when SNTP last set the clock
 volatile uint8_t g_ntpServer = 0;      // 1..3: the server that answered last; 0 = none
 volatile uint32_t g_nmeaPairs = 0;     // sentence pairs queued so far (NMEA task)
+tsync::NmeaGapMeter g_nmeaGap;         // how far apart the NMEA task queues them (nmea_gap.h)
+bool g_attemptGapDue = false;          // an attempt started: log its longest NMEA pause once it ends
 volatile bool g_linkScanning = false;  // Wi-Fi on for a Lua-link scan
 
 // This firmware's own descriptor (tsync_image_desc), parsed in setup().
@@ -358,6 +362,7 @@ void nmeaTask(void*) {
                                           static_cast<uint32_t>(tv.tv_usec), g_clockSynced);
     if (n) RadioSerial.write(reinterpret_cast<const uint8_t*>(buf), n);
     g_nmeaPairs = g_nmeaPairs + 1;  // the pair is in the UART FIFO now (~82 ms on the wire)
+    g_nmeaGap.pair(millis());
     vTaskDelayUntil(&last, pdMS_TO_TICKS(TSYNC_NMEA_PERIOD_MS));
   }
 }
@@ -880,6 +885,8 @@ void EspSyncHal::onEvent(SyncEvent e) {
   g_diag.onEvent(e, g_sync.windows(), reason);
   switch (e) {
     case SyncEvent::AttemptStarted:
+      g_nmeaGap.restart();
+      g_attemptGapDue = true;
       LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
       break;
     case SyncEvent::RadioFailed:
@@ -1087,6 +1094,7 @@ EspOtaFlash g_otaFlash;
 bool g_trial = false;             // running a pending-verify image
 bool g_trialOver = false;         // the deadline passed and the rollback didn't happen: don't retry it
 uint32_t g_trialStartMs = 0;
+tsync::TrialSyncHold g_trialHold;  // the boot's sync attempt waits for the confirmation (trial_hold.h)
 bool g_bootConfirmed = false;     // this boot confirmed a freshly installed image (UINFO boot NEW)
 bool g_bootRolledBack = false;    // an earlier update was rolled back (UINFO boot RB)
 volatile bool g_restartAfterReply = false;  // UAPPLY succeeded: restart once the OK is out
@@ -1109,9 +1117,11 @@ void trialBegin() {
   if (running != nullptr && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
     g_trial = true;
     g_trialStartMs = millis();
-    LOG("[ota] new firmware on trial: the first link request confirms it, else it rolls back in %u s\n",
-        static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S));
+    LOG("[ota] new firmware on trial: the first link request confirms it, else it rolls back in %u s; the "
+        "boot's sync attempt waits for it (%u ms at most)\n",
+        static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S), static_cast<unsigned>(tsync::kTrialSyncHoldMs));
   }
+  g_trialHold.begin(g_trial, millis());
   g_bootRolledBack = esp_ota_get_last_invalid_partition() != nullptr;
   if (g_bootRolledBack) LOG("[ota] an earlier update was rolled back (its slot is marked invalid)\n");
 }
@@ -1403,11 +1413,13 @@ class EspLinkHost : public tsync::link::LinkHost {
   // The link works: a firmware on trial confirms itself. A failed confirm
   // is tried again at the next request.
   void requestSeen() override {
+    g_trialHold.request(millis());  // a trial boot's sync attempt waits while the radio talks (trial_hold.h)
     if (!g_trial) return;
     if (!confirmImage()) {
       LOG("[ota] trying again at the next request\n");
       return;
     }
+    g_trialHold.confirmed(millis());
     g_bootConfirmed = true;
     LOG("[ota] the link works: new firmware %s confirmed\n", g_descOk ? g_desc.version : TSYNC_FW_VERSION_FULL);
   }
@@ -1439,7 +1451,9 @@ void linkBegin() {
 
 #if TSYNC_LINK_AUTO_NMEA
 // The NMEA task hands the pin over at its next period: 100 ms, plus a margin.
-constexpr uint32_t kLinkPinWaitMs = 3 * TSYNC_NMEA_PERIOD_MS;
+static_assert(tsync::link::kLinkPinWaitMs >= 3 * TSYNC_NMEA_PERIOD_MS, "kLinkPinWaitMs: 3 NMEA periods at least");
+// Output whose hand-over came late (link_pin.h HeldOutput).
+tsync::link::HeldOutput g_heldOut;
 
 // Logs each change of the link TX pin's mode (the NMEA task makes them).
 void logLinkPin() {
@@ -1460,26 +1474,19 @@ void logLinkPin() {
 }
 #endif
 
-// Sends what feed() returned (a reply or a piece of one). In auto mode only a
-// valid request may take the pin from the NMEA stream: anything else that
-// would be answered (ER CRC/FORMAT/VERSION to a damaged line, a "+" line)
-// gets no answer while the pin carries NMEA, so bytes from a radio in GPS
-// mode can never move the pin. The first output after a switch is a lone LF
-// (it ends whatever NMEA fragment the radio holds), then, at least
-// kLinkSettleMs later, one more LF and the reply.
-void linkSend(size_t n) {
+// Output waits for the pin (link_pin.h HeldOutput): nothing more is read.
+bool linkOutputHeld() {
 #if TSYNC_LINK_AUTO_NMEA
-  if (!g_autoPin.admit(g_link->lastLine() == tsync::link::LineKind::Request, millis())) return;
-  bool waitedForPin = false;
-  if (!g_autoPin.linkReady()) {
-    waitedForPin = true;
-    const uint32_t t0 = millis();
-    while (!g_autoPin.linkReady() && millis() - t0 < kLinkPinWaitMs) delay(1);
-    if (!g_autoPin.linkReady()) {
-      LOG("[link] GPIO%d not handed over by the NMEA task: reply dropped\n", TSYNC_LINK_TX_PIN);
-      return;
-    }
-  }
+  return g_heldOut.held();
+#else
+  return false;
+#endif
+}
+
+#if TSYNC_LINK_AUTO_NMEA
+// The pin is the link's: the lone LF and the settle wait if this is the
+// first output since the switch, then the output (TIME rebuilt if it waited).
+void linkSendReady(size_t n, bool waitedForPin) {
   bool waited = false;
   if (g_autoPin.needsNewline()) {
     LinkSerial.write('\n');
@@ -1496,8 +1503,61 @@ void linkSend(size_t n) {
     const size_t m = g_link->refreshTime();
     if (m > 0) n = m;
   }
-#endif
   LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
+}
+
+// From linkPoll(): held output goes out once the pin is ready. True while it
+// is still held.
+bool flushHeldOutput() {
+  if (!g_heldOut.held()) return false;
+  const uint32_t now = millis();
+  if (g_autoPin.linkReady()) {
+    const size_t n = g_heldOut.size();
+    const uint32_t ms = g_heldOut.heldMs(now);
+    g_heldOut.clear();
+    linkSendReady(n, true);
+    LOG("[link] the held reply went out %lu ms after the request (the pin hand-over came late)\n",
+        static_cast<unsigned long>(ms + tsync::link::kLinkPinWaitMs));
+    return false;
+  }
+  if (g_heldOut.stale(now)) {
+    g_heldOut.clear();
+    LOG("[link] GPIO%d still not handed over after %u s: held reply dropped\n", TSYNC_LINK_TX_PIN,
+        static_cast<unsigned>(tsync::link::kLinkHeldMaxMs / 1000));
+    return false;
+  }
+  return true;
+}
+#endif
+
+// Sends what feed() returned (a reply or a piece of one). In auto mode only a
+// valid request may take the pin from the NMEA stream: anything else that
+// would be answered (ER CRC/FORMAT/VERSION to a damaged line, a "+" line)
+// gets no answer while the pin carries NMEA, so bytes from a radio in GPS
+// mode can never move the pin. The first output after a switch is a lone LF
+// (it ends whatever NMEA fragment the radio holds), then, at least
+// kLinkSettleMs later, one more LF and the reply. A hand-over that doesn't
+// come within kLinkPinWaitMs leaves the output held, not dropped (round 3
+// dropped one): linkPoll() sends it once the pin is ready.
+void linkSend(size_t n) {
+#if TSYNC_LINK_AUTO_NMEA
+  if (!g_autoPin.admit(g_link->lastLine() == tsync::link::LineKind::Request, millis())) return;
+  bool waitedForPin = false;
+  if (!g_autoPin.linkReady()) {
+    waitedForPin = true;
+    const uint32_t t0 = millis();
+    while (!g_autoPin.linkReady() && millis() - t0 < tsync::link::kLinkPinWaitMs) delay(1);
+    if (!g_autoPin.linkReady()) {
+      g_heldOut.hold(n, millis());
+      LOG("[link] GPIO%d not handed over by the NMEA task within %u ms: reply held until it is\n",
+          TSYNC_LINK_TX_PIN, static_cast<unsigned>(tsync::link::kLinkPinWaitMs));
+      return;
+    }
+  }
+  linkSendReady(n, waitedForPin);
+#else
+  LinkSerial.write(reinterpret_cast<const uint8_t*>(g_link->reply()), n);
+#endif
 }
 
 // Reads what has arrived and answers complete requests (bounded per call).
@@ -1512,10 +1572,16 @@ void linkPoll() {
   if (g_link == nullptr) return;
   const uint32_t gap = g_linkStall.begin(millis());
   if (gap > 0) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
+#if TSYNC_LINK_AUTO_NMEA
+  // Output still waiting for the pin: nothing more is read (it would replace
+  // reply()), and the partial-line timer waits too (nothing was read).
+  if (flushHeldOutput()) return;
+#endif
   // After UAPPLY's OK nothing more is read: loop() restarts next.
   for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
     if (n > 0) linkSend(n);
+    if (linkOutputHeld()) return;
   }
   g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
 #if TSYNC_LINK_AUTO_NMEA
@@ -2103,6 +2169,62 @@ void radioGuard() {
   wifiOff();
 }
 
+// The NMEA task's pauses (nmea_gap.h): each one long enough for the radio's
+// GPS port to see ~200 ms of silence, and each attempt's longest.
+void logNmeaGaps() {
+#if !defined(TSYNC_MODE_CRSF)
+  static uint32_t quietSeen = 0;
+  const uint32_t q = g_nmeaGap.quietCount();
+  if (q != quietSeen) {
+    const uint32_t more = q - quietSeen - 1;
+    quietSeen = q;
+    const uint32_t gap = g_nmeaGap.quietLast();
+#if TSYNC_LUA_LINK
+    const bool update = updating();
+#else
+    const bool update = false;
+#endif
+    LOG("[nmea] two pairs %lu ms apart: the GPS line was idle ~%lu ms (EdgeTX switches its baud after ~200 "
+        "ms)%s%s\n",
+        static_cast<unsigned long>(gap), static_cast<unsigned long>(gap - tsync::kNmeaPairAirMs),
+        g_sync.radioActive() ? ", during a sync attempt"
+        : g_linkScanning     ? ", during a link scan"
+        : update             ? ", during an update"
+                             : "",
+        more > 0 ? " (and earlier ones not logged)" : "");
+  }
+  if (g_attemptGapDue && !g_sync.radioActive()) {
+    g_attemptGapDue = false;
+    LOG("[nmea] longest pause between two pairs during the attempt: %lu ms (100 = none; over %lu: the GPS line "
+        "idled ~200 ms)\n",
+        static_cast<unsigned long>(g_nmeaGap.longest()), static_cast<unsigned long>(tsync::kNmeaQuietGapMs));
+  }
+#endif
+}
+
+#if TSYNC_LUA_LINK
+// Whether the sync schedule must wait this pass: on a trial boot until the
+// confirming request is answered (trial_hold.h), and while a reply is held
+// for the link's pin (it goes out first, not after a 7 s scan).
+bool syncHeld() {
+  static bool was = false;
+  const uint32_t now = millis();
+  const bool hold = g_trialHold.holding(now);
+  if (was && !hold) {
+    if (g_trialHold.expired()) {
+      LOG("[ota] no link request within %u ms of the boot: the sync attempt starts; the confirmation comes "
+          "later\n",
+          static_cast<unsigned>(tsync::kTrialSyncHoldMs));
+    } else {
+      LOG("[ota] confirmed with Wi-Fi off; the radio's follow-up answered (%lu ms): the sync attempt starts\n",
+          static_cast<unsigned long>(g_trialHold.sinceConfirm(now)));
+    }
+  }
+  was = hold;
+  return hold || linkOutputHeld();
+}
+#endif
+
 }  // namespace
 
 #if TSYNC_LUA_LINK
@@ -2146,7 +2268,13 @@ void setup() {
   // carries the NMEA stream too (a radio port set to GPS locks on to it).
   routeLinkTx(PinMode::Nmea);
 #endif
-  xTaskCreate(nmeaTask, "nmea", 3072, nullptr, 3, nullptr);
+  // Above the Wi-Fi task (docs/lua-link.md §5, "Wi-Fi and the NMEA task"):
+  // its CPU-bound work at a join's start held a priority-3 NMEA task off for
+  // 300+ ms (bench round 3), longer than EdgeTX waits before it switches its
+  // GPS baud rate. The task runs ~1 ms per 100 ms period.
+  static_assert(TSYNC_NMEA_TASK_PRIORITY >= 1 && TSYNC_NMEA_TASK_PRIORITY < configMAX_PRIORITIES,
+                "TSYNC_NMEA_TASK_PRIORITY: 1..configMAX_PRIORITIES-1");
+  xTaskCreate(nmeaTask, "nmea", 3072, nullptr, TSYNC_NMEA_TASK_PRIORITY, nullptr);
 #endif
 
 #if TSYNC_LED_PIN >= 0
@@ -2232,7 +2360,7 @@ void setup() {
 void loop() {
 #if TSYNC_LUA_LINK
   linkPoll();
-  if (g_restartAfterReply) {
+  if (g_restartAfterReply && !linkOutputHeld()) {
     LinkSerial.flush();  // UAPPLY's OK first
     LOG("[ota] restarting into the new firmware\n");
     wifiOff();   // off already (an update session keeps it off); belt and braces
@@ -2240,7 +2368,7 @@ void loop() {
     esp_restart();
   }
   trialPoll();
-  if (g_linkPortal) {
+  if (g_linkPortal && !linkOutputHeld()) {
     LinkSerial.flush();  // the OK first
     LOG("[link] setup portal (radio's request)\n");
     wifiOff();
@@ -2254,17 +2382,21 @@ void loop() {
   // started while no window is open, so this only delays a periodic re-sync),
   // and so it does during a firmware update (UBEGIN needs Wi-Fi off; no
   // window opens until the session ends).
-  if (!g_linkScanning && !updating()) g_sync.step();
+  // On a trial boot it also waits for the confirmation, and while a reply is
+  // held for the link's pin (syncHeld()).
+  if (!g_linkScanning && !updating() && !syncHeld()) g_sync.step();
   // An attempt that just ended applies a waiting list change now, before
   // the next pass's linkPoll() could answer STATUS with DONE and pend = 1.
   applyNetworks();
   radioGuard();
+  logNmeaGaps();
   kickUsbLog();
   // An update streams ~40 lines a second: answer them quickly.
   delay(updating() ? 2 : 20);
 #else
   g_sync.step();
   radioGuard();
+  logNmeaGaps();
   kickUsbLog();
   delay(20);
 #endif

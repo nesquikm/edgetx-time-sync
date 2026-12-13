@@ -154,6 +154,29 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   was answered; *sent N times* / *UBEGIN sent N* in the bridges' output). `run --emu --busy-s 8` has the emulator
   answer `ER BUSY` for its first 8 s, to see that path without a real sync (review 2, 2026-12-13: before, the
   bench said each retry showed up as a `note:` line; it showed one).
+- **The tool's screens** (`tools/lua_bench.py screens`, `test/hw/screen_mock.lua`): the REAL tool, `main.lua`
+  loading `color.lua` (with an `lvgl` mock: the page tree, its function params re-read after every `run()`, a
+  confirm or menu pausing `run()` as in EdgeTX) or `mono.lua` and its pages (an `lcd` mock, the `EVT_VIRTUAL_*`
+  keys, a **32-byte** receive ring: 31 usable, `RXWIN 24` and `+` pieces), headless against the serial device.
+  Each scenario presses buttons or keys from a script and prints the text the screen shows over time (the whole
+  screen when its title changes, then the lines that came `+` and went `-`), and fails if a step's text did not
+  show in time, a text it needs never showed, or a text it must never show did (`No answer from the ESP32`,
+  `stopped answering`):
+
+  ```sh
+  LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py screens /dev/cu.usbserial-XXXX
+  # one at a time: --screen status (sync, nets, scan, test, mono-status, mono-sync, mono-clock)
+  python3 tools/lua_bench.py screens --emu --scan-ms 7800 --join-hold-ms 380   # round 3's longest silence
+  ```
+
+  `status` (idle: the rows fill in), `sync` (*Sync now*: *Sync attempt starting…* shows during the 7-8 s silence,
+  then *joining Wi-Fi*, then *done*; never *No answer*), `nets` (the saved list), `scan` (*Add from scan*: `SCAN`
+  runs, the list comes, *Choose a network* picks the second one into *Add a network*; nothing is saved), `test` (the
+  Test page through a whole sync), `mono-status`, `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and
+  `mono-clock` (*Test clock*). `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on for ~10 s);
+  nothing else changes it. `--emu` gives the emulator two saved networks (`home`, `cafe`) and its sync model: a sync
+  attempt blocks its loop for `--scan-ms` (7000) + `--join-hold-ms` (350) while bytes queue, `SCAN` takes
+  `--link-scan-ms` (7000) and finds six networks.
 - **EdgeTX's own Lua** (`test/edgetx/bridge.sh`, `test/edgetx/bridge_serial.cpp`): the scripts inside EdgeTX
   v2.12.6's test build, over EdgeTX's real Lua serial path (`serialInit(SP_AUX1, UART_MODE_LUA)`), with a driver
   for the AUX UART that forwards to the serial device. Needs the EdgeTX tree and builds of `test/edgetx/run.sh`
@@ -171,7 +194,10 @@ No ESP32 at hand: `python3 tools/lua_bench.py emu` builds and starts `test/hw/es
 link handler and update session from `lib/tsync_core`, with a model of the board's UART, auto mode, flash-write
 stalls with its 128-byte receive FIFO, restart, trial and rollback; a 20 s trial instead of 300 s) and prints the
 pseudo-terminal to use as the port; `python3 tools/lua_bench.py run --emu` runs every scenario against it with
-synthetic images. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
+synthetic images. Its sync model (`--nets home --boot-sync 1`: an attempt at every boot, blocking the loop for
+`--scan-ms` + `--join-hold-ms`) shows the trial boot's hold (§7.4 of [lua-link.md](lua-link.md)): `run --emu
+--scenario normal --nets home --boot-sync 1 --boot-ms 300` logs `[ota] … confirmed (Wi-Fi off)` before `[wifi]
+attempt 1/2`, and `--hold 0` (the firmware before round 4) the confirmation during the attempt. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
 
 What the bridges do **not** reproduce: the radio's CPU (a `run()` of the transfer takes ~0.2 ms, at most
 ~1.5 ms, in the EdgeTX debug build on a computer; on an STM32 it is slower, and a GUI loop slower than 50 ms slows

@@ -179,6 +179,15 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #ifndef TSYNC_NMEA_PERIOD_MS
 #define TSYNC_NMEA_PERIOD_MS 100
 #endif
+// The NMEA task's FreeRTOS priority: above the Wi-Fi task (23 in ESP-IDF
+// 4.4), so the Wi-Fi driver's CPU-bound work at a join's start (it held the
+// loop 0.32-0.38 s on the bench, and a task of priority 3 more than 300 ms
+// once: round 3, 2026-12-13) can't hold the stream off past EdgeTX's ~200 ms.
+// The task runs ~1 ms per period. A flash write still stops it (cache off):
+// see docs/lua-link.md §5. 3 = the priority before 2026-12-13.
+#ifndef TSYNC_NMEA_TASK_PRIORITY
+#define TSYNC_NMEA_TASK_PRIORITY 24
+#endif
 
 // ----------------------------------------------------------- CRSF output ----
 // The UART must match the model's external module baud rate. The firmware

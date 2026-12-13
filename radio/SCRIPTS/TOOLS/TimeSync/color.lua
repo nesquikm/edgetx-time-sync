@@ -84,7 +84,7 @@ local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while sho
 local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
 local SCAN_GIVEUP = 1500 -- ticks from SCAN's OK: the firmware ends a link scan after 12 s
 -- No reply at all for this long = "No answer from the ESP32" (spec §5, When the ESP32 can't
--- answer): a sync attempt's start keeps the ESP32 silent for ~3-7 s, at most ~11 s, after SYNC,
+-- answer): a sync attempt's start keeps the ESP32 silent for ~3-8 s, at most ~11 s, after SYNC,
 -- after a network is added to an empty list, at power-up and 30 s after a failed attempt.
 local SILENCE = 1500
 

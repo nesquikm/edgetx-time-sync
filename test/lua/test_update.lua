@@ -603,8 +603,8 @@ do
     if has(l, " UAPPLY*") then t_apply = r.S.written_at[i] end
     if has(l, " HELLO*") and t_apply and not t_hello then t_hello = r.S.written_at[i] end
   end
-  check(t_apply and t_hello and t_hello - t_apply >= 1000 and t_hello - t_apply < 1300,
-    "happy: the first HELLO about 1 s after UAPPLY (" .. tostring(t_hello and t_apply and t_hello - t_apply) .. " ms)")
+  check(t_apply and t_hello and t_hello - t_apply >= 200 and t_hello - t_apply < 500,
+    "happy: the first HELLO about 0.2 s after UAPPLY (" .. tostring(t_hello and t_apply and t_hello - t_apply) .. " ms)")
   local badlen = 0
   for _, l in ipairs(r.S.written) do
     local p = L.parse(l, "request")
@@ -750,6 +750,21 @@ end
 
 do -- UAPPLY's reply never comes (the ESP32 restarted slowly): the outcome comes from UINFO
   local r = ok_with({ lose_rep = function(cmd) return cmd == "UAPPLY" end, boot_ms = 4000 }, "UAPPLY silent")
+  count("transfer: apply")
+end
+
+do -- a ~0.5 s boot (bench round 3: the first reply 0.59 s after UAPPLY's OK): the HELLO at 0.2 s finds the
+  -- ESP32 still booting, the next goes 1 s later (its timeout), well inside the 2 s that a trial boot holds its
+  -- first sync attempt for the confirmation (spec §7.4, src trial_hold.h)
+  local r = ok_with({ boot_ms = 500 }, "fast boot")
+  local t_apply, at = nil, {}
+  for i, l in ipairs(r.S.written) do
+    if has(l, " UAPPLY*") then t_apply = r.S.written_at[i] end
+    if t_apply and has(l, " HELLO*") then at[#at + 1] = r.S.written_at[i] - t_apply end
+  end
+  check(at[1] and at[1] >= 200 and at[1] < 500, "fast boot: first HELLO at ~0.2 s (" .. tostring(at[1]) .. ")")
+  check(at[2] and at[2] >= 1100 and at[2] < 1800, "fast boot: the second at ~1.2 s, inside the 2 s hold (" ..
+    tostring(at[2]) .. ")")
   count("transfer: apply")
 end
 
@@ -1080,7 +1095,9 @@ do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply t
   r, conf, took = run(function(w) if w == "UINFO" then return "silent" end end)
   eq(r.kind, "noanswer", "UINFO never answers: no answer")
   check(has(r.text, "TIMEOUT"), "UINFO never answers: said")
-  check(took >= U.REBOOT_WAIT + U.SILENCE - 400 and took <= U.REBOOT_WAIT + U.SILENCE + 200,
+  -- (+400: the end is checked when the next HELLO is due, so it lands up to one HELLO/UINFO cycle's phase
+  -- late; the first HELLO at 0.2 s instead of 1 s moved it to +2.8 s here, from +2 s at most before)
+  check(took >= U.REBOOT_WAIT + U.SILENCE - 400 and took <= U.REBOOT_WAIT + U.SILENCE + 400,
     "UINFO never answers: gives up by 45 s (" .. took .. ")")
   count("transfer: after restart")
 end

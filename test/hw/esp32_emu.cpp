@@ -11,12 +11,21 @@
 //     SHA-256. UAPPLY's OK goes out, then a restart (silent for --boot-ms) into the new image, on trial:
 //     the first request past the portal check confirms it (UINFO boot NEW); none within --trial-s and it
 //     rolls back (another restart, UINFO boot RB, the old version).
-// Not modelled: Wi-Fi, NTP (the clock is this computer's, always "synced"), the portal, flash wear.
+//   * the sync schedule's silences (docs/lua-link.md §5): a sync attempt (SYNC, and with --boot-sync at every
+//     boot when a network is saved) blocks the loop for --scan-ms (7000: round 3 measured 6.8-7.8 s) plus the
+//     join's start (--join-hold-ms, 350); bytes queue meanwhile (the 2048-byte RX buffer: the UART driver keeps
+//     receiving) and the handler is told (StallWatch, resumed()), as src/main.cpp does; then CONNECT for
+//     --join-ms, NTP for --ntp-ms, DONE. A trial boot holds its attempt until the confirming request
+//     (TrialSyncHold, 2 s at most), as src/main.cpp does since round 4. SCAN runs --link-scan-ms in the
+//     background (its start blocks ~0.3 s) and finds a fixed list of networks.
+// Not modelled: real Wi-Fi and NTP (the clock is this computer's, always "synced"), the portal, flash wear.
 //
 //   S=lib/tsync_core/src; c++ -std=gnu++17 -O1 -I$S test/hw/esp32_emu.cpp $S/{link_handler,lua_link,update_session,
 //     image_check,sha256,network_manager,network_priority,sync_diag,civil_time,sync_policy,wifi_sync,portal_networks}.cpp
 //     -o esp32_emu                                  (tools/lua_bench.py emu does this)
 //   ./esp32_emu [--fw 0.2.0+emu] [--board XIAO] [--trial-s 300] [--boot-ms 1500] [--auto 1] [--new-dead]
+//               [--nets home,cafe] [--boot-sync 1] [--scan-ms 7000] [--join-hold-ms 350] [--join-ms 1500]
+//               [--ntp-ms 500] [--link-scan-ms 7000] [--hold 1]
 // prints "PTY /dev/ttysNNN" on stdout once the pty is ready, and its log (as the USB log would) on stderr.
 #include <errno.h>
 #include <fcntl.h>
@@ -46,6 +55,7 @@
 #include "link_pin.h"
 #include "network_manager.h"
 #include "sha256.h"
+#include "trial_hold.h"
 #include "update_session.h"
 
 using namespace tsync;
@@ -69,7 +79,9 @@ static void logf(const char* fmt, ...) {
 struct Opts {
   std::string fw = "0.2.0+emu", board = "XIAO", variant = "NMEA";
   uint32_t trialS = 300, bootMs = 1500, holdS = 90, flashMs = 55, nmeaWaitMax = 120, busyS = 0;
-  bool autoMode = true, newDead = false;
+  uint32_t scanMs = 7000, joinHoldMs = 350, joinMs = 1500, ntpMs = 500, linkScanMs = 7000;
+  bool autoMode = true, newDead = false, bootSync = false, trialHold = true;
+  std::string nets;  // comma-separated SSIDs put on the portal list at the first power-up
   unsigned seed = 1;
 };
 static Opts O;
@@ -114,6 +126,31 @@ static int g_running = 0, g_bootSlot = 0;
 static bool g_trial = false, g_confirmed = false;
 static uint32_t g_trialStart = 0;
 static uint32_t g_busyUntil = 0;  // the loop task is blocked (flash write, link settle) until then
+// The loop task is blocked by a sync attempt's start (the blocking scan, the join's start) or a SCAN's Wi-Fi
+// start until then; unlike a flash write the UART driver keeps receiving into its 2048-byte buffer.
+static uint32_t g_stallUntil = 0;
+static uint64_t g_stallLost = 0;  // bytes past the 2048-byte buffer during a stall
+
+// ----------------------------------------------------------- the sync schedule --
+enum class EmuSync : uint8_t { Done, Idle, Connect, Ntp, NoNets };
+static EmuSync g_sync = EmuSync::Done;
+static uint32_t g_windows = 0, g_attempts = 0, g_phaseEnd = 0, g_attemptAt = 0;
+static int64_t g_lastSync = 0;
+static TrialSyncHold g_hold;
+static std::unique_ptr<NetworkManager> g_nets;
+static StallWatch g_stallWatch;  // fresh at every boot, as the firmware's
+static bool g_holdLogged = true;
+static bool g_linkScan = false, g_scanDone = false;
+static uint32_t g_linkScanEnd = 0;
+struct EmuAp {
+  const char* ssid;
+  int32_t rssi;
+  bool open;
+};
+static const EmuAp kAps[] = {{"home", -55, false}, {"cafe", -63, true}, {"neighbour-5G", -71, false},
+                             {"Caf\xC3\xA9 *", -78, true}, {"office", -84, false}, {"far-away", -90, false}};
+static bool windowOpen() { return g_sync == EmuSync::Idle || g_sync == EmuSync::Connect || g_sync == EmuSync::Ntp; }
+static bool radioActive() { return g_sync == EmuSync::Connect || g_sync == EmuSync::Ntp; }
 static std::mt19937 g_rng(1);
 
 static uint32_t rnd(uint32_t lo, uint32_t hi) { return std::uniform_int_distribution<uint32_t>(lo, hi)(g_rng); }
@@ -192,20 +229,36 @@ class EmuHost : public LinkHost {
     memset(&s, 0, sizeof s);
     s.synced = true;
     s.utc = (int32_t)time(nullptr);
-    s.last = s.utc - 600;
-    s.state = SyncState::Done;
-    s.wifi = WifiUse::Off;
+    s.last = g_lastSync > 0 ? (int32_t)g_lastSync : s.utc - 600;
+    switch (g_sync) {
+      case EmuSync::Done: s.state = SyncState::Done; break;
+      case EmuSync::Idle: s.state = SyncState::Idle; break;
+      case EmuSync::Connect: s.state = SyncState::Connecting; break;
+      case EmuSync::Ntp: s.state = SyncState::WaitNtp; break;
+      case EmuSync::NoNets: s.state = SyncState::NoNetworks; break;
+    }
+    s.wifi = radioActive() ? WifiUse::Sync : g_linkScan ? WifiUse::Scan : WifiUse::Off;
     s.src = 'S';
     s.rssi = -61;
     strcpy(s.ssid, "bench");
+    if (g_nets->list().size() > 0) {  // --nets: the portal list's first one is what it joins
+      s.src = 'P';
+      s.rssi = kAps[0].rssi;
+      strcpy(s.ssid, g_nets->list().at(0).ssid);
+    }
     s.ntp = "pool.ntp.org";
   }
   void diag(Diag& d) override {
     memset(&d, 0, sizeof d);
-    d.windows = 1;
-    d.res = DiagResult::Ok;
-    d.att = 1;
-    d.max = 3;
+    d.windows = g_windows;  // 0 until a window opens (none at power-up without --boot-sync)
+    d.res = g_windows == 0 ? DiagResult::None : windowOpen() ? DiagResult::Run : DiagResult::Ok;
+    d.att = (uint8_t)g_attempts;
+    d.max = 2;
+    if (g_sync != EmuSync::Idle) {
+      d.cand = d.ncand = d.prio = 1;
+      d.rssi = -55;
+      strcpy(d.ssid, "home");
+    }
   }
   void timeNow(TimeNow& t) override {
     struct timespec ts;
@@ -213,21 +266,52 @@ class EmuHost : public LinkHost {
     t.synced = true;
     t.sec = ts.tv_sec;
     t.usec = (uint32_t)(ts.tv_nsec / 1000);
-    t.lastSync = ts.tv_sec - 600;
+    t.lastSync = g_lastSync > 0 ? g_lastSync : ts.tv_sec - 600;
+    t.gaveUp = !windowOpen();
   }
-  ScanStart startScan() override { return ScanStart::Failed; }
-  ScanState scanState() override { return ScanState::Failed; }
-  size_t scanCount() override { return 0; }
-  bool scanEntry(size_t, ScanResult&) override { return false; }
-  SyncNow requestSync() override { return SyncNow::Running; }
+  ScanStart startScan() override {
+    if (windowOpen()) return ScanStart::Busy;
+    if (g_linkScan) return ScanStart::Running;
+    g_linkScan = true;
+    g_scanDone = false;
+    g_linkScanEnd = ::nowMs() + 300 + O.linkScanMs;
+    g_stallUntil = ::nowMs() + 300;  // Wi-Fi on before the OK (spec: up to ~1 s)
+    logf("[link] scan started (%u ms)\n", O.linkScanMs);
+    return ScanStart::Started;
+  }
+  ScanState scanState() override {
+    if (g_linkScan) return ScanState::Running;
+    return g_scanDone ? ScanState::Done : ScanState::None;
+  }
+  size_t scanCount() override { return g_scanDone ? sizeof kAps / sizeof kAps[0] : 0; }
+  bool scanEntry(size_t i, ScanResult& r) override {
+    if (!g_scanDone || i >= sizeof kAps / sizeof kAps[0]) return false;
+    strcpy(r.ssid, kAps[i].ssid);
+    r.rssi = kAps[i].rssi;
+    r.open = kAps[i].open;
+    return true;
+  }
+  SyncNow requestSync() override {
+    if (radioActive()) return SyncNow::Running;
+    if (g_linkScan) return SyncNow::Busy;
+    if (g_nets->list().size() == 0) return SyncNow::NoNetworks;
+    ++g_windows;
+    g_attempts = 0;
+    g_sync = EmuSync::Idle;
+    logf("[link] sync now (radio's request)\n");
+    return SyncNow::Started;
+  }
   PortalOpen openPortal() override { return PortalOpen::Disabled; }
   void listChanged() override {}
-  bool wifiInUse() override { return ::nowMs() < O.busyS * 1000; }
+  bool wifiInUse() override { return ::nowMs() < O.busyS * 1000 || windowOpen() || g_linkScan; }
   void requestSeen() override {
+    g_hold.request(::nowMs());
     if (!g_trial) return;
     g_trial = false;
     g_confirmed = true;
-    logf("[ota] the link works: new firmware %s confirmed\n", g_slot[g_running].version.c_str());
+    g_hold.confirmed(::nowMs());
+    logf("[ota] the link works: new firmware %s confirmed%s\n", g_slot[g_running].version.c_str(),
+         radioActive() ? " (Wi-Fi ON: during the sync attempt)" : " (Wi-Fi off)");
   }
   const char* bootState() override {
     if (g_confirmed) return "NEW";
@@ -275,7 +359,6 @@ enum class Run : uint8_t { Booting, Up, Dead };
 static Run g_run = Run::Booting;
 static uint32_t g_bootDone = 0;
 static MemStore g_store;
-static std::unique_ptr<NetworkManager> g_nets;
 static EmuHost g_host;
 static EmuFlash g_flash;
 static std::unique_ptr<Handler> g_link;
@@ -299,6 +382,19 @@ static void boot(int slot, const char* why) {
   g_out.clear();
   g_run = Run::Booting;
   g_bootDone = nowMs() + O.bootMs;
+  g_stallUntil = 0;
+  g_linkScan = g_scanDone = false;
+  // the boot's sync attempt (if a network is saved), held on a trial boot (src/main.cpp syncHeld())
+  g_attempts = 0;
+  if (O.bootSync && g_nets->list().size() > 0) {
+    ++g_windows;
+    g_sync = EmuSync::Idle;
+  } else {
+    g_sync = g_nets->list().size() > 0 ? EmuSync::Done : EmuSync::NoNets;
+  }
+  g_hold.begin(false, nowMs());  // set at link up (trialBegin() in setup())
+  g_holdLogged = !(g_trial && O.trialHold);
+  g_stallWatch = StallWatch();
   logf("[boot] %s: firmware %s (slot ota_%d)%s; link up in %u ms\n", why, g_fwField.c_str(), slot,
        g_trial ? ", ON TRIAL" : "", O.bootMs);
 }
@@ -381,6 +477,14 @@ int main(int argc, char** argv) {
     else if (a == "--auto") O.autoMode = atoi(val().c_str()) != 0;
     else if (a == "--seed") O.seed = (unsigned)atoi(val().c_str());
     else if (a == "--new-dead") O.newDead = true;
+    else if (a == "--nets") O.nets = val();
+    else if (a == "--boot-sync") O.bootSync = atoi(val().c_str()) != 0;
+    else if (a == "--hold") O.trialHold = atoi(val().c_str()) != 0;
+    else if (a == "--scan-ms") O.scanMs = (uint32_t)atoi(val().c_str());
+    else if (a == "--join-hold-ms") O.joinHoldMs = (uint32_t)atoi(val().c_str());
+    else if (a == "--join-ms") O.joinMs = (uint32_t)atoi(val().c_str());
+    else if (a == "--ntp-ms") O.ntpMs = (uint32_t)atoi(val().c_str());
+    else if (a == "--link-scan-ms") O.linkScanMs = (uint32_t)atoi(val().c_str());
     else {
       fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -402,6 +506,18 @@ int main(int argc, char** argv) {
   // g_slave stays open: the master never sees a hang-up between two clients
   g_slot[0].version = O.fw;
   g_slot[1].version = "";
+  if (!O.nets.empty()) {  // the portal list, as if saved earlier
+    NetworkManager seed(g_store, nullptr);
+    seed.load();
+    size_t at = 0;
+    while (at <= O.nets.size()) {
+      const size_t comma = O.nets.find(',', at);
+      const std::string ssid = O.nets.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+      if (!ssid.empty()) seed.addOrUpdate(ssid.c_str(), "password1");
+      if (comma == std::string::npos) break;
+      at = comma + 1;
+    }
+  }
   restartInto(0, false, "power-up");
   printf("PTY %s\n", name);
   fflush(stdout);
@@ -432,15 +548,26 @@ int main(int argc, char** argv) {
         }
         ++fifoDuringBusy;
       }
+      if (in.size() >= 2048) {  // LinkSerial.setRxBufferSize(2048)
+        ++g_stallLost;
+        continue;
+      }
       in.push_back(buf[i]);
     }
     if (g_run == Run::Booting && now >= g_bootDone) {
       g_run = Run::Up;
       if (g_trial) g_trialStart = now;  // trialBegin() runs in setup(): the trial counts from there
+      g_hold.begin(g_trial && O.trialHold, now);  // ... and so does the sync hold
       logf("[boot] link up (UART0 115200%s)\n", O.autoMode ? ", TX pin carries NMEA until a request" : "");
     }
-    // the loop task
-    if (g_run == Run::Up && !g_restartAfterReply) {
+    // the loop task (blocked while a sync attempt starts: g_stallUntil)
+    StallWatch& stall = g_stallWatch;
+    if (g_run == Run::Up && !g_restartAfterReply && now >= g_stallUntil) {
+      const uint32_t gap = stall.begin(now);
+      if (gap > 0) {
+        logf("[link] loop held up %u ms, %zu bytes queued meanwhile\n", gap, in.size());
+        g_link->resumed(gap, in.size());
+      }
       int budget = 512;
       while (!in.empty() && nowMs() >= g_busyUntil && budget-- > 0 && !g_restartAfterReply) {
         const uint8_t b = in.front();
@@ -448,6 +575,43 @@ int main(int argc, char** argv) {
         onByte(b);
       }
       if (nowMs() >= g_busyUntil) g_link->idle();
+      // the sync schedule (src/main.cpp loop(): g_sync.step() unless the link's scan runs, an update, or
+      // syncHeld())
+      const uint32_t t = nowMs();
+      const bool held = g_hold.holding(t);
+      if (!held && !g_holdLogged) {
+        g_holdLogged = true;
+        if (g_hold.expired()) {
+          logf("[ota] no link request within %u ms of the boot: the sync attempt starts; the confirmation comes "
+               "later\n", kTrialSyncHoldMs);
+        } else {
+          logf("[ota] confirmed with Wi-Fi off; the radio's follow-up answered (%u ms): the sync attempt starts\n",
+               g_hold.sinceConfirm(t));
+        }
+      }
+      if (g_linkScan && t >= g_linkScanEnd) {
+        g_linkScan = false;
+        g_scanDone = true;
+        logf("[link] scan done after %u ms: %zu networks\n", O.linkScanMs, sizeof kAps / sizeof kAps[0]);
+      }
+      if (g_sync == EmuSync::Idle && !held && !g_linkScan && !g_link->updating() && nowMs() >= g_busyUntil) {
+        ++g_attempts;
+        g_attemptAt = t;
+        g_stallUntil = t + O.scanMs + O.joinHoldMs;
+        g_sync = EmuSync::Connect;
+        g_phaseEnd = g_stallUntil + O.joinMs;
+        logf("[wifi] attempt %u/2: scan %u ms, then the join's start %u ms: the loop is blocked until %.3f\n",
+             g_attempts, O.scanMs, O.joinHoldMs, g_stallUntil / 1000.0);
+      } else if (g_sync == EmuSync::Connect && t >= g_phaseEnd) {
+        g_sync = EmuSync::Ntp;
+        g_phaseEnd = t + O.ntpMs;
+        logf("[wifi] connected to home, asking NTP\n");
+      } else if (g_sync == EmuSync::Ntp && t >= g_phaseEnd) {
+        g_sync = EmuSync::Done;
+        g_lastSync = (int64_t)time(nullptr);
+        logf("[ntp] synced, Wi-Fi off (attempt took %u ms)\n", t - g_attemptAt);
+      }
+      stall.end(nowMs());
       if (O.autoMode && g_pinLink && g_out.empty() && now - g_lastRequest > O.holdS * 1000) {
         g_pinLink = false;
         g_needLf = true;
@@ -479,6 +643,10 @@ int main(int argc, char** argv) {
     if (g_lost > 0) {
       logf("[uart] %llu bytes lost: the RX FIFO overflowed during a flash write\n", (unsigned long long)g_lost);
       g_lost = 0;
+    }
+    if (g_stallLost > 0) {
+      logf("[uart] %llu bytes lost: the 2048-byte RX buffer overflowed\n", (unsigned long long)g_stallLost);
+      g_stallLost = 0;
     }
     usleep(500);
   }

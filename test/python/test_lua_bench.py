@@ -152,3 +152,66 @@ class Tty(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Screens(unittest.TestCase):
+    def test_flat_matches_wrapped_mono_text(self):
+        text = "# TimeSync Sync now\n  The ESP32 doesn't\n  answer while it\n> scans: waiting."
+        self.assertTrue(lb.shows(text, "doesn't answer while it scans"))
+        self.assertFalse(lb.shows(text, "No answer"))
+
+    def test_step_script_walks_and_times_out(self):
+        import io
+        sc = lb.StepScript([("wait", "Clock: synced", 5), ("press", "Sync now"), ("key", "ENTER"), ("menu", 2),
+                            ("confirm",), ("sleep", 1)], io.StringIO())
+        self.assertIsNone(sc.events(0.1))
+        sc.on_screen(0.2, "# TimeSync\n  Clock: synced by NTP")
+        self.assertIsNone(sc.events(0.3))  # the wait is met: the next step comes at the next run()
+        self.assertEqual(sc.events(0.4), "P" + b"Sync now".hex().upper())
+        self.assertEqual(sc.events(0.5), "KENTER")
+        self.assertEqual(sc.events(0.6), "M2")
+        self.assertEqual(sc.events(0.7), "C")
+        self.assertIsNone(sc.events(1.0))
+        self.assertIsNone(sc.events(1.69))
+        self.assertIsNone(sc.events(1.71))
+        self.assertEqual(sc.events(1.8), "END")
+        late = lb.StepScript([("wait", "never", 2)], io.StringIO())
+        self.assertIsNone(late.events(1.0))
+        self.assertEqual(late.events(2.5), "END")
+        self.assertIn("did not show within 2 s", late.failed)
+
+    def test_verdict(self):
+        import io
+        sc = {"steps": [("sleep", 0)], "want": ["Synced."], "never": ["stopped answering"]}
+        s = lb.StepScript(sc["steps"], io.StringIO())
+        s.on_screen(1.0, "Syncing")
+        s.on_screen(2.0, "Synced.")
+        s.i = 1
+        self.assertEqual(lb.screen_verdict(sc, s, "mono"), (True, []))
+        s.on_screen(3.0, "The ESP32 stopped\nanswering.")
+        ok, bad = lb.screen_verdict(sc, s, "mono")
+        self.assertFalse(ok)
+        self.assertIn("showed 'stopped answering' at 3.00 s", bad)
+
+    def test_every_scenario_is_runnable(self):
+        self.assertEqual(sorted(lb.SCREEN_ORDER), sorted(lb.SCREENS))
+        for name, sc in lb.SCREENS.items():
+            self.assertIn(sc["kind"], ("color", "mono"), name)
+            for st in sc["steps"]:
+                self.assertIn(st[0], ("wait", "sleep", "press", "key", "menu", "confirm"), name)
+
+    def test_screen_sd_has_the_whole_tool(self):
+        with tempfile.TemporaryDirectory() as d:
+            lb.make_screen_sd(d)
+            tool = os.path.join(d, "SCRIPTS", "TOOLS", "TimeSync")
+            for f in ("main.lua", "color.lua", "mono.lua", "monostat.lua", "link.lua", "selftest.lua"):
+                self.assertTrue(os.path.exists(os.path.join(tool, f)), f)
+            self.assertIn("mode: LUA", open(os.path.join(d, "RADIO", "radio.yml")).read())
+
+    def test_emu_sync_args(self):
+        import argparse
+        p = argparse.ArgumentParser()
+        lb.add_emu_sync_opts(p)
+        self.assertEqual(lb.emu_sync_args(p.parse_args([])), [])
+        self.assertEqual(lb.emu_sync_args(p.parse_args(["--scan-ms", "7800", "--hold", "0", "--nets", "a,b"])),
+                         ["--nets", "a,b", "--scan-ms", "7800", "--hold", "0"])

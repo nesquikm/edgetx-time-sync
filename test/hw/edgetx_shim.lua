@@ -1,9 +1,13 @@
 -- The EdgeTX API a standalone script needs, on a host Lua 5.3 built with LUA_32BITS, for
 -- tools/lua_bench.py: it runs test/hw/lbench.lua (or any {init, run} script) in lockstep with the
 -- Python side, which owns the serial device, the clock and the radio's TX FIFO model.
---   lua edgetx_shim.lua <sd root> <script, SD path> <rx ring bytes>
--- Per step Python writes one line:  I|R <ticks> <hex of the bytes that arrived, or ->
+--   lua edgetx_shim.lua <sd root> <script, SD path> <rx ring bytes> [color|mono]
+-- Per step Python writes one line:  I|R <ticks> <hex of the bytes that arrived, or -> [<event>]
 --   I = call init() (first step), R = call run(0)
+-- With a 4th argument (`lua_bench.py screens`) the script is the real tool (main.lua): test/hw/screen_mock.lua
+-- provides lvgl ("color") or not ("mono"), lcd and the keys; <event> is one of its events (a key, a button
+-- press, a modal's choice), and the shim also answers S <hex of the screen's text, lines joined by LF>
+-- whenever that text changed. A colour modal pauses run(), as in EdgeTX.
 -- and the shim answers with lines:  L <log line>  (LBENCH.log, drained)
 --                                   K <key> <value>  (LBENCH.kv, once LBENCH.done)
 --                                   E <run's return> <hex of what the script wrote, or -> <progress> <rx overruns>
@@ -18,7 +22,7 @@
 --     is absolute and returns 0 (FR_OK); io.close(f); fstat(path) -> {size=}; dir(path) -> iterator or
 --     nothing. loadScript(path) -> chunk or nil, err. No string metatable.
 
-local root, script, ringsize = arg[1], arg[2], tonumber(arg[3] or "512")
+local root, script, ringsize, screen = arg[1], arg[2], tonumber(arg[3] or "512"), arg[4]
 assert(math.maxinteger == 2147483647, "need a LUA_32BITS build, like EdgeTX's")
 local stdin, stdout = io.stdin, io.stdout
 local real_open, popen, fmt, byte, char = io.open, io.popen, string.format, string.byte, string.char
@@ -103,6 +107,22 @@ function loadScript(path)
   return loadfile(sd(path))
 end
 
+local SCR
+if screen then
+  local here = string.match(arg[0], "^(.*)/[^/]*$") or "."
+  SCR = dofile(here .. "/screen_mock.lua")(screen)
+  -- the rest of the API the tool's screens read. The radio's clock: this computer's UTC in the radio's
+  -- time zone, -5 h (the radio.yml `lua_bench.py screens` writes), as EdgeTX keeps local time in its RTC.
+  local TZ = -5 * 3600
+  getRtcTime = function() return os.time() + TZ end
+  getDateTime = function()
+    local t = os.date("!*t", os.time() + TZ)
+    return { year = t.year, mon = t.month, day = t.day, hour = t.hour, min = t.min, sec = t.sec }
+  end
+  model = { getSensor = function() return nil end, setSensor = function() return true end }
+  setTelemetryValue = function() return false end
+end
+
 local loglines = {}
 print = function(...)
   local t = table.pack(...)
@@ -134,11 +154,12 @@ if not chunk then
 end
 local tool = chunk()
 local kv_sent = false
+local last_screen
 
 while true do
   local line = stdin:read("l")
   if not line then break end
-  local what, t, rx = string.match(line, "^(%u) (%d+) (%S+)$")
+  local what, t, rx, ev = string.match(line, "^(%u) (%d+) (%S+) ?(%S*)$")
   if not what then break end
   ticks = tonumber(t)
   ring_push(unhex(rx))
@@ -146,6 +167,9 @@ while true do
   local ok, e = pcall(function()
     if what == "I" then
       if tool.init then tool.init() end
+    elseif SCR then
+      local e = SCR.event(ev ~= "" and ev or "-")
+      if not SCR.paused() then ret = tool.run(e) or 0 end
     else
       ret = tool.run(0) or 0
     end
@@ -162,6 +186,14 @@ while true do
   if B.done and not kv_sent then
     kv_sent = true
     for k, v in pairs(B.kv or {}) do stdout:write("K ", k, " ", tostring(v), "\n") end
+  end
+  if SCR then
+    local ok2, lines = pcall(SCR.text)
+    local text = ok2 and table.concat(lines, "\n") or ("screen error: " .. tostring(lines))
+    if text ~= last_screen then
+      last_screen = text
+      stdout:write("S ", #text > 0 and hex(text) or "-", "\n")
+    end
   end
   local out = table.concat(written)
   written = {}

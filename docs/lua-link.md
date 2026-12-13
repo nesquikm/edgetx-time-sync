@@ -191,8 +191,13 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
 
 1. `RXWIN <w>` (§4) sets the **window** w: **16–200** bytes, or **0** = off (whole replies, the power-up state). The
    monochrome tool uses 24. The window is ESP32 RAM: a restart (power, portal, `UAPPLY`) forgets it. A client sends
-   `RXWIN` **first, before `HELLO`**, and again **after any timeout**, before re-sending (the ESP32 may have
-   restarted). Firmware without pacing answers `ER UNKNOWN` (25 bytes: it fits a 32-byte ring), so the client can
+   `RXWIN` **first, before `HELLO`**, and again, before re-sending, only after a timeout that **brought bytes but no
+   whole reply** (noise, a cut line: the ESP32 may have restarted and forgotten the window), when a piece it asked
+   for is **still missing 12 s** later, or after **80 s without a request** (below). After a timeout that brought
+   **nothing** the ESP32 is busy, not restarted (§5): the client re-sends the same line only, once, and keeps
+   waiting (§5, §6.2). An `RXWIN` sent into such a silence is answered after it, together with the request behind
+   it: two replies in one burst, more than a 31-byte ring holds (bench round 3, 2026-12-13: `tools/lua_link.py
+   --rxwin` still did that and got 87–176 bytes at once). Firmware without pacing answers `ER UNKNOWN` (25 bytes: it fits a 32-byte ring), so the client can
    say "update the ESP32". The window also goes back to **0 when the link's TX pin returns to NMEA** (auto mode,
    §1.1: 90 s without a valid request), so a window an earlier client left can't outlive its session by much.
    A client that wants **whole replies** sends **`RXWIN 0`** first too (another client may have left a window
@@ -223,9 +228,10 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
    2026-12 paced these too: a client that sends `+` after a short piece gets no reply and goes on as with any
    unanswered `+`, which the radio tools and `tools/lua_link.py` already did (they read to the LF).
 
-A client reads a piece, and when no LF has come yet, sends `+<bytes so far>`; with w = 24 a 90-byte `STATUS` takes
-4 pieces (~200 ms at one piece per 50 ms tick). The `pace` records of the vectors give replies with their pieces.
-`tools/lua_link.py --rxwin W` emulates such a client from a computer.
+A client reads a piece, and when no LF has come yet, sends `+<bytes so far>`, once per piece; with w = 24 a 90-byte
+`STATUS` takes 4 pieces (~200 ms at one piece per 50 ms tick). The `pace` records of the vectors give replies with
+their pieces. `tools/lua_link.py --rxwin W` emulates such a client from a computer, with the monochrome tool's
+timeouts (§6.2; since 2026-12-13, round 4).
 
 | Code | Meaning | Retry? |
 |---|---|---|
@@ -343,7 +349,8 @@ The list the ESP32 tries, top first: the `secrets.h` networks (file order), then
 ### `SCAN`, `SCANR <i>`: what the ESP32 can hear
 
 `SCAN` starts a Wi-Fi scan (Wi-Fi on at the capped transmit power; the sync attempt's scan, the same scan made
-blocking, took 3.0–7.3 s on the bench with 31–42 networks in range, round 2, 2026-12-13; link scans 6.2–7.2 s; the
+blocking, took 3.0–7.3 s on the bench with 31–42 networks in range, round 2, 2026-12-13, and 6.8–7.8 s on all 29
+in round 3; link scans 6.2–7.2 s, and 7.0–7.4 s in round 3; the
 firmware ends a link scan after **12 s** at most)
 → `OK RUN`, also when one already runs. The `OK` comes once Wi-Fi has started, up to ~1 s after the request (a
 client's re-send then also gets `OK RUN`); the scan itself runs in the background, so `SCANR` is answered meanwhile.
@@ -440,7 +447,7 @@ Reading the fields together:
 
 The window counter lets a client tell its own window from an older one: read `DIAG`, send `SYNC`, and follow the
 window whose `win` is higher. The ESP32 can't answer while a sync attempt starts (Wi-Fi on, then its scan, which
-blocks its loop: ~4 s measured, up to ~11 s), so a client expects several timeouts in a row right after `SYNC`, and
+blocks its loop: ~7 s measured in round 3, up to ~11 s), so a client expects several timeouts in a row right after `SYNC`, and
 again when the window's next attempt starts (§5, *When the ESP32 can't answer*).
 
 ### `PPWSET <pw>`, `PPWCLR`: the portal password
@@ -487,13 +494,28 @@ replay cache.
   takes a few ms; one that has to erase a 4 KB sector takes typically tens of ms, rarely more (flash datasheets allow
   a few hundred ms per sector erase). If it ever exceeds that, EdgeTX cycles its baud rates and re-locks within ~10 s
   (`test/test_edgetx_timing`); no wrong time results. Each write's duration is logged on USB
-  (`[link] flash write: N ms`) and the longest is in `STATUS` (`flash`), so you can measure it on the bench.
+  (`[link] flash write: N ms`) and the longest is in `STATUS` (`flash`), so you can measure it on the bench. Both are
+  **wall-clock** time from the write's start to its end, so they include time other tasks ran meanwhile: the 325 ms
+  of an `ADD` that ran right as a join started (bench round 3) is mostly the Wi-Fi tasks' work, not time with the
+  cache off, and says nothing about the NMEA line by itself. The NMEA side is measured apart (next item).
+- **Wi-Fi and the NMEA task.** The NMEA task runs at priority **24**, above the Wi-Fi task (23) (`TSYNC_NMEA_TASK_PRIORITY`;
+  3 before 2026-12-13, round 4). At 3, the Wi-Fi driver's CPU-bound work as a join starts (it holds `loop()` 0.32–0.38 s
+  there, measured) could hold the task off too: in round 3 the task didn't hand the link's pin over for more than
+  300 ms during a join (after a trial confirmation's flash write), and with pairs 300+ ms apart the GPS line idles
+  ~220+ ms, past EdgeTX's ~200 ms. Nobody captured GPIO21 then, so how often every join did this is unknown. The
+  firmware now measures its own side: the USB log names every gap of more than **280 ms** between two pairs
+  (`[nmea] two pairs N ms apart ...`, with what ran: a sync attempt, a link scan, an update) and each attempt's longest
+  (`[nmea] longest pause between two pairs during the attempt: N ms`; 100 = none). A flash write still stops the task
+  (cache off), whatever its priority.
 - **Silent during the portal**: requests get `ER PORTAL` and nothing else happens. The portal ends in a restart.
 - **The boot.** UART0 is started early in `setup()`, so its TX pin idles high from then on; replies only start once
   `loop()` runs. Before that the ESP32's ROM prints its boot banner on **GPIO21** (the NMEA line, as before), not on
   the link's TX. In auto mode (§1.1) the link's TX pin carries the NMEA stream from early in `setup()` on (the NMEA
 task starts before the BOOT-button window: ~0.3–0.5 s after power-up, est. from the code; it does not wait for the
-end of `setup()`). The BOOT-button window (3 s, [wifi-setup.md](wifi-setup.md)) is skipped after a **software**
+end of `setup()`). On a **trial boot** (a new image after `UAPPLY`, §7.4) the boot's sync attempt waits until the
+first link request has confirmed the image and its reply is out, **2 s** after `setup()` at most, and then while the
+radio goes on asking (until 1 s passes without a request, 3 s after the confirmation at most), so the confirmation
+(a flash write) happens with Wi-Fi off and the tool's next question is answered before the scan. The BOOT-button window (3 s, [wifi-setup.md](wifi-setup.md)) is skipped after a **software**
 restart (`UAPPLY`, the portal's end), which nobody can time a button press to; power-up, the RESET button, a
 USB port-open reset, a crash or a brownout still wait for it, and the quick-power-ups gesture is unchanged. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
   (no `TS` frame, no valid CRC).
@@ -507,18 +529,19 @@ isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in 
 client that re-sent the same line during the hold-up gets one reply for the copies that queued back to back (the
 firmware skips a request identical to the one it just answered from the same backlog), and one reply per different
 line. Before 2026-12-13 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
-(round 2). Measured on the bench (rounds 1 and 2, 2026-12-13, XIAO ESP32-C3, 31–42 networks in range) where
+(round 2). Measured on the bench (rounds 1–3, 2026-12-13, XIAO ESP32-C3, 28–48 networks in range) where
 marked, else from the code:
 
 | When | Silent for | Why |
 |---|---|---|
-| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **3.1–4.4 s** measured on the link after `SYNC` (round 2, 10 runs: 3.06–4.40 s; 3.96–4.07 s in round 1); up to **~7.3 s** when the scan is slow (by the USB log's times the boot's blocking scan took 6.7–7.3 s on 4 of 7 boots, 3.0 s on the other 3; the link measured 7.05 s at one boot); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
-| After a restart | the boot: **~3.4 s** measured to the first reply after a USB port-open reset (3.39 s, round 2), **3.6 s** after `UAPPLY` (round 2, when it still waited for the BOOT button); after a software restart (`UAPPLY`, the portal's end) now **~0.6 s** (est.: the 3 s button window is skipped). Then a sync attempt's start as above if a network is known | `setup()` runs before `loop()`; at power-up it waits 3 s for the BOOT button |
+| **A sync attempt starts**: right after `SYNC`; after power-up and every restart (after `UAPPLY` only once the confirming request and the radio's follow-up are answered, or 2 s after `setup()` with no request); after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **7.1–7.6 s** measured on the link after `SYNC` (round 3: 7.09 / 7.57 s; round 2 measured 3.1–4.4 s, when about half the scans were fast); up to **~8.2 s** with the slowest scan seen; at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (round 3: **6.8–7.8 s** on all 29 sync scans and 3 link scans, in 0.2 s steps; round 2: 3.0 s on 3 of 7 boots; the Arduino core waits ≤ 10 s for it), then the join's start, which holds `loop()` another **0.32–0.38 s** (round 3) |
+| After a restart | the boot: **~3.4 s** measured to the first reply after a USB port-open reset (3.39 s, rounds 2 and 3). After a software restart (`UAPPLY`, the portal's end) the 3 s button window is skipped: **0.59 s** measured from `UAPPLY`'s `OK` to the first reply, for a request that came within ~0.5 s (round 3); a request after that waited out the boot's sync attempt (above), so the radio tool, whose first `HELLO` went 1 s after the `OK`, had its answer (reboot → `UINFO`) 8.45–8.85 s after it (round 3). Since round 4 a trial boot holds that attempt until the confirming request is answered (2 s at most) and the radio's follow-up with it (1 s without a request ends it, 3 s at most), and the tool sends its first `HELLO` 0.2 s after the `OK`, then every second: reboot → `UINFO` within ~1.5 s is expected (est.: 1.35 s on the emulator with a 0.3 s boot; not yet measured on the board). A backlog queued during the boot is answered in order, at most **10 requests a second** (§3 step 6, counted when answered): round 3's port-open boot answered 13 queued `TIME`s with 10 `OK` and 3 `ER RATE` | `setup()` runs before `loop()`; at power-up it waits 3 s for the BOOT button |
 | `SCAN`'s own reply | ≤ ~1 s | Wi-Fi start before the scan; the scan itself runs in the background |
 | A join moving to the next candidate | ≤ 0.3 s | it waits for the previous join's disconnect |
-| A changing command (`ADD` …) | ≤ 120 ms + the flash write (a few ms; 19–31 ms measured with a sector erase) | it waits for an NMEA pair first (§5, *Flash writes*) |
+| A changing command (`ADD` …) | ≤ 120 ms + the flash write (a few ms; 19–31 ms measured with a sector erase; once **325 ms**, wall-clock, as a join started: round 3) | it waits for an NMEA pair first (§5, *Flash writes*) |
 | A `UDATA` sector chunk (§7) | ≤ 100 ms + 19–31 ms measured | as above |
 | The first request after ≥ 90 s without one (auto mode, §1.1) | the reply comes within ~0.3 s | the pin switch |
+| A reply whose pin hand-over takes longer than 0.3 s (auto mode) | until the NMEA task hands the pin over; nothing more is read meanwhile and no sync attempt starts | the reply is held, not dropped (round 3 dropped one: the hand-over took more than 300 ms during a join; the tool re-sent and recovered ~1 s later). Rare now that the task outranks Wi-Fi |
 | The Wi-Fi setup portal | answers `ER PORTAL`, with gaps while the portal scans (not measured) | WiFiManager's blocking scan |
 
 What a client does:
@@ -835,8 +858,11 @@ UABORT                        -> OK                 (discard, any time)
    nothing else queued (the last chunk is a sector chunk, so the FIFO has drained before `UEND`). (The spec's first
    draft, 11.5 bytes/ms over all d ticks, overflowed the FIFO in a jittered-timing test.)
 5. `UEND`, `UAPPLY` (no reply after 3 tries is not a failure: the first may have worked; the next step decides);
-   then, from 1 s after it (so the old firmware can't answer just before it restarts), `HELLO` every second (up to
-   30 s) until the ESP32 answers, then `UINFO`: **updated** = the new version and `boot` = `NEW`; **rolled back** =
+   then `HELLO` every second (up to 30 s) until the ESP32 answers, then `UINFO`. The radio tool sends its first
+   `HELLO` **0.2 s** after `UAPPLY`'s `OK` (since round 4; 1 s before), `tools/lua_link.py` 1 s after it; the old
+   firmware reads nothing after its `OK`, so it can't answer either. The early `HELLO` usually falls into the boot
+   and is lost; the next, 1 s later, lands inside the 2 s that a trial boot holds its sync attempt for (§7.4).
+   `UINFO`: **updated** = the new version and `boot` = `NEW`; **rolled back** =
    `boot` = `RB` and the old version (the new firmware crashed or was reset before it was confirmed; an `RB` from an
    earlier failed update reads the same, and the old firmware runs either way); anything else = the update didn't
    take (e.g. every `UAPPLY` was lost): the ESP32 still runs what `UINFO` says. An `ER` reply to that `HELLO` or
@@ -868,6 +894,17 @@ when the **Lua link proves to work**: the first request that gets past step 7 of
 after the restart). Not confirmed within **5 minutes** (`TSYNC_UPDATE_TRIAL_S`): the ESP32 rolls back itself. So:
 **keep the tool open after an update until it shows the new version**; switching the radio off before that brings
 back the old firmware (harmless: update again).
+
+The confirmation is a flash write (the otadata). So that it never lands in a Wi-Fi join (bench round 3, 3 of 4
+updates: the confirming reply came after the boot's 7 s scan, the write happened as the join started, the first NTP
+after it was slow or failed, and once the reply was dropped), a trial boot holds its first sync attempt until the
+confirming request has been answered, or **2 s** after `setup()` at most (`kTrialSyncHoldMs`, lib/tsync_core
+`trial_hold.h`, which gives the arithmetic: the radio tool's `HELLO`s at ~0.2 s and ~1.2 s, an older tool's at
+~1 s, ~0.8 s to spare). Once confirmed it waits on while the radio keeps asking: until **1 s** passes without a
+request (`kTrialFollowUpMs`), **3 s** after the confirmation at most (`kTrialFollowUpMaxMs`), so the tool's
+`UINFO` right after the confirming `HELLO` is answered before the scan, not ~8 s later (the emulator,
+`lua_bench.py run --emu --scenario normal --nets home --boot-sync 1 --boot-ms 300`: reboot → `UINFO` 1.35 s, and
+7.85 s with `--hold 0`). A radio that asks later confirms it during or after that attempt, as before.
 
 A Wi-Fi setup portal opened during the trial (BOOT button, power trick) ends in a restart that nothing confirmed:
 that rolls the update back too. A firmware flashed over USB is never on trial. While a new one is on trial it can't be updated again (the first

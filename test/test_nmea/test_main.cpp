@@ -4,6 +4,7 @@
 #include "../edgetx_model.h"
 #include "civil_time.h"
 #include "nmea.h"
+#include "nmea_gap.h"
 #include "sync_policy.h"
 
 using namespace tsync;
@@ -304,6 +305,39 @@ static void test_nmea_pair_is_gga_then_rmc() {
   TEST_ASSERT_EQUAL_STRING(r, small + ng);
 }
 
+
+// The NMEA task's pause meter (nmea_gap.h): the longest gap since restart(),
+// the gap that ends after restart() included; gaps over kNmeaQuietGapMs
+// counted; wrap-safe.
+static void test_gap_meter() {
+  tsync::NmeaGapMeter g;
+  TEST_ASSERT_EQUAL_UINT32(0, g.longest());
+  uint32_t t = 0xFFFFF000u;
+  for (int i = 0; i < 50; ++i, t += 100) g.pair(t);  // across the wrap
+  TEST_ASSERT_EQUAL_UINT32(100, g.longest());
+  TEST_ASSERT_EQUAL_UINT32(0, g.quietCount());
+  g.restart();
+  TEST_ASSERT_EQUAL_UINT32(0, g.longest());  // until the task's next pair
+  t += 250;                                  // held off: under the limit
+  g.pair(t);
+  TEST_ASSERT_EQUAL_UINT32(350, g.longest());
+  TEST_ASSERT_EQUAL_UINT32(1, g.quietCount());  // 350 > 280: the line idled ~270 ms
+  TEST_ASSERT_EQUAL_UINT32(350, g.quietLast());
+  t += 100;
+  g.pair(t);
+  t += tsync::kNmeaQuietGapMs;  // exactly the limit: not quiet
+  g.pair(t);
+  TEST_ASSERT_EQUAL_UINT32(1, g.quietCount());
+  TEST_ASSERT_EQUAL_UINT32(350, g.longest());
+  g.restart();
+  t += 100;
+  g.pair(t);
+  TEST_ASSERT_EQUAL_UINT32(100, g.longest());
+  TEST_ASSERT_TRUE(g.pairs() == 54);
+  // The limit is ~200 ms of idle line after a pair's airtime.
+  TEST_ASSERT_TRUE(tsync::kNmeaQuietGapMs >= 200 + tsync::kNmeaPairAirMs - 5);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_checksum_reference_sentence);
@@ -325,5 +359,6 @@ int main(int, char**) {
   RUN_TEST(test_stream_through_edgetx_model);
   RUN_TEST(test_stream_recovers_after_noise);
   RUN_TEST(test_pair_fits_10hz_at_9600);
+  RUN_TEST(test_gap_meter);
   return UNITY_END();
 }
