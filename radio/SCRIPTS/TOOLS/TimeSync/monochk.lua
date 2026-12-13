@@ -6,7 +6,7 @@ local wrap, match = T.wrap, string.match
 local ID, INST = 0x5453, 1
 
 -- /RADIO/radio.yml (EdgeTX writes it with 3 spaces a level): the Time zone, Adjust RTC, the LUA
--- port, the Global Function that runs tsync (customFn: func PLAY_SCRIPT, def "tsync,<on>,<repeat>").
+-- and GPS ports, the Global Function that runs tsync (customFn: func PLAY_SCRIPT, def "tsync,<on>,<repeat>").
 local function settings()
   local r = {}
   local f = io.open("/RADIO/radio.yml", "r")
@@ -26,6 +26,7 @@ local function settings()
       ent = k
       if blk == "customFn" then r[#r + 1] = {} end
     elseif blk == "serialPort" and k == "mode" and v == "LUA" then r.lua = ent
+    elseif blk == "serialPort" and k == "mode" and v == "GPS" then r.gps = ent
     elseif blk == "customFn" and r[#r] then r[#r][k] = v end
   end
   while n < 65536 do
@@ -73,7 +74,12 @@ function setup.lines(o)
     if not ok and todo then wrap(o, "   " .. todo) end
   end
   if not c then wrap(o, "Can't read /RADIO/radio.yml.") else
-    item(c.lua == "AUX1" or c.lua == "AUX2", "LUA port: " .. (c.lua or "none"), "SYS > Hardware: AUX = LUA")
+    -- as selftest.lua's What to check: GPS on an AUX port and no AUX port LUA is one connector on
+    -- the GPS port route: that port goes to LUA for the tool, then back
+    local aux = c.lua == "AUX1" or c.lua == "AUX2"
+    item(aux, "LUA port: " .. (c.lua or "none"), (c.gps == "AUX1" or c.gps == "AUX2") and
+      ("SYS > Hardware: " .. c.gps .. " (GPS now) = LUA for this tool, then back to GPS") or
+      "SYS > Hardware: AUX = LUA")
     item(c.adj == "1", "Adjust RTC", "Radio setup: Adjust RTC ON")
     local g = c.gf
     item(c.gfoff ~= "1" and g and g.on and g.sw == "ON", "Global Function tsync", c.gfoff == "1" and

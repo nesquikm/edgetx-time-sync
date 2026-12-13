@@ -10,8 +10,11 @@
 #endif
 
 // ---------------------------------------------------------------- pins ----
-// GPIO21 is labelled TX / D6 on both supported boards (UART0 TX pin, which
-// also carries the ROM boot log at power-up; the radio ignores that noise).
+// NMEA output. GPIO21 is labelled TX / D6 on both supported boards (UART0 TX
+// pin, which also carries the ROM boot log at power-up; the radio ignores
+// that noise). It always carries NMEA (a second connector's GPS port); the
+// one-connector install takes the same stream from the link's TX pin
+// (GPIO6) in auto mode, below.
 #ifndef TSYNC_TX_PIN
 #define TSYNC_TX_PIN 21
 #endif
@@ -47,12 +50,16 @@
 #define TSYNC_BOOT_WIPE_HOLD_MS 10000
 #endif
 
-// ------------------------------------------------------ Lua link (AUX2) ----
-// Optional second serial link to the radio's AUX2 header (EdgeTX mode LUA,
-// 115200 8N1), so the radio's TimeSync tool can show the status and edit the
-// networks (docs/lua-link.md). With nothing wired it stays silent: it only
-// ever answers valid requests, and RX has a pull-up. 0 = compiled out. Not
-// available in the CRSF build (the module bay has no second UART).
+// ------------------------------------------------------------ Lua link ----
+// Serial link to the radio's AUX port in EdgeTX mode LUA (115200 8N1), so
+// the radio's TimeSync tool can show the status and edit the networks, and
+// the LUA-only route's script can read the time (docs/lua-link.md). One
+// connector on one AUX port carries it: in auto mode (below) its TX pin
+// sends NMEA until a valid request arrives, so the same port works in GPS
+// mode too. Which AUX port is up to the install (docs/radios.md). Besides
+// the auto mode's NMEA it only ever answers valid requests, and RX has a
+// pull-up. 0 = compiled out. Not available in the CRSF build (the module
+// bay has no second UART).
 #ifndef TSYNC_LUA_LINK
 #if defined(TSYNC_MODE_CRSF)
 #define TSYNC_LUA_LINK 0
@@ -61,14 +68,17 @@
 #endif
 #endif
 #if TSYNC_LUA_LINK && defined(TSYNC_MODE_CRSF)
-#error "TSYNC_LUA_LINK needs the NMEA build: the CRSF bay route has no AUX2 (docs/lua-link.md)"
+#error "TSYNC_LUA_LINK needs the NMEA build: the CRSF bay route has no AUX port link (docs/lua-link.md)"
 #endif
-// UART0 through the GPIO matrix (docs/electrical.md §3): GND, TX -> 1 kOhm ->
-// AUX2 RX, AUX2 TX -> 1 kOhm -> small-signal Schottky (cathode to the radio) ->
-// RX; never AUX2's 5V or CS. GPIO20 (XIAO D7) is UART0's own RX pin, with a
-// pull-up from reset: the diode lets the radio only pull it low, so its
-// idle-high TX can't back-power the ESP32 while AUX1 power is off (the 1 kOhm
-// limits the current should the diode ever be bridged or reversed). GPIO6 (XIAO
+// UART0 through the GPIO matrix (docs/install.md §3, docs/electrical.md §1):
+// TX -> 1 kOhm -> the port's RX, the port's TX -> 1 kOhm -> RX, GND, and the
+// port's 5V where it has one (never its CS). GPIO20 (XIAO D7) is UART0's own
+// RX pin, with a pull-up from reset. Only where the ESP32 can be unpowered
+// while the radio is on (a separate supply, or a second connector's switched
+// power) a small-signal Schottky (cathode to the radio) goes in the RX wire:
+// it lets the radio only pull GPIO20 low, so its idle-high TX can't
+// back-power the ESP32 (the 1 kOhm limits the current should the diode ever
+// be bridged or reversed). GPIO6 (XIAO
 // D4, MTCK) is the only free pin on both boards with a weak pull-up from reset
 // release, so the radio's RX sees an idle-high line through boot; not a
 // strapping pin, no boot-time glitch beyond ~5 ns, and the built-in USB-JTAG
@@ -174,8 +184,9 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 // The UART must match the model's external module baud rate. The firmware
 // starts at TSYNC_CRSF_BAUD and, while no valid frame arrives for
 // TSYNC_CRSF_BAUD_SWITCH_MS, alternates with TSYNC_CRSF_BAUD_ALT (0 = don't).
-// On the TX16S MK3 the EdgeTX default is 115200 (SPORT_MAX_BAUDRATE is not
-// defined for this target); docs/crsf-bay.md recommends 400k.
+// EdgeTX's default is 115200 where SPORT_MAX_BAUDRATE is undefined or below
+// 400000 (every STM32H7 radio, the TX16S MK3 among them) and 400000 elsewhere
+// (docs/crsf-bay.md, which recommends 400k).
 #ifndef TSYNC_CRSF_BAUD
 #define TSYNC_CRSF_BAUD 400000
 #endif

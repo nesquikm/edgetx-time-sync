@@ -323,7 +323,7 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("port", nargs="?", help="serial port of a USB-UART adapter listening to GPIO21")
+    ap.add_argument("port", nargs="?", help="serial port of a USB-UART adapter listening to GPIO21 (or GPIO6)")
     ap.add_argument("--baud", type=int, default=9600)
     # A worst-case sync (two attempts, the 150 s window opening ~3 s after
     # power-up) ends ~165 s in: listen longer than that.

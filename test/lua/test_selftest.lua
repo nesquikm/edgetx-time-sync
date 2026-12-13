@@ -939,18 +939,20 @@ do -- port roles and the plan (what to recommend from them)
   check(r.gps == nil and r.lua == nil, "roles: settings without ports")
   local function plan(g, l)
     local p = ST.plan(g, l)
-    return string.format("%s/%s %s %s %s", tostring(p.gps), tostring(p.lua), tostring(p.gps_ok), tostring(p.lua_ok), p.clock)
+    return string.format("%s/%s %s %s %s %s%s", tostring(p.gps), tostring(p.lua), tostring(p.gps_ok), tostring(p.lua_ok),
+      p.clock, p.two and "two" or "-", p.visit and "visit" or "")
   end
-  eq(plan("AUX1", "AUX2"), "AUX1/AUX2 true true gps", "plan: standard")
-  eq(plan("AUX2", "AUX1"), "AUX2/AUX1 true true gps", "plan: swapped")
-  eq(plan("AUX2", nil), "AUX2/AUX1 true false gps", "plan: GPS only: LUA wanted on the other port")
-  eq(plan("AUX1", "USB-VCP"), "AUX1/AUX2 true false gps", "plan: LUA on the VCP: an AUX port wanted")
-  eq(plan(nil, "AUX1"), "nil/AUX1 false true link", "plan: LUA only: the LUA-only route, no GPS port asked")
+  eq(plan("AUX1", "AUX2"), "AUX1/AUX2 true true gps two", "plan: two connectors")
+  eq(plan("AUX2", "AUX1"), "AUX2/AUX1 true true gps two", "plan: two connectors, swapped")
+  eq(plan("AUX2", nil), "AUX2/AUX2 true false gps -visit",
+    "plan: GPS only: one connector, the GPS port itself goes to LUA for the tool (never the other port)")
+  eq(plan("AUX1", "USB-VCP"), "AUX1/AUX1 true false gps -visit", "plan: LUA on the VCP: the GPS port for the tool")
+  eq(plan(nil, "AUX1"), "nil/AUX1 false true link -", "plan: LUA only: the LUA-only route, no GPS port asked")
   local p = ST.plan(nil, "AUX1", true)
-  eq(string.format("%s/%s %s", tostring(p.gps), tostring(p.lua), p.clock), "AUX2/AUX1 none",
-    "plan: LUA only but the GPS role unsure (radio.yml unread or lagging): GPS still asked on AUX2")
+  eq(string.format("%s/%s %s", tostring(p.gps), tostring(p.lua), p.clock), "nil/AUX1 none",
+    "plan: LUA only but the GPS role unsure (radio.yml unread or lagging): no route, no GPS port invented")
   eq(ST.plan(nil, "USB-VCP").clock, "none", "plan: LUA on the VCP: no route")
-  eq(plan(nil, nil), "nil/nil false false none", "plan: nothing known")
+  eq(plan(nil, nil), "nil/nil false false none -", "plan: nothing known")
   count("roles")
 end
 
@@ -972,48 +974,74 @@ local function short_lines(list, what)
 end
 
 do
+  -- two connectors (GPS on AUX1, LUA on AUX2): the link and the NMEA wire are separate
   local good = read(yml({ tz = 1, adj = 1, ports = STD_PORTS }))
   -- 2.12: no serialGetLuaPort, no serialGetPower (the simulator): all from radio.yml
   local m, s = marks(ST.howto({ yml = good }))
-  eq(table.concat(m, ","), "ok,ok,ok", "howto: all good from radio.yml")
+  eq(table.concat(m, ","), "ok,ok,ok", "howto two connectors: all good from radio.yml")
   check(has(s, "EdgeTX 2.12 can't tell a script which port is in LUA mode"), "howto: the limit said")
-  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: step 1")
-  check(has(s, "2. AUX1 = GPS: the ESP32 sends the time there."), "howto: step 2")
-  check(has(s, "ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> AUX2 RX"), "howto: wiring TX")
-  check(has(s, "AUX2 TX -> 1 kOhm -> small Schottky (band towards the radio)"), "howto: wiring RX")
-  check(has(s, "-> ESP32 RX (GPIO20, XIAO D7)"), "howto: wiring RX pin")
-  check(has(s, "AUX2's 5V (and CS, if any) stay unconnected"), "howto: 5V/CS")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto two: step 1")
+  check(has(s, "2. AUX1 = GPS: the ESP32 sends the time there."), "howto two: step 2")
+  check(has(s, "3. Wiring (two connectors)"), "howto two: the two-connector wiring")
+  check(has(s, "ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> AUX2 RX"), "howto two: wiring TX")
+  check(has(s, "AUX2 TX -> 1 kOhm -> ESP32 RX (GPIO20, XIAO D7)"), "howto two: wiring RX")
+  check(has(s, "ESP32 GPIO21 (XIAO D6) -> 1 kOhm -> AUX1 RX"), "howto two: the NMEA wire on GPIO21")
+  check(has(s, "AUX1's 5V to the ESP32's 5V"), "howto two: power from the GPS port")
+  check(has(s, "AUX2's 5V (and CS, if any) stay unconnected"), "howto two: 5V/CS")
+  check(has(s, "A small Schottky in AUX2's TX wire") and has(s, "only if the ESP32 can be off while the radio is on"),
+    "howto two: the diode only where the ESP32 can be unpowered")
+  check(has(s, "One connector, on AUX1? Then set AUX2 to OFF, and AUX1 to") and has(s, "LUA for this tool, then back to GPS."),
+    "howto two: the one-connector way out (a LUA port left over)")
   check(has(s, "NOLINK") and has(s, "LED blips every 3 s"), "howto: firmware")
   check(has(s, "115200 baud 8N1"), "howto: baud")
   check(has(s, "tools/lua_link.py hello"), "howto: bench test")
-  check(has(s, "AUX2's Port power doesn't matter"), "howto: AUX2 power")
-  check(has(s, "AUX1 Port power ON: the ESP32 takes its power from AUX1."), "howto: AUX1 power (radio.yml: 1)")
+  check(has(s, "AUX2's Port power doesn't matter"), "howto two: AUX2 power")
+  check(has(s, "AUX1 Port power ON: the ESP32 takes its power from AUX1."), "howto two: AUX1 power (radio.yml: 1)")
+  check(not has(s, "while this tool runs"), "howto two: no visit asked")
   short_lines(ST.howto({ yml = good }), "good")
-  -- radio.yml says otherwise: GPS on AUX2 and nothing on LUA: LUA is asked on AUX1
+  -- one connector on the GPS port route: GPS on AUX2 and nothing on LUA: AUX2 itself goes to LUA for the tool
   local bad = read(yml({ ports = { { "AUX1", "TELEMETRY_IN", 0 }, { "AUX2", "GPS", 0 } } }))
-  m, s = marks(ST.howto({ yml = bad }))
-  eq(table.concat(m, ","), "bad,ok,unknown", "howto: no LUA port, GPS on AUX2, its power unknown")
-  check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and
-    has(s, "no port is set to LUA (AUX1: TELEMETRY_IN, AUX2: GPS)"), "howto: what is wrong")
+  for _, gm in ipairs({ true, false, "nil" }) do
+    m, s = marks(ST.howto({ yml = bad, gps_mode = gm ~= "nil" and gm or nil }))
+    eq(table.concat(m, ","), "bad,unknown", "howto one connector, GPS: no LUA port, AUX2's power unknown")
+  end
+  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA while this tool runs") and
+    has(s, "no port is set to LUA (AUX1: TELEMETRY_IN, AUX2: GPS)"), "howto one connector, GPS: this port to LUA")
+  check(has(s, "One connector: the ESP32 is on AUX2 (GPS now) and answers there") and
+    has(s, "Set AUX2 back to GPS after this tool:"), "howto one connector, GPS: and back to GPS")
+  check(has(s, "Two connectors: set the link's AUX port (not AUX2) to LUA instead."), "howto one connector, GPS: two connectors said")
+  check(not has(s, "AUX1 = LUA") and not has(s, "AUX1 RX") and not has(s, "AUX1's"), "howto one connector, GPS: never the other port")
+  check(has(s, "2. AUX2 Port power ON: the ESP32 takes its power from AUX2.") and
+    has(s, "3. Wiring (one connector)") and has(s, "-> 1 kOhm -> AUX2 RX") and has(s, "AUX2 TX -> 1 kOhm -> ESP32 RX") and
+    has(s, "AUX2's 5V to the ESP32's 5V (4.75-5.25 V only)"), "howto one connector, GPS: power and wiring on AUX2")
+  check(not has(s, "GPIO21") and not has(s, "Schottky") and not has(s, "doesn't matter"), "howto one connector, GPS: no two-connector parts")
   check(has(s, "not switchable on this radio (or the simulator): check your wiring") and
     not has(s, "Port power is OFF"), "howto: no serialGetPower, radio.yml power 0: no OFF alarm")
-  short_lines(ST.howto({ yml = bad }), "bad")
+  short_lines(ST.howto({ yml = bad }), "one connector, GPS")
   -- nothing in GPS or LUA mode
   local none_set = read(yml({ ports = { { "AUX1", "TELEMETRY_IN", 0 }, { "AUX2", "SBUS_TRAINER", 0 } } }))
   m, s = marks(ST.howto({ yml = none_set }))
-  eq(table.concat(m, ","), "bad,bad,unknown", "howto: neither port set")
-  check(has(s, "1. SYS > Hardware > Serial port: the link's AUX port = LUA") and
-    has(s, "2. The NMEA wire's AUX port = GPS") and has(s, "Port power ON on the GPS port") and
-    has(s, "the LUA port's 5V"), "howto: neither port set: the roles said, not guessed")
+  eq(table.concat(m, ","), "bad,unknown", "howto: neither port set")
+  check(has(s, "1. SYS > Hardware > Serial port: the ESP32's AUX port = LUA") and
+    has(s, "2. After this tool: that port = GPS where the radio offers it") and has(s, "LUA-only route") and
+    has(s, "Port power ON on the ESP32's port") and has(s, "the LUA port's 5V") and has(s, "Wiring (one connector)"),
+    "howto: neither port set: the roles said, not guessed")
+  check(not has(s, "AUX1") or has(s, "(AUX1: TELEMETRY_IN"), "howto: neither port set: no port named but in the modes")
   short_lines(ST.howto({ yml = none_set }), "none set")
-  -- serialGetPower present: live, of the GPS port, over the file
+  -- a radio without GPS mode (getTxGPS() nil): nothing asks for GPS
+  m, s = marks(ST.howto({ yml = none_set, gps_mode = false }))
+  eq(table.concat(m, ","), "bad,unknown", "howto no GPS mode: neither port set")
+  check(has(s, "2. This radio has no GPS mode: the port stays LUA (LUA-only route).") and not has(s, "= GPS"),
+    "howto no GPS mode: no GPS asked")
+  short_lines(ST.howto({ yml = none_set, gps_mode = false }), "no GPS mode")
+  -- serialGetPower present: live, of the port the ESP32 takes its power from, over the file
   local asked
   m = marks(ST.howto({ yml = good, get_power = function(p) asked = p return true end }))
   eq(asked, 0, "howto: serialGetPower(0) for GPS on AUX1")
   eq(m[3], "ok", "howto: live port power on")
   m = marks(ST.howto({ yml = bad, get_power = function(p) asked = p return p == 1 end }))
   eq(asked, 1, "howto: serialGetPower(1) for GPS on AUX2")
-  eq(m[3], "ok", "howto: live port power on, AUX2")
+  eq(m[2], "ok", "howto: live port power on, AUX2")
   m, s = marks(ST.howto({ yml = good, get_power = function() return false end }))
   check(m[3] == "bad" and has(s, "AUX1's Port power is OFF"), "howto: live port power off")
   m, s = marks(ST.howto({ yml = good, get_power = function() return nil end }))
@@ -1025,7 +1053,8 @@ do
   eq(table.concat(m, ","), "ok,ok,ok", "howto swapped: all good")
   check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and has(s, "2. AUX2 = GPS") and
     has(s, "AUX2 Port power ON: the ESP32 takes its power from AUX2.") and has(s, "-> 1 kOhm -> AUX1 RX") and
-    has(s, "AUX1's Port power doesn't matter"), "howto swapped: every line names the real port")
+    has(s, "GPIO21 (XIAO D6) -> 1 kOhm -> AUX2 RX") and has(s, "AUX1's Port power doesn't matter"),
+    "howto swapped: every line names the real port")
   check(not has(s, "AUX2 = LUA") and not has(s, "AUX1 = GPS"), "howto swapped: no fixed AUX1/AUX2 roles")
   short_lines(ST.howto({ yml = swapped }), "swapped")
   -- LUA only: GPS asked on the other port
@@ -1067,29 +1096,32 @@ do
   check(not has(s, "can't tell a script"), "howto 3.0: no 2.12 limit")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return nil end }))
   eq(m[1], "bad", "howto 3.0: no LUA port")
-  check(has(s, "no port is in LUA mode"), "howto 3.0: no LUA port said")
+  check(has(s, "no port is in LUA mode") and has(s, "AUX1 = LUA while this tool runs"),
+    "howto 3.0: no LUA port said; the GPS port asked for the tool")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 1, "AUX2" end }))
   eq(m[1], "ok", "howto 3.0: LUA on AUX2")
   -- the file lags a swap just made: AUX1 is LUA now (live), the file still says AUX1 = GPS
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }))
   check(m[1] == "ok" and m[2] == "unknown" and has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and
-    has(s, "2. AUX2 = GPS") and has(s, "not saved yet (still AUX1: GPS, AUX2: LUA): reopen soon"),
-    "howto 3.0: live LUA on AUX1 is not also called the GPS port; the file's lag said")
+    has(s, "2. After this tool: AUX1 = GPS where the radio offers it") and not has(s, "AUX2 = GPS") and
+    has(s, "not saved yet (still AUX1: GPS, AUX2: LUA): reopen soon"),
+    "howto 3.0: live LUA on AUX1 is not also called the GPS port, no GPS port invented; the file's lag said")
   check(has(s, "EdgeTX saves a changed setting up to 15 s later: then reopen this page."), "howto: the save delay said")
   short_lines(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }), "stale file")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 2 end }))
   check(m[1] == "bad" and has(s, "LUA is on USB-VCP: the ESP32's link needs an AUX port"), "howto 3.0: LUA on USB-VCP (no name)")
-  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto 3.0: LUA on the VCP: the free AUX port asked")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA while this tool runs"),
+    "howto 3.0: LUA on the VCP, GPS on AUX1: the GPS port asked for the tool")
   -- radio.yml missing
   local none = read("x", "/RADIO/nope.yml")
   m, s = marks(ST.howto({ yml = none }))
-  eq(table.concat(m, ","), "unknown,unknown,unknown", "howto: no radio.yml: unknown")
+  eq(table.concat(m, ","), "unknown,unknown", "howto: no radio.yml: unknown")
   check(has(s, "can't check from here"), "howto: can't check said")
   check(has(s, "Can't read /RADIO/radio.yml"), "howto: why")
   m = marks(ST.howto({ yml = none, get_power = function() return true end, lua_port = function() return 1 end }))
-  eq(table.concat(m, ","), "ok,unknown,ok", "howto: no radio.yml, live APIs (power of the GPS port the plan asks for)")
+  eq(table.concat(m, ","), "ok,ok", "howto: no radio.yml, live APIs (power of the LUA port the ESP32 is on)")
   m = marks(ST.howto({}))
-  eq(table.concat(m, ","), "unknown,unknown,unknown", "howto: nothing known")
+  eq(table.concat(m, ","), "unknown,unknown", "howto: nothing known")
   eq(ST.MARK.ok, "\xEF\x80\x8C", "mark ok = LV_SYMBOL_OK")
   eq(ST.MARK.bad, "\xEF\x80\x8D", "mark bad = LV_SYMBOL_CLOSE")
   count("howto")

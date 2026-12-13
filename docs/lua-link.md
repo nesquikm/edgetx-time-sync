@@ -1,13 +1,15 @@
 # Lua link: managing the ESP32 from the radio (protocol v1)
 
-The **Lua link** is an optional second serial connection between the ESP32 and the radio's **LUA port**: the serial
-port set to mode *LUA* in *SYS → Hardware* (EdgeTX allows one). On the colour radios this was built on that is the
-spare **AUX2** header (`USART3`), next to the GPS stream on AUX1; monochrome radios have a single AUX port, so there
-the LUA port is the only one (§1.1, `TIME` in §4). This page says "the LUA port" wherever any radio is meant, and
-names AUX1/AUX2 only for the colour-radio wiring and tool. With it, an EdgeTX tool script on the radio (*SYS → Apps →
-TimeSync*) shows the sync status and edits the saved Wi-Fi networks, without opening the radio and without the Wi-Fi
-setup portal. The portal stays available; both edit the same list.
-Wiring: [electrical.md §3](electrical.md#3-optional-lua-link-on-aux2). Bench testing without a radio:
+The **Lua link** is a serial connection between the ESP32 and the radio's **LUA port**: the serial port set to mode
+*LUA* in *SYS → Hardware* (EdgeTX allows one). It runs over the same single connector as the GPS stream: the ESP32's
+link TX pin sends NMEA until the radio's script talks (auto mode, §1.1), so the port the ESP32 is on can be in GPS
+mode (switched to LUA while a tool runs) or in LUA mode (the tool, and the [LUA-only route](lua-only-route.md) with
+`TIME`, §4). Which AUX port that is depends on the radio ([radios.md](radios.md)); an install with two connectors
+(GPS on one AUX port, LUA on the other) works too. This page says "the LUA port" wherever any radio is meant. With
+it, an EdgeTX tool script on the radio (*SYS → Apps → TimeSync*) shows the sync status and edits the saved Wi-Fi
+networks, without opening the radio and without the Wi-Fi setup portal. The portal stays available; both edit the
+same list.
+Wiring: [install.md §3](install.md#3-the-wiring). Bench testing without a radio:
 [README](../README.md#bench-test-before-installing-flipper-zero).
 
 This page is the **specification**. Three implementations follow it and are tested against the same vectors,
@@ -27,11 +29,12 @@ record kind it doesn't know:
 - The LUA port: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's default for LUA ports,
   `LUA_DEFAULT_BAUDRATE`; a script could change it with `setSerialBaudrate()`, and this one never does).
 - The ESP32 uses its **UART0**, routed through the GPIO matrix to RX = GPIO20 (XIAO `D7`) and TX = GPIO6 (XIAO `D4`)
-  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to the LUA port (on the colour radios'
-  AUX2, a 5-pin header: GND, 5V, RX, TX, CS): GND; ESP32 TX → 1 kΩ → radio RX; radio TX → 1 kΩ → small-signal
-  Schottky (band towards the radio) → ESP32 RX. **Never the header's 5V or CS.** The diode
-  stops the radio's idle-high TX from back-powering an unpowered ESP32; the internal pull-up on RX makes the high
-  level, so an unconnected RX idles high and reads nothing.
+  ([install.md §3](install.md#3-the-wiring)). To the LUA port: GND; ESP32 TX → 1 kΩ → radio RX; radio TX → 1 kΩ →
+  ESP32 RX; and the port's 5V where it powers the ESP32 (one connector), never a CS pin. A small-signal Schottky
+  (band towards the radio) goes in the radio-TX wire only if the ESP32 can be unpowered while the radio is on
+  ([electrical.md §1.3](electrical.md#13-when-the-radio-tx-line-needs-a-schottky-diode)): it stops the radio's
+  idle-high TX from back-powering it. The internal pull-up on RX makes the high level, so an unconnected RX idles
+  high and reads nothing.
 - The link is **optional**: with nothing wired, the firmware behaves as before. The link itself only ever speaks in
   reply to a request; what an unconnected TX pin carries besides is the NMEA stream of auto mode (§1.1).
 - Not in the CRSF builds (`-DTSYNC_MODE_CRSF`): the module bay has no second UART, so the link is compiled out.
@@ -463,9 +466,11 @@ missing it shows which one and waits for *RTN/EXIT*. Neither tool is compiled on
 
 EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), any colour screen: the layout follows `LCD_W` (800×480,
 480×272, 480×320, 320×480 and 320×240 are tested; narrow screens wrap rows and stack fields). In *SYS → Hardware*,
-set the AUX port wired to the link to **LUA** and the one wired to the NMEA output to **GPS** (only one port per
-mode), or, for the [LUA-only route](lua-only-route.md), only a port to **LUA**. The tool reads which port has which
-role from the radio's settings (below) and names the real ports; it assumes neither AUX1 nor AUX2. Screens:
+set the AUX port the ESP32 is wired to to **LUA**: on a one-connector GPS port route that port is normally **GPS**,
+so switch it for the visit and back afterwards; on the [LUA-only route](lua-only-route.md) it stays **LUA**; with two
+connectors the link's port is **LUA** and the NMEA one **GPS** (only one port per mode). The tool reads which port
+has which role from the radio's settings (below) and names the real ports; it assumes neither AUX1 nor AUX2.
+Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
@@ -479,12 +484,12 @@ role from the radio's settings (below) and names the real ports; it assumes neit
   at its next once-a-minute check, from the GPS port. In that case the tool keeps watching for about two minutes
   and reports when EdgeTX corrected its clock: that proves the GPS wire, which nothing else can (EdgeTX's
   `getTxGPS()` takes the fix and satellite count from GGA, and this firmware's GGA always says "no fix", so it reads
-  the same with or without a GPS stream). Without the time zone it shows both clocks. The link on the LUA port and
-  the NMEA stream on the GPS port are separate wires: the ESP32 keeps sending NMEA during the test. It warns when no
+  the same with or without a GPS stream). Without the time zone it shows both clocks. A GPS port seen while the
+  tool talks on the LUA port means two connectors: separate wires, and the ESP32 keeps sending NMEA during the test. It warns when no
   port is in GPS mode (whichever port that is). With a firmware that predates
   `DIAG` the test still runs, with the phases `STATUS` can tell.
 - **Test in the LUA-only route** (a LUA port, no GPS port, and `radio.yml` read: with the settings unread, or lagging
-  a port change, the tool keeps asking for a GPS port): after the sync it reads `TIME` (`STATUS` on a firmware
+  a port change, the tool doesn't assume this route): after the sync it reads `TIME` (`STATUS` on a firmware
   without it) and shows the difference with what `tsync.lua` will do: more than 20 s and EdgeTX corrects it when
   the Global Function next sends the time (it is paused while the tool is open). No GPS watch. **Set the clock
   now** (shown when the clock is more than 20 s off and the firmware has `TIME`): a fresh `TIME`, then the two
@@ -499,14 +504,18 @@ role from the radio's settings (below) and names the real ports; it assumes neit
   running `tsync` (from `radio.yml`'s `customFn`: `func: PLAY_SCRIPT`, `def: "tsync,<enabled>,<repeat>"`, switch
   `ON`; or `radioGFDisabled: 1`); no *Date* sensor in the current model (`model.getSensor`, slots 0-59).
 - **What to check** (opens by itself the first time `HELLO` gets no answer, and from the Status page while the ESP32
-  doesn't answer): a short checklist (an AUX port = LUA, the other = GPS with *Port power* ON, the wiring, an NMEA
-  firmware build, the bench test), naming the ports as set; when a role is missing it asks for it on the other AUX
-  port. What a script can find out is marked: the port modes from `/RADIO/radio.yml`, on EdgeTX 3.0 which port is
-  in LUA mode (`serialGetLuaPort()`; EdgeTX 2.12 can't tell a script that), and the GPS port's power (the ESP32 is
-  assumed to take its power there) live from `serialGetPower` where it exists. Radios without a switchable AUX 5 V,
+  doesn't answer): a short checklist (the ESP32's port = LUA, its *Port power* ON, the wiring, an NMEA firmware
+  build, the bench test), naming the ports as set. With a GPS port and no AUX port in LUA mode it takes the install
+  for one connector on the GPS port route: switch **that** port to LUA for the tool, then back to GPS (and, for two
+  connectors, the link's port to LUA instead); it never asks for a role on the other AUX port. With GPS on one AUX
+  port and LUA on the other it shows the two-connector list (NMEA from GPIO21, the diode only where the ESP32 can be
+  unpowered), with a note for a one-connector install that has a LUA port left over. What a script can find out is
+  marked: the port modes from `/RADIO/radio.yml`, on EdgeTX 3.0 which port is in LUA mode (`serialGetLuaPort()`;
+  EdgeTX 2.12 can't tell a script that), and the power of the port the ESP32 is on (the GPS port with two
+  connectors) live from `serialGetPower` where it exists. Radios without a switchable AUX 5 V,
   and the simulator, have no `serialGetPower`: the mark then says "not switchable: check your wiring" (unless the
   saved setting says ON), never "OFF". EdgeTX writes a changed setting to `radio.yml` up to 15 s later, so after
-  changing a port, reopen the page; where the live LUA port clashes with the file, the GPS mark says so. In the
+  changing a port, reopen the page; where the live LUA port clashes with the file, the second mark says so. In the
   LUA-only route the list is that route's: the LUA port, its *Port power* (the ESP32 takes its power there), *Adjust
   RTC*, the Global Function, the *Date* sensor (with a **Create the Date sensor** button on EdgeTX 3.0, which has
   `model.setSensor`; on 2.12 how to discover it or add it by hand), the one-connector wiring, the firmware.
@@ -527,7 +536,7 @@ role from the radio's settings (below) and names the real ports; it assumes neit
 
 The tool drains the LUA port's receive buffer when it starts (bytes that arrived while no script read them), polls
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
-simulator; the ESP32 is powered from the GPS port anyway).
+simulator; the ESP32 is powered from the port it is on, which the user switches on).
 
 ### 6.2 The monochrome tool
 

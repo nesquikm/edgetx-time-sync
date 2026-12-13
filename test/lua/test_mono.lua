@@ -740,7 +740,12 @@ local SETUPS = {
   { o = { sw = "SA0" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
   { o = { def = "other,1,On" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
   { o = { func = "PLAY_TRACK", def = "tsync,1,1x" }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true } },
-  { o = { aux1 = "GPS" }, sensor = false, want = { lua = false, adj = true, gf = true, sensor = false } },
+  -- one connector on the GPS port route (no monochrome radio offers GPS mode, but agree anyway):
+  -- that port goes to LUA for the tool
+  { o = { aux1 = "GPS" }, sensor = false, want = { lua = false, adj = true, gf = true, sensor = false },
+    says = "AUX1 (GPS now) = LUA for this tool, then back to GPS" },
+  { o = { aux1 = "NONE" }, sensor = true, want = { lua = false, adj = true, gf = true, sensor = true },
+    says = "AUX = LUA" },
   -- every radio Global Function off (radioGFDisabled), and a working entry followed by a disabled one
   { o = { gfoff = 1 }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true }, says = "are off" },
   { o = { extra = "tsync,0,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
@@ -767,6 +772,12 @@ for k, c in ipairs(SETUPS) do
   eq(lc.adjust, c.want.adj, "setup " .. k .. ": selftest.lua agrees on Adjust RTC")
   eq(lc.gf, c.want.gf, "setup " .. k .. ": selftest.lua agrees on the Global Function")
   eq(lc.sensor, c.want.sensor, "setup " .. k .. ": selftest.lua agrees on the sensor")
+  -- and What to check's LUA-port mark (its first): the same verdict, and the GPS port named alike
+  local hw = ST.howto({ yml = r, sensor = c.sensor and 0 or false })
+  eq(hw[1].mark, c.want.lua and "ok" or "bad", "setup " .. k .. ": What to check agrees on the LUA port")
+  if c.o.aux1 == "GPS" then
+    check(has(hw[1].text, "AUX1 = LUA while this tool runs"), "setup " .. k .. ": What to check also asks AUX1 for the tool")
+  end
   eq(#W.E.log, 0, "setup " .. k .. ": nothing sent")
   count("setup check")
 end
