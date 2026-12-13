@@ -149,7 +149,11 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   2026-12-13 it counted from `t_start_ms` (the transfer made), and round-lua's `upgrade` printed 4182 B/s for a data
   phase that ran at ~4423 B/s after 12.4 s of `ER BUSY`. `line_bytes` (the bridges print *line bytes*; *bytes
   written* before) is what went on the wire, UDATA lines and all, not what was written to flash. Every change of the
-  tool's note is logged (`note: ...`, counted in `notes`): a `BUSY` retry, a `UBEGIN` that got no reply.
+  tool's note is logged (`note: ...`, counted in `notes`): the first `BUSY` retry, a `UBEGIN` that got no reply. A
+  run of `BUSY` retries keeps the same note, so it logs once; `ubegins` counts every `UBEGIN` sent (1 when the first
+  was answered; *sent N times* / *UBEGIN sent N* in the bridges' output). `run --emu --busy-s 8` has the emulator
+  answer `ER BUSY` for its first 8 s, to see that path without a real sync (review 2, 2026-12-13: before, the
+  bench said each retry showed up as a `note:` line; it showed one).
 - **EdgeTX's own Lua** (`test/edgetx/bridge.sh`, `test/edgetx/bridge_serial.cpp`): the scripts inside EdgeTX
   v2.12.6's test build, over EdgeTX's real Lua serial path (`serialInit(SP_AUX1, UART_MODE_LUA)`), with a driver
   for the AUX UART that forwards to the serial device. Needs the EdgeTX tree and builds of `test/edgetx/run.sh`

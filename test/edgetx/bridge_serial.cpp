@@ -370,7 +370,7 @@ TEST(UpdateBridge, Install)
   // sync runs, a silence) is printed apart; an older lbench.lua without it counts from t_start_ms
   std::string t1 = kvGet(L, "t_data_start_ms");
   std::string lines = kvGet(L, "lines"), restarts = kvGet(L, "restarts"), bytes = kvGet(L, "line_bytes");
-  std::string notes = kvGet(L, "notes");
+  std::string notes = kvGet(L, "notes"), ubegins = kvGet(L, "ubegins");
   std::string expect = getenv("TSYNC_EXPECT_FW") ? getenv("TSYNC_EXPECT_FW") : "";
   printf("  result: %s: %s\n  before: %s; after: fw %s, boot %s, sess %s\n", kind.c_str(), text.c_str(),
          before.c_str(), afterFw.c_str(), afterBoot.c_str(), afterSess.c_str());
@@ -387,8 +387,9 @@ TEST(UpdateBridge, Install)
     const char* sz = getenv("TSYNC_SIZE");
     if (sz && secs > 0) printf("  data phase %.1f s: %.0f B/s\n", secs, atof(sz) / secs);
     else printf("  data phase %.1f s\n", secs);
-    if (!t0.empty() && t1 != t0) printf("  begin phase (waiting for UBEGIN's answer) %.1f s\n",
-                                        (atof(t1.c_str()) - atof(t0.c_str())) / 1000.0);
+    if (!t0.empty() && t1 != t0) printf("  begin phase (waiting for UBEGIN's answer) %.1f s, UBEGIN sent %s\n",
+                                        (atof(t1.c_str()) - atof(t0.c_str())) / 1000.0,
+                                        ubegins.empty() ? "?" : ubegins.c_str());
   }
   lua_close(L);
   bridgeEnd();

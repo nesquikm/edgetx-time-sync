@@ -23,7 +23,8 @@
 -- kv's times (ms from init): t_start_ms (the transfer made, UBEGIN next), t_data_start_ms (UBEGIN
 -- answered: the data phase starts), t_data_end_ms, t_end_ms; line_bytes = bytes sent on the wire
 -- (UDATA lines and the rest), not bytes written to flash; notes = how often the tool's note changed
--- (each logged: a BUSY retry, a UBEGIN without reply).
+-- (each logged: the first BUSY retry, a UBEGIN without reply; a run of identical retries is one change);
+-- ubegins = UBEGIN lines sent (1 if the first was answered; each BUSY retry and no-reply re-send adds one).
 
 local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
 local UPDATE_PATH = "/SCRIPTS/TOOLS/TimeSync/update.lua"
@@ -97,7 +98,12 @@ local function start_transfer(v, info)
   client.cancel_all() -- nothing else may use the line now (nothing is in flight here anyway)
   x = upd.new_transfer({
     link = link, fs = the_fs(), file = v, old = info.fw, id = client.id,
-    port = { read = function() return serialRead() end, write = function(s) serialWrite(s) end, time = getTime },
+    port = { read = function() return serialRead() end, time = getTime, write = function(s)
+      -- every UBEGIN sent (the first, each ER BUSY retry, each one re-sent after no reply): the note
+      -- below changes once for a run of identical retries, so it can't count them
+      if string.find(s, "^TS%d+ %x%x%x%x UBEGIN ") then kv.ubegins = tostring((tonumber(kv.ubegins) or 0) + 1) end
+      serialWrite(s)
+    end },
   })
   kv.t_start_ms = tostring((getTime() - t0) * 10)
   state = "xfer"
@@ -206,7 +212,7 @@ local function run()
       log("phase " .. x.phase .. (x.note and (" (" .. x.note .. ")") or ""))
       B.phase, B.note = x.phase, x.note
     end
-    if x.note ~= B.note then -- e.g. each ER BUSY to UBEGIN, a UBEGIN without reply
+    if x.note ~= B.note then -- e.g. the first ER BUSY to UBEGIN, a UBEGIN without reply (kv.ubegins counts each)
       B.note = x.note
       log("note: " .. tostring(x.note))
       kv.notes = tostring((tonumber(kv.notes) or 0) + 1)

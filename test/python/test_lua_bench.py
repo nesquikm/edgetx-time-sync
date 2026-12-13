@@ -109,6 +109,12 @@ class Throughput(unittest.TestCase):
         self.assertIsNone(wait)
         self.assertEqual(round(rate), 4182)
 
+    def test_unreadable_data_start_counts_from_the_start(self):
+        rate, secs, wait = lb.throughput({"t_start_ms": "1150", "t_data_start_ms": "x", "t_data_end_ms": "228950"},
+                                         952608)
+        self.assertAlmostEqual(secs, 227.8)
+        self.assertIsNone(wait)
+
     def test_no_data_phase(self):
         self.assertEqual(lb.throughput({"t_start_ms": "100"}, 1000), (None, None, None))
         self.assertEqual(lb.throughput({}, 1000), (None, None, None))
@@ -119,8 +125,9 @@ class Throughput(unittest.TestCase):
     def test_print_kv_names_line_bytes(self):
         import io
         out = io.StringIO()
-        lb.print_kv({"line_bytes": "1428109", "t_data_start_ms": "13550", "notes": "3"}, out)
+        lb.print_kv({"line_bytes": "1428109", "t_data_start_ms": "13550", "notes": "3", "ubegins": "7"}, out)
         text = out.getvalue()
+        self.assertIn("ubegins", text)
         self.assertIn("line_bytes", text)
         self.assertIn("t_data_start_ms", text)
         self.assertIn("notes", text)

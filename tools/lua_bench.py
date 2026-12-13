@@ -11,7 +11,7 @@ transmit FIFO (511 usable bytes, overflow DROPPED and counted) drained at 115200
 
     tools/lua_bench.py run /dev/cu.usbserial-XXXX --image firmware-xiao_esp32c3.bin [--old-image older.bin]
     tools/lua_bench.py run --emu                      # against test/hw/esp32_emu.cpp on a pseudo-terminal
-    tools/lua_bench.py emu [--trial-s 20]             # just the emulator: prints its PTY, Ctrl-C ends it
+    tools/lua_bench.py emu [--trial-s 20] [--busy-s 8]  # just the emulator: prints its PTY, Ctrl-C ends it
     tools/lua_bench.py image OUT.bin --version 0.3.0+emu [--board XIAO] [--size 935000]
     tools/lua_bench.py sd DIR --image F.bin [--cancel-at N] [--mode info]   # an SD tree for test/edgetx/bridge.sh
 
@@ -328,8 +328,8 @@ def verdict(name, kv, image_version, before_fw):
 
 def print_kv(kv, out):
     keys = ["result_kind", "result_text", "before_fw", "before_boot", "after_hello_fw", "after_fw", "after_boot",
-            "after_sess", "lines", "restarts", "max_fifo", "line_bytes", "notes", "t_start_ms", "t_data_start_ms",
-            "t_data_end_ms", "t_end_ms", "elapsed_ms", "end_reason", "tool_refused"]
+            "after_sess", "lines", "restarts", "max_fifo", "line_bytes", "notes", "ubegins", "t_start_ms",
+            "t_data_start_ms", "t_data_end_ms", "t_end_ms", "elapsed_ms", "end_reason", "tool_refused"]
     for k in keys:
         if k in kv:
             print("    %-16s %s" % (k, kv[k]), file=out)
@@ -427,7 +427,8 @@ def run_scenarios(a, port, new_img, old_img, out=sys.stdout):
             if rate and kv.get("result_kind") == "updated":
                 extra = "  data phase %.1f s, %.0f B/s" % (secs, rate)
                 if wait is not None:
-                    extra += " (after %.1f s waiting for UBEGIN)" % wait
+                    extra += " (after %.1f s waiting for UBEGIN%s)" % (
+                        wait, ", sent %s times" % kv["ubegins"] if kv.get("ubegins", "1") != "1" else "")
             print("    radio: %d run() calls, %d late, max TX FIFO %d bytes, %d TX drops, %d RX overruns%s"
                   % (st["runs"], st["late_runs"], st["max_fifo"], st["tx_drops"], st["rx_overruns"], extra), file=out)
             print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": " + "; ".join(bad)), file=out, flush=True)
@@ -461,6 +462,8 @@ def build_emu(out_dir):
 def start_emu(a, log_path):
     exe = build_emu(a.work)
     cmd = [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)]
+    if getattr(a, "busy_s", 0):
+        cmd += ["--busy-s", str(a.busy_s)]  # Wi-Fi in use for that long from start: UBEGIN gets ER BUSY
     log = open(log_path, "w")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True)
     line = p.stdout.readline()
@@ -496,10 +499,13 @@ def main(argv=None):
     r.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"), help="scratch folder")
     r.add_argument("--boot-ms", type=int, default=1500, help="--emu: restart time")
     r.add_argument("--emu-fw", default="0.2.0+emu", help="--emu: the version it runs at power-up")
+    r.add_argument("--busy-s", type=int, default=0,
+                   help="--emu: Wi-Fi busy for the first N s (a sync running): UBEGIN meets ER BUSY")
     e = sub.add_parser("emu", help="run the emulator alone (prints its PTY)")
     e.add_argument("--trial-s", type=int, default=20)
     e.add_argument("--boot-ms", type=int, default=1500)
     e.add_argument("--emu-fw", default="0.2.0+emu")
+    e.add_argument("--busy-s", type=int, default=0, help="Wi-Fi busy for the first N s: UBEGIN meets ER BUSY")
     e.add_argument("--work", default=os.environ.get("WORK", "/tmp/lua-bench"))
     i = sub.add_parser("image", help="write a synthetic app image")
     i.add_argument("out")
@@ -532,7 +538,8 @@ def main(argv=None):
     if a.cmd == "emu":
         os.makedirs(a.work, exist_ok=True)
         exe = build_emu(a.work)
-        os.execv(exe, [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)])
+        os.execv(exe, [exe, "--fw", a.emu_fw, "--trial-s", str(a.trial_s), "--boot-ms", str(a.boot_ms)] +
+                 (["--busy-s", str(a.busy_s)] if a.busy_s else []))
 
     # run
     if a.trial_s is None:
