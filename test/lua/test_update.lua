@@ -1007,7 +1007,8 @@ end
 do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply that confirmed
   -- nothing ends the wait before its 30 s
   local function run(answer)
-    -- answer(word, n) -> reply tokens for the n-th HELLO/UINFO line after UAPPLY, or nil (normal)
+    -- answer(word, n) -> reply tokens for the n-th HELLO/UINFO line after UAPPLY, "silent" (no
+    -- reply at all), or nil (normal)
     local now, rx, applied, n, confirmed = 0, "", false, { HELLO = 0, UINFO = 0 }, false
     local port = { time = function() return now end, read = function()
       local s = rx rx = "" return s end, write = function(s)
@@ -1016,6 +1017,7 @@ do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply t
       if applied and (w == "HELLO" or w == "UINFO") then
         n[w] = n[w] + 1
         rep = answer(w, n[w])
+        if rep == "silent" then return end
       end
       if rep then
         if rep[2] ~= "CRC" and rep[2] ~= "FORMAT" then confirmed = true end
@@ -1056,6 +1058,16 @@ do -- engine-level: ER replies after the restart (spec §7.3 rule 5): no reply t
   check(has(r.text, "FORMAT"), "UINFO: ER FORMAT for ever: code shown")
   check(took >= U.REBOOT_WAIT, "UINFO: ER FORMAT for ever: waited the whole 30 s (" .. took .. ")")
   check(n.HELLO >= 8 and n.HELLO <= 31, "UINFO: ER FORMAT for ever: about a HELLO a second, " .. n.HELLO)
+  -- ER CRC to the first UINFO, then silence: a HELLO timeout forgets that ER, so the end says
+  -- "no answer", not "didn't answer UINFO (CRC)"
+  r, _, took = run(function(w, k)
+    if w == "UINFO" then return crc end
+    if k >= 2 then return "silent" end
+  end)
+  eq(r.kind, "noanswer", "UINFO: ER CRC, then silence: no answer")
+  check(has(r.text, "No answer after the restart"), "UINFO: ER CRC, then silence: the no-answer text")
+  check(not has(r.text, "CRC"), "UINFO: ER CRC, then silence: the stale ER isn't named")
+  check(took >= U.REBOOT_WAIT, "UINFO: ER CRC, then silence: waited the whole 30 s (" .. took .. ")")
   count("transfer: after restart")
 end
 
