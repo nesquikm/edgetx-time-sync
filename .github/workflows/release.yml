@@ -134,9 +134,10 @@ jobs:
             case "$env" in xiao_*) board=XIAO ;; *) board=SUPERMINI ;; esac
             case "$env" in *_crsf) variant=CRSF ;; *) variant=NMEA ;; esac
             want="TSYNC-IMAGE 1 $board $variant $want_version"
-            # The app inside the merged image (at 0x10000), and the app alone where it's
-            # published (NMEA only: the CRSF builds have no Lua link to install it over).
-            specs="merged-$env.bin:$((0x10000 + 288))"
+            # The app inside the merged image (at 0x10000) and the update image (at 0x10000 -
+            # 0xe000), and the app alone where it's published (NMEA only: the CRSF builds have no
+            # Lua link to install it over).
+            specs="merged-$env.bin:$((0x10000 + 288)) update-$env.bin:$((0x10000 - 0xe000 + 288))"
             [ "$variant" = CRSF ] || specs="$specs firmware-$env.bin:288"
             for spec in $specs; do
               f="dist/release/${spec%%:*}"
@@ -147,13 +148,26 @@ jobs:
               fi
             done
           done
+      # update-<env>.bin is flashed at 0xe000 and keeps the settings: it must be the merged image
+      # from 0xe000 on, byte for byte (otadata from boot_app0, then the app at 0x10000).
+      - name: Every update image is its merged image from 0xe000 on
+        working-directory: dist/release
+        run: |
+          for env in xiao_esp32c3 supermini_esp32c3 xiao_esp32c3_crsf supermini_esp32c3_crsf; do
+            if ! cmp "update-$env.bin" "merged-$env.bin" 0 $((0xe000)); then
+              echo "::error::update-$env.bin isn't merged-$env.bin from 0xe000 on"
+              exit 1
+            fi
+          done
       - name: Exactly the asset set
         working-directory: dist/release
         run: |
           want="$(printf '%s\n' SHA256SUMS release-notes.md "TimeSync-lua-$VERSION.zip" \
                     firmware-xiao_esp32c3.bin firmware-supermini_esp32c3.bin \
                     merged-xiao_esp32c3.bin merged-supermini_esp32c3.bin \
-                    merged-xiao_esp32c3_crsf.bin merged-supermini_esp32c3_crsf.bin | sort)"
+                    merged-xiao_esp32c3_crsf.bin merged-supermini_esp32c3_crsf.bin \
+                    update-xiao_esp32c3.bin update-supermini_esp32c3.bin \
+                    update-xiao_esp32c3_crsf.bin update-supermini_esp32c3_crsf.bin | sort)"
           got="$(find . -mindepth 1 -printf '%P\n' | sort)"
           if [ "$got" != "$want" ]; then
             echo "::error::the release set isn't the expected one:"

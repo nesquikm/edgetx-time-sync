@@ -59,16 +59,23 @@ jobs:
         run: |
           tools/check_dns_override.sh xiao_esp32c3 supermini_esp32c3 \
                                       xiao_esp32c3_crsf supermini_esp32c3_crsf
-      # merged-<env>.bin: the browser flasher (0x0); firmware-<env>.bin: the app
-      # image for an update over the Lua link (docs/lua-link.md §7).
-      - name: Merged images for the browser flasher, app images for the radio
+      # merged-<env>.bin: the first install over USB (0x0); update-<env>.bin: an update over
+      # USB that keeps the settings (0xe000); firmware-<env>.bin: the app image for an update
+      # over the Lua link (docs/lua-link.md §7).
+      - name: Merged and update images for USB, app images for the radio
         run: |
           for e in xiao_esp32c3 supermini_esp32c3; do tools/merge_bin.sh "$e"; done
+      # Now PlatformIO's esptool and boot_app0.bin are installed: the merge_bin test must run, not skip.
+      - name: merge_bin's image layout (real esptool)
+        env:
+          TSYNC_REQUIRE_ESPTOOL: "1"
+        run: python3 -m unittest discover -s test/python -p test_merge_bin.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmware
           path: |
             merged-*.bin
+            update-*.bin
             firmware-*.bin
           if-no-files-found: error
       # After the upload, so the published images never contain secrets.h.

@@ -17,8 +17,10 @@ build time.
    ```
 
 3. The *Release* workflow builds the four environments from the tagged commit and publishes a GitHub
-   pre-release with the release set: `merged-<env>.bin` for all four environments, `firmware-<env>.bin` for the
-   two NMEA ones (`xiao_esp32c3`, `supermini_esp32c3`), `TimeSync-lua-X.Y.Z.zip` and `SHA256SUMS`, with
+   pre-release with the release set: `merged-<env>.bin` (the first install over USB, at 0x0) and
+   `update-<env>.bin` (an update over USB that keeps the settings, at 0xe000) for all four environments,
+   `firmware-<env>.bin` for the two NMEA ones (`xiao_esp32c3`, `supermini_esp32c3`), `TimeSync-lua-X.Y.Z.zip`
+   and `SHA256SUMS`, with
    [.github/release-notes.md](.github/release-notes.md) as its text. Check the release page when it's done.
 
 ## What the workflow checks
@@ -29,9 +31,10 @@ build time.
   in UTC.
 - [tools/package_release.sh](tools/package_release.sh): every app image's descriptor is
   `TSYNC-IMAGE 1 <board> <variant> X.Y.Z+<commit>` for its environment (no `-dirty`, no other commit, board or
-  variant), every merged image holds exactly its build's app at 0x10000, no file has the private-build marker
-  or a path from outside the runner, and the set is exactly the files above. The workflow re-checks the
-  descriptors, the marker, a clean tree, the file list and the checksums on its own.
+  variant), every merged image holds exactly its build's app at 0x10000, every update image is byte for byte
+  its merged image from 0xe000 to the end of the app, no file has the private-build marker or a path from
+  outside the runner, and the set is exactly the files above. The workflow re-checks the descriptors, the
+  update images, the marker, a clean tree, the file list and the checksums on its own.
 - Before publishing: no release exists for the tag yet, and the tag still names the commit that was built.
 - Every action in both workflows is pinned by commit SHA (Dependabot proposes updates).
 
