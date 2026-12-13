@@ -2,7 +2,9 @@
 // copies this file to radio/src/tests/ and the script to radio/src/tests/SCRIPTS/FUNCTIONS/tsync.lua. EdgeTX's
 // scheduler (luaTask) runs it as a Global Function, over the real Lua serial path (serialInit(SP_AUX1,
 // UART_MODE_LUA) -> luaSetGetSerialByte / luaSetSendCb) to a fake ESP32 driver that answers TIME. Checks that
-// EdgeTX's RTC ends at the pushed UTC + the Time zone, never moves for utc 0 or for a reply that went stale.
+// EdgeTX's RTC ends at the pushed UTC + the Time zone, never moves for utc 0 or for a reply that went stale;
+// that once the clock is right the script asks only once an hour, keeps asking every 65 s in a model without
+// the sensor, and starts over when EdgeTX reloads its scripts (as on a model load).
 #include "gtests.h"
 
 #if defined(LUA) && defined(RTCLOCK)
@@ -59,6 +61,9 @@ static gtime_t mk(int y, int mo, int d, int h, int mi, int s)
   return gmktime(&t);
 }
 static void at(uint32_t s) { g_tmr10ms = s * 100; luaCycleStart = g_tmr10ms; }
+// as at(), and the RTC ticks along (edgetx.cpp:211 does it once a second on the radio; not in this build)
+static void tick(uint32_t s) { g_rtcTime += (gtime_t)s - (gtime_t)(g_tmr10ms / 100); at(s); }
+static bool asked() { return tx.find(" TIME*") != std::string::npos; }
 static void cycles(int n) { for (int i = 0; i < n; i++) luaTask(false); }
 static void show(const char* tag)
 {
@@ -132,14 +137,141 @@ TEST(TsyncReal, SetsTheClockFromTime)
   cycles(3);
   show("63 s: reply read");
   EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 12, 20, 30)) << "RTC = UTC + 2 h";
-  // the next poll is about 65 s later; nothing before
-  at(120);
+  // the clock is right: no request for 59 min (not every 65 s any more)
+  int polls = 0;
+  for (uint32_t t = 123; t <= 62 + 59 * 60; t += 60) {
+    tick(t);
+    cycles(3);
+    if (asked()) polls++;
+  }
+  show("59 min later");
+  EXPECT_EQ(polls, 0) << "no request for 59 min";
+  uint32_t t = 62 + 59 * 60;
+  while (!asked() && t < 62 + 62 * 60) { tick(++t); cycles(3); }
+  show("the hourly check");
+  EXPECT_EQ(t, 62u + 3600) << "one request, an hour after the first";
+  ASSERT_TRUE(answerTime(UTC + 3600));
+  tick(t + 1);
   cycles(3);
-  EXPECT_EQ(tx, "");
-  at(130);
+  show("its reply read");
+  EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 13, 20, 30)) << "still right (EdgeTX left it: within 20 s)";
+  tick(t + 66);
   cycles(3);
-  show("130 s: the next poll");
-  EXPECT_NE(tx.find(" TIME*"), std::string::npos);
+  EXPECT_FALSE(asked()) << "confirmed again: nothing 65 s later";
+}
+
+TEST(TsyncReal, NoSensorKeepsPolling)
+{
+  // a model without the Date sensor: EdgeTX ignores the push, so the script keeps asking every 65 s,
+  // even when the clock already looks right (it cannot tell that from a push that landed)
+  for (int right = 0; right < 2; right++) {
+    setup(2);
+    memset(&g_model.telemetrySensors[0], 0, sizeof(TelemetrySensor));
+    uint32_t t0 = 20000 + right * 1000;
+    g_rtcTime = right ? mk(2026, 12, 13, 12, 20, 30) : mk(2020, 1, 1, 12, 0, 0);
+    gtime_t before = g_rtcTime;
+    at(t0);
+    luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+    cycles(10);
+    int polls = 0;
+    for (uint32_t t = t0; t <= t0 + 200; t++) {
+      tick(t);
+      cycles(2);
+      if (asked()) { polls++; printf("  t=%us: asked\n", t - t0); ASSERT_TRUE(answerTime(UTC + (t - t0))); }
+    }
+    show(right ? "no sensor, clock right: 200 s on" : "no sensor, clock 2020: 200 s on");
+    EXPECT_EQ(polls, 4) << "asked at 0 s, then 65 s after each reply";
+    EXPECT_EQ(g_rtcTime - before, (gtime_t)200) << "the clock only ticked";
+  }
+}
+
+TEST(TsyncReal, HourOffIsPushedFirst)
+{
+  // a clock exactly an hour off (DST) looks like a time zone, but the script pushes before it judges
+  setup(2);
+  g_rtcTime = mk(2026, 12, 13, 13, 20, 30);   // UTC + 3 h, the zone is +2
+  at(30000);
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+  cycles(10);
+  ASSERT_TRUE(answerTime(UTC));
+  at(30001);
+  cycles(3);
+  show("an hour off, pushed");
+  EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 12, 20, 30)) << "EdgeTX corrected it to UTC + 2 h";
+  tick(30001 + 30 * 60);
+  cycles(3);
+  EXPECT_FALSE(asked()) << "confirmed: quiet";
+}
+
+TEST(TsyncReal, ReloadStartsOver)
+{
+  // LUA_LOAD_MODEL_SCRIPTS() (storage/storage_common.cpp:310, on every model load) sets this state; the
+  // reload frees and reloads the Global Function scripts (lua/interface.cpp luaLoadScripts -> luaInit)
+  setup(-5);
+  g_rtcTime = mk(2020, 1, 1, 12, 0, 0);
+  at(40000);
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+  cycles(10);
+  ASSERT_TRUE(answerTime(UTC));
+  at(40001);
+  cycles(3);
+  EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 5, 20, 30)) << "set, UTC - 5 h";
+  tick(40001 + 10 * 60);
+  cycles(3);
+  EXPECT_FALSE(asked()) << "confirmed: quiet";
+  g_rtcTime -= 3600;   // an hour wrong meanwhile
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;   // a model load
+  cycles(10);
+  show("10 min later: a model load");
+  EXPECT_TRUE(asked()) << "reloaded: asks at once";
+  ASSERT_TRUE(answerTime(UTC + 600));
+  tick(40001 + 10 * 60 + 1);
+  cycles(3);
+  show("its reply read");
+  EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 5, 30, 30)) << "pushed again: right again";
+}
+
+// Loads the script at t0 (s since boot) with the clock at rtc, answers every request with the UTC of that
+// moment for `secs` s; returns how many requests it saw.
+static int pollsOver(uint32_t t0, gtime_t rtc, uint32_t secs)
+{
+  g_rtcTime = rtc;
+  at(t0);
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+  cycles(10);
+  int polls = 0;
+  for (uint32_t t = t0; t <= t0 + secs; t++) {
+    tick(t);
+    cycles(2);
+    if (asked()) { polls++; if (!answerTime(UTC + (t - t0))) return -1; }
+  }
+  return polls;
+}
+
+TEST(TsyncReal, QuarterHourZonesAndTheRule)
+{
+  // EdgeTX stores the zone as hours + quarter hours (timezoneOffsetSeconds, strhelpers.cpp:1335-1338): getRtcTime
+  // is local time, so a :45 or :30 zone must confirm. Without Adjust RTC nothing moves the clock, so the rule alone
+  // decides: 7 min off is not a zone (keeps asking every 65 s); exactly 1 h off is (the documented gap).
+  struct { int h, q, adjust, off; int polls; const char* what; } c[] = {
+    {5, 3, 1, 0, 1, "+5:45, clock right: one push, then quiet"},
+    {-3, -2, 1, 99999, 1, "-3:30, clock 2020: set, then quiet"},
+    {2, 0, 0, 7 * 60, 4, "Adjust RTC off, 7 min off: every 65 s"},
+    {2, 0, 0, 3600, 1, "Adjust RTC off, exactly 1 h off: confirms (not caught, docs/lua-only-route.md)"},
+  };
+  for (int i = 0; i < 4; i++) {
+    setup(c[i].h);
+    g_eeGeneral.timezoneMinutes = c[i].q;
+    g_eeGeneral.adjustRTC = c[i].adjust;
+    gtime_t local = (gtime_t)UTC + timezoneOffsetSeconds(c[i].h, c[i].q);
+    gtime_t rtc = c[i].off == 99999 ? mk(2020, 1, 1, 12, 0, 0) : local + c[i].off;
+    int polls = pollsOver(50000 + i * 1000, rtc, 200);
+    show(c[i].what);
+    EXPECT_EQ(polls, c[i].polls) << c[i].what;
+    // (a push lands 1 s after its request here, with the UTC of the request: up to 1 s behind)
+    if (c[i].adjust) EXPECT_NEAR((double)(g_rtcTime - local), 200, 1) << c[i].what << ": the clock = UTC + the zone";
+    else EXPECT_EQ(g_rtcTime, rtc + 200) << c[i].what << ": the clock only ticked";
+  }
 }
 
 TEST(TsyncReal, NoTimeNoChange)

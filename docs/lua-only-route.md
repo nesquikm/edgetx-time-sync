@@ -9,13 +9,17 @@ have GPS mode, but there the [GPS port route](../README.md#the-routes) is simple
 > `/SCRIPTS/FUNCTIONS/tsync.lua`, as a Global Function on an X10 and a Boxer target: it reads a `TIME` reply through
 > EdgeTX's Lua serial path, and EdgeTX's clock ends at the ESP32's UTC plus the time zone (✅ simulated, 2026-12-13;
 > with `utc` 0 the clock stays as it was, and a reply that waited in the buffer while the script didn't run is
-> dropped, not pushed). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
+> dropped, not pushed; once the clock is right it asks again only an hour later, a model without the sensor keeps
+> it asking every 65 s, a clock exactly an hour off is still corrected, :30 and :45 time zones confirm, and a reload
+> starts it over). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
 > logic is also tested on a host Lua (`test/lua/test_tsync.lua`).
 
 ## How it works
 
-A small background Lua script, `tsync.lua`, runs on the radio as a *Global Function*. From 61 s after power-on, about
-every 65 s, it asks the ESP32 for the time (`TIME`, [lua-link.md §6.3](lua-link.md)) over the port in **LUA** mode. It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
+A small background Lua script, `tsync.lua`, runs on the radio as a *Global Function*. From 61 s after power-on it
+asks the ESP32 for the time (`TIME`, [lua-link.md §6.3](lua-link.md)) over the port in **LUA** mode, about every
+65 s until the radio's clock is confirmed right, then once an hour ([when it stops asking](#when-it-stops-asking)).
+It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
 *Adjust RTC* is on, EdgeTX sets its clock from that sensor, exactly as it does from a GPS or a CRSF module.
 
 The path in EdgeTX 2.12.6 (✅ source, `radio/src/`):
@@ -82,11 +86,54 @@ So after power-on the clock can take **a few minutes**: the first 60 s are dead;
 first (normally seconds, at worst about 3 minutes); and the script asks only about every 65 s. On a radio without an
 RTC backup cell the clock is lost at every power-off, and this happens at every power-on.
 
+## When it stops asking
+
+Once the clock is right there is nothing to do, so the script goes quiet: it asks every 65 s (with the same retry,
+back-off and skipped minutes as before) **only until the clock is confirmed right**, then **once an hour** (one
+`TIME`, one push, the same check). The script cannot read the *Time zone* (EdgeTX 2.12 has no Lua call for it), so
+"right" is judged without it:
+
+- after each push, in the same run, it reads the radio's clock with `getRtcTime()` (`lua/api_general.cpp:259-274`,
+  registered only with `RTCLOCK`, line 3180-3182 ✅: EdgeTX's `g_rtcTime`, local time in whole seconds, the same value `rtcAdjust()` compares and sets; cheaper
+  than `getDateTime()`, which builds a table from it) and subtracts the ESP32's UTC plus the seconds since the
+  request: `d`;
+- the clock is right when `d` is a time zone: **within 14 h and within 20 s of a multiple of 15 min** (EdgeTX's
+  zones are −12:00 … +14:00 in 15 min steps, `strhelpers.cpp:1313-1338` ✅; the 20 s is what EdgeTX leaves alone,
+  so |d| may reach 14 h + 20 s);
+- **and** this model has the *Date* sensor (`model.getSensor`, only then: without it EdgeTX ignores the push).
+
+The check comes only **after** a push. A clock exactly an hour off (daylight saving, a changed zone) also looks like
+a time zone, but by then EdgeTX has had the push and corrected it: more than 20 s off is corrected, unless its
+once-a-minute window was used up in the last 60 s. The script's own pushes are 65 s apart; a reload within a minute
+of a push follows a push that was itself judged; another time source (a GPS sensor) sets the clock itself. Every
+load pushes at least once: the script starts unconfirmed.
+
+- **A reload starts it over**: every model load reloads the Global Function scripts (`storage/storage_common.cpp:310`
+  `LUA_LOAD_MODEL_SCRIPTS()` → `lua/interface.cpp:1283-1289` → `luaLoadScripts(true)` → `luaInit()`, line 875-876;
+  ✅ source and simulated), and so does leaving a monochrome tool (`lua/interface.cpp:1209`, 1236 ✅). A colour tool only pauses the script
+  (`gui/colorlcd/standalone_lua.cpp:169-170`, 230 ✅): it carries on where it was.
+- **Unconfirmed, it keeps the 65 s pace**: no sensor in this model, *Adjust RTC* off with a clock not a whole
+  time zone off, no RTC at all (`getRtcTime` exists only with `RTCLOCK`), or the push not taken for any other reason.
+- **Confirmed and the ESP32 doesn't answer** (or has no time, or the portal is open): the clock is still right, so it
+  asks again an hour later rather than backing off.
+- Not caught: with *Adjust RTC* **off** and the clock a whole number of 15 min off, the push changes nothing and the
+  check passes; turning *Adjust RTC* on later is corrected at the next hourly check or reload. A clock changed by hand
+  while the script is confirmed is corrected at the next hourly check (or a model change, a power-on, or the tool's
+  *Set the clock now*).
+- The sensor check sees only the id and the instance (`model.getSensor`, `lua/api_model.cpp:1751-1773` ✅), while
+  EdgeTX matches id, subId and instance (or any instance with the model's *Ignore instance* on,
+  `telemetry/telemetry_sensors.cpp:515-518` ✅). A hand-made sensor with id `5453` and instance 1 but a subId other
+  than 0 gets no pushes, yet a clock a whole number of 15 min off would confirm; one with another instance under
+  *Ignore instance* gets the pushes but never confirms (it just keeps the 65 s pace). Make the sensor as in step 5.
+- In auto mode the ESP32's pin goes back to NMEA 90 s after a request ([lua-link.md §1.1](lua-link.md)); the hourly
+  request takes it back, like the first one after power-on.
+
 ## Limits
 
 - **It pauses while any Lua tool is open.** A monochrome tool runs alone (`lua/interface.cpp:1031-1034` ✅); a colour
   tool pauses the other scripts (`gui/colorlcd/standalone_lua.cpp:169-170` ✅). It resumes when the tool closes.
-- **Each model needs the sensor.** A new model without it gets no clock updates until you add it.
+- **Each model needs the sensor.** A new model without it gets no clock updates until you add it (the script keeps
+  asking every 65 s meanwhile, so *Discover new sensors* finds it).
 - **Sensor slots:** if a model's sensor list is full, discovery stops and, on monochrome radios, EdgeTX shows a
   "telemetry full" message (`telemetry/telemetry_sensors.cpp:606-610` ✅). Delete an unused sensor.
 - **Global Functions disabled** for a model, or the function's switch off: no updates in that model.

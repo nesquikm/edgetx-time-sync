@@ -1,12 +1,13 @@
 -- TimeSync background clock (docs/lua-only-route.md): sets the radio's clock from the ESP32.
 -- SD card: /SCRIPTS/FUNCTIONS/tsync.lua. Use: SYS > Global Functions: switch ON, Lua Script, tsync.
--- About every 65 s it asks the ESP32 for TIME over the LUA port (docs/lua-link.md section 4) and
--- hands the answer to EdgeTX as a Date telemetry value: with Adjust RTC on, EdgeTX sets its clock.
+-- It asks the ESP32 for TIME over the LUA port (docs/lua-link.md section 4) and hands the answer to
+-- EdgeTX as a Date telemetry value: with Adjust RTC on, EdgeTX sets its clock. About every 65 s until
+-- the clock is confirmed right, then once an hour; from the start again whenever EdgeTX reloads it.
 -- Each model needs the sensor: id 0x5453, subId 0, instance 1 (type Custom, any name, e.g. "Date").
 -- Kept small on purpose: it also runs on monochrome radios.
 
 local ID, INST = 0x5453, 1 -- 0x5453 = "TS": outside every FrSky id range (0x5100-0x52FF is DIY)
-local nxt, line, dl, tries, fails, buf = 0, nil, 0, 0, 0, ""
+local nxt, line, dl, tries, fails, buf, ok, chk = 0, nil, 0, 0, 0, "", false, 0
 local rid = getTime() % 0xFFFF
 
 local function crc(s) -- CRC-16/CCITT-FALSE
@@ -32,7 +33,7 @@ end
 
 -- UTC -> EdgeTX's Date and Time values, integer maths only (EdgeTX floors floats silently).
 -- Returns the ticks until the next request.
-local function push(t)
+local function push(t, now)
   local s = t % 86400
   local h, mi = s // 3600, s % 3600 // 60
   if (h == 0 and mi == 0) or (h == 23 and mi == 59) then -- EdgeTX skips these minutes: ask at 00:01:01
@@ -49,6 +50,18 @@ local function push(t)
   setTelemetryValue(ID, 0, INST, (y << 24) | (m << 16) | ((doy - (153 * mp + 2) // 5 + 1) << 8) | 0xFF,
     UNIT_DATETIME, 0, "Date")
   setTelemetryValue(ID, 0, INST, (h << 24) | (mi << 16) | ((s % 60) << 8), UNIT_DATETIME, 0, "Date")
+  -- Right, once EdgeTX had the push: the radio's clock (local time) minus UTC now (t + the reply's age) is
+  -- a time zone (within 14 h, a multiple of 15 min) give or take the 20 s EdgeTX leaves alone, and this
+  -- model has the sensor. A clock a whole hour off passes too, so it never decides before a push.
+  z = getRtcTime and getRtcTime() - t - (now - dl + 100) // 100
+  ok = false
+  if z and z >= -50420 and z <= 50420 and (z + 20) % 900 <= 40 then
+    for i = 0, 99 do -- (only a Custom sensor has an id)
+      local c = model.getSensor(i)
+      if not c then break end
+      if c.id == ID and c.instance == INST then ok = true break end
+    end
+  end
   return 6500
 end
 
@@ -60,7 +73,7 @@ local function reply(l, now)
   line, fails, nxt = nil, 0, now + 6500
   local u = string.match(rest, "^OK ([1-9]%d*) %d$")
   if u and (#u < 10 or (#u == 10 and u <= "2147483647")) then
-    nxt = now + push(tonumber(u))
+    nxt = now + push(tonumber(u), now)
   elseif string.match(rest, "^OK 0 %d$") then
     nxt = now + 2000 -- the ESP32 has no time yet: ask again in 20 s
   end -- else ER (portal open, old firmware) or malformed: ask again in 65 s
@@ -86,10 +99,10 @@ local function step()
       line, fails = nil, fails + 1
       nxt = now + (fails < 5 and 6500 * fails or 30000) -- no ESP32 (or no LUA port): back off up to 5 min
     end
-  elseif now >= nxt then
+  elseif now >= nxt and (not ok or now >= chk) then -- right: only the hourly check
     rid = rid % 0xFFFF + 1
     local b = string.format("TS1 %04X TIME", rid)
-    line, tries = b .. string.format("*%04X\n", crc(b)), 0
+    line, tries, chk = b .. string.format("*%04X\n", crc(b)), 0, now + 360000
     send(now)
   end
 end

@@ -109,8 +109,8 @@ local T = {
   prove_hint = "To prove the %s wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
     "Settings: Date / Time), then run the test again: it watches EdgeTX correct it.",
   -- the LUA-only route (clock = "link"): tsync.lua sets the clock
-  corrects_link = "EdgeTX corrects this when tsync (the Global Function) next sends the time: about " ..
-    "once a minute, while no tool runs.",
+  corrects_link = "EdgeTX corrects this when tsync (the Global Function) next sends the time, once no tool " ..
+    "runs: every 65 s until the clock is right, then once an hour, and at every power-on or model change.",
   fine_link = "Fine: EdgeTX leaves it alone (it only corrects more than 20 s).",
   no_time_link = "This ESP32 firmware has no TIME command, which tsync needs: EdgeTX never gets the time " ..
     "until you update it (Update firmware; v0.1.0 lacks it).",

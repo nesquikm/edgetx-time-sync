@@ -1,6 +1,7 @@
 -- TimeSync monochrome tool, page Test clock (loaded by mono.lua, which passes T): the ESP32's UTC
 -- against the radio's clock, and setting it now (tsync.lua, paused while a tool runs, would do it
--- at its next poll). The Date sensor is tsync.lua's: id 0x5453, subId 0, instance 1.
+-- once the tool ends: EdgeTX reloads the scripts then, lua/interface.cpp:1209, and tsync starts over).
+-- The Date sensor is tsync.lua's: id 0x5453, subId 0, instance 1.
 local T = ...
 local wrap = T.wrap
 local ID, INST = 0x5453, 1
@@ -98,7 +99,8 @@ function test.lines(o)
   if a <= 20 then
     wrap(o, "Fine: EdgeTX leaves up to 20 s alone.")
   else
-    wrap(o, "EdgeTX corrects more than 20 s when tsync sends the time (Setup check), at most once a minute.")
+    wrap(o, "EdgeTX corrects more than 20 s when tsync sends the time (Setup check): it starts over when " ..
+      "you leave this tool.")
     wrap(o, "ENTER: set the clock now.")
   end
   if P.msg then wrap(o, P.msg) end
