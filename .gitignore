@@ -12,6 +12,10 @@ secrets.h.bak
 secrets.h.orig
 secrets.h.old
 *.h.bak
+# any other copy or casing ("secrets copy.h", "secrets (copy).h", any casing, also on a
+# case-sensitive file system): every *secrets*.h but the tracked example
+*[sS][eE][cC][rR][eE][tT][sS]*.[hH]
+!include/secrets.example.h
 
 # Build artefacts / OS junk
 *.bin
