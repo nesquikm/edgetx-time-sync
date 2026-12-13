@@ -136,7 +136,10 @@ load pushes at least once: the script starts unconfirmed.
   asking every 65 s meanwhile, so *Discover new sensors* finds it).
 - **Sensor slots:** if a model's sensor list is full, discovery stops and, on monochrome radios, EdgeTX shows a
   "telemetry full" message (`telemetry/telemetry_sensors.cpp:606-610` ✅). Delete an unused sensor.
-- **Global Functions disabled** for a model, or the function's switch off: no updates in that model.
+- **Global Functions disabled** (radio-wide, or for a model), the function itself disabled, or its switch left at
+  `---`: no updates there. A switch that is merely *off* does **not** stop it: EdgeTX then calls the script's
+  `background` part instead of `run`, and `tsync` does the same work in both (✅ `lua/interface.cpp` L1145-1153,
+  v2.12.6, checked 2026-12-13). Earlier versions of this page said the switch off stopped it; that was wrong.
 - **One port in LUA mode.** The radio tool uses the same port and the same ESP32, so they share it; the script
   pauses while the tool is open anyway.
 - Monochrome radios read the port through a 32-byte buffer. The time request is designed to fit
