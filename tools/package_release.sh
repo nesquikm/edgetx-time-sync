@@ -37,8 +37,8 @@
 #     --allow-local-paths turns this refusal into a warning, for a dry run of a local build only:
 #     such a set must never be published (it then ends with "LOCAL DRY RUN", and the flag is
 #     refused under GitHub Actions);
-#   - main.lua or link.lua missing from the tool; a placeholder left in the notes, or an asset the
-#     notes don't name.
+#   - main.lua or link.lua missing from the tool; a placeholder left in the notes, an asset the
+#     notes don't name, or an app image they name that isn't released (firmware-<CRSF env>.bin).
 #
 # Without --no-build it runs tools/merge_bin.sh for each environment (which builds it, with
 # merge_bin's own refusals: secrets.h, the marker, board and variant) and takes the files merge_bin
@@ -267,6 +267,9 @@ if assets != want_assets:
 for name in want_assets + ["SHA256SUMS"]:
     if name not in notes:
         die("release-notes.md doesn't name the asset %s" % name)
+for e in envs:
+    if e not in app_envs and ("firmware-%s.bin" % e) in notes:
+        die("release-notes.md names firmware-%s.bin, which isn't released (USB takes the merged image)" % e)
 
 # No file goes out with the private-build marker in it.
 for name in sorted(os.listdir(out)):

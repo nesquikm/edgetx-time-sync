@@ -235,6 +235,9 @@ class PackageRelease(unittest.TestCase):
             self.assertIn("`merged-%s.bin`" % env, notes)
         for env in APP_ENVS:
             self.assertIn("`firmware-%s.bin`" % env, notes)
+        for env in ENVS:
+            if env not in APP_ENVS:
+                self.assertNotIn("firmware-%s.bin" % env, notes)
 
     def test_repo_url_from_github_actions(self):
         self.ok(url=False, env={"GITHUB_SERVER_URL": "https://github.com",
@@ -385,9 +388,9 @@ class PackageRelease(unittest.TestCase):
         write_images(self.images, self.expected, {env: make_app(env, self.expected, extra=data)})
 
     def test_refuses_a_local_path(self):
-        for path in (b"/Users/someone/.platformio/x.c", b"/private/var/tmp/x.c",
+        for path in (b"/Users/someone/.platformio/x.c", b"/private/var/x.c",
                      b"/var/folders/ab/cd/T/x.c", b"/home/alice/.platformio/x.c", b"/home/runnerx/x.c",
-                     b"/home//x", b"/tmp/pio/packages/framework-arduinoespressif32/cores/esp32/x.c",
+                     b"/home//x", b"/opt/pio/packages/framework-arduinoespressif32/cores/esp32/x.c",
                      b"/opt/p/packages/toolchain-riscv32-esp/x.h",
                      b"/home/runner/x/packages/framework-arduinoespressif32/x.c"):
             for env in ("supermini_esp32c3", "xiao_esp32c3_crsf"):
@@ -457,6 +460,13 @@ class PackageRelease(unittest.TestCase):
         for name in (b"`firmware-supermini_esp32c3.bin`", b"`merged-xiao_esp32c3_crsf.bin`", b"SHA256SUMS"):
             self.put(".github/release-notes.md", notes.replace(name, b"x"))
             self.refused("doesn't name the asset %s" % name.decode().strip("`"))
+
+    def test_refuses_notes_that_name_a_crsf_app_image(self):
+        notes = open(NOTES, "rb").read()
+        for env in ENVS:
+            if env not in APP_ENVS:
+                self.put(".github/release-notes.md", notes + b"\n`firmware-%s.bin`\n" % env.encode())
+                self.refused("names firmware-%s.bin, which isn't released" % env)
 
     def test_refuses_a_short_merged_image(self):
         path = os.path.join(self.images, "merged-xiao_esp32c3.bin")
