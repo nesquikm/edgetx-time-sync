@@ -663,11 +663,33 @@ bool EspSyncHal::radioOn() {
   return capTxPower(STA_STARTED_BIT) && txPowerWithinCap();  // set, then read back
 }
 
+// WIFI_SCANNING_BIT is the core's "a scan runs" mark; scanNetworks() returns
+// WIFI_SCAN_RUNNING without starting anything while it is set. Only the
+// done handler and scanComplete()'s timeout clear it, so a scan the core
+// never saw end leaves it set: the link scan ended by its own limit, and the
+// blocking scan below when its 10 s wait (WiFiScan.cpp:95) runs out, which
+// returns WIFI_SCAN_FAILED with the mark still set. Every later scan would
+// then "run" without starting, the sync's included (no one calls
+// scanComplete() to time it out). clearStatusBits is protected: reached
+// through a subclass.
+struct WiFiStatusBits : WiFiGenericClass {
+  static void clear(int bits) { WiFiGenericClass::clearStatusBits(bits); }
+};
+
+// Before starting a scan, when none can be running (the link scan and a sync
+// attempt never overlap; the portal ends in a restart).
+void clearStaleScanMark(const char* who) {
+  if ((WiFi.getStatusBits() & WIFI_SCANNING_BIT) == 0) return;
+  LOG("[%s] stale scan mark cleared\n", who);
+  WiFiStatusBits::clear(WIFI_SCANNING_BIT);
+}
+
 // One blocking scan (hidden networks not listed). If an SSID shows on several
 // access points, its strongest one is joined (BSSID + channel), which also
 // spares the driver a second scan.
 uint8_t EspSyncHal::scan() {
   g_targetCount = 0;
+  clearStaleScanMark("wifi");  // e.g. left by an earlier scan of this kind that timed out
   const int16_t found = WiFi.scanNetworks(false, false);
   if (found < 0) {
     LOG("[wifi] scan failed\n");
@@ -1101,14 +1123,6 @@ void hookScanDoneEvent() {
   if (!hooked) LOG("[link] could not hook the scan-done event (log detail only)\n");
 }
 
-// WIFI_SCANNING_BIT is the core's "a scan runs" mark; scanNetworks() returns
-// WIFI_SCAN_RUNNING without starting anything while it is set. Only the
-// done handler and scanComplete()'s timeout clear it, so a scan ended here
-// clears it itself (clearStatusBits is protected: reached through a
-// subclass).
-struct WiFiStatusBits : WiFiGenericClass {
-  static void clear(int bits) { WiFiGenericClass::clearStatusBits(bits); }
-};
 bool g_linkPortal = false;  // the radio asked for the portal (PORTAL OPEN)
 
 // Unique SSIDs (the strongest access point of each), strongest first.
@@ -1272,10 +1286,7 @@ class EspLinkHost : public tsync::link::LinkHost {
     // A leftover "running" mark would make scanNetworks() answer
     // WIFI_SCAN_RUNNING without starting a scan (nothing runs now: no link
     // scan, no window).
-    if (WiFi.getStatusBits() & WIFI_SCANNING_BIT) {
-      LOG("[link] stale scan mark cleared\n");
-      WiFiStatusBits::clear(WIFI_SCANNING_BIT);
-    }
+    clearStaleScanMark("link");
     g_scanEvtSeen = false;
     const uint32_t t0 = millis();
     if (WiFi.scanNetworks(true /* async */, false /* no hidden */) != WIFI_SCAN_RUNNING) {
