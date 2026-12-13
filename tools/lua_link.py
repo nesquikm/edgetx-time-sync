@@ -291,27 +291,30 @@ def _oneof(*words):
     return check
 
 
+BOARDS = ("XIAO", "SUPERMINI", "OTHER")
+VARIANTS = ("NMEA", "CRSF", "NOLINK")   # NOLINK: built without the Lua link
+
+
 # Reply shapes per command (docs/lua-link.md section 4): a list of alternatives, each a
 # list of (key, converter) for the fields after OK; a "const" key is a literal word.
 _RUN = [("run", "RUN")]
 REPLY_SHAPES = {
-    "HELLO": [[("proto", _int), ("fw", _any), ("board", _oneof("XIAO", "SUPERMINI", "OTHER")),
-               ("maxnets", _int)]],
+    "HELLO": [[("proto", _uint), ("fw", _any), ("board", _oneof(*BOARDS)), ("maxnets", _uint)]],
     "STATUS": [[("synced", _flag), ("utc", _int), ("last", _int),
                 ("state", _oneof("IDLE", "CONNECT", "NTP", "DONE", "GAVEUP", "NONETS")),
                 ("wifi", _oneof("OFF", "SYNC", "SCAN")),
                 ("ppw", _oneof("COMPILED", "SET", "OPEN", "LOCKED")),
                 ("src", _oneof("S", "P", "-")), ("rssi", _int), ("ssid", _text), ("ntp", _any),
-                ("flash", _int), ("pend", _flag)]],
-    "NET": [[("i", _int), ("n", _int), ("src", _oneof("S", "P")), ("slot", _int), ("open", _flag),
+                ("flash", _uint), ("pend", _flag)]],
+    "NET": [[("i", _uint), ("n", _uint), ("src", _oneof("S", "P")), ("slot", _uint), ("open", _flag),
              ("used", _flag), ("ssid", _text)]],
     "SCAN": [_RUN],
-    "SCANR": [_RUN, [("n", _int)],
-              [("n", _int), ("i", _int), ("rssi", _int), ("open", _flag), ("ssid", _text)]],
-    "ADD": [[("result", _oneof("ADDED", "UPDATED", "SAME")), ("slot", _int)]],
+    "SCANR": [_RUN, [("n", _uint)],
+              [("n", _uint), ("i", _uint), ("rssi", _int), ("open", _flag), ("ssid", _text)]],
+    "ADD": [[("result", _oneof("ADDED", "UPDATED", "SAME")), ("slot", _uint)]],
     "FORGET": [[]],
-    "UP": [[("slot", _int)]],
-    "DOWN": [[("slot", _int)]],
+    "UP": [[("slot", _uint)]],
+    "DOWN": [[("slot", _uint)]],
     "SYNC": [[("result", _oneof("STARTED", "RUNNING"))]],
     "PPWSET": [[]],
     "PPWCLR": [[]],
@@ -321,7 +324,8 @@ REPLY_SHAPES = {
               ("cand", _uint), ("ncand", _uint), ("prio", _uint), ("rssi", _int), ("ssid", _text),
               ("fail", _oneof("-", "RADIO", "NONE", "JOIN", "NTP", "WINDOW")),
               ("why", _oneof("-", "PASS", "NOAP", "TIMEOUT", "OTHER")), ("code", _uint)]],
-    "UINFO": [[("fw", _any), ("board", _oneof("XIAO", "SUPERMINI", "OTHER")), ("variant", _oneof("NMEA")),
+    # variant: only an NMEA build has the link (a CRSF or NOLINK image is refused, see VARIANTS)
+    "UINFO": [[("fw", _any), ("board", _oneof(*BOARDS)), ("variant", _oneof("NMEA")),
                ("max", _uint), ("boot", _oneof("NEW", "RB", "-")), ("sess", _oneof("IDLE", "RECV", "READY"))]],
     "UBEGIN": [[("chunk", _uint), ("count", _uint)]],
     "UDATA": [[("next", _uint)]],
@@ -329,6 +333,9 @@ REPLY_SHAPES = {
     "UAPPLY": [[]],
     "UABORT": [[]],
 }
+
+# ER codes whose detail is a number >= 0, always present (section 2, integer ranges).
+ER_NUMBER = ("GAP", "SIZE", "VERSION")
 
 
 def decode_tokens(command, tokens):
@@ -340,6 +347,10 @@ def decode_tokens(command, tokens):
         d = {"ok": "0", "err": fields[0]}
         if len(fields) == 2:
             d["detail"] = fields[1]
+        if d["err"] in ER_NUMBER:
+            if len(fields) != 2:
+                raise ProtocolError("ER %s without its number" % d["err"])
+            _uint(fields[1])
         return d
     if word != "OK":
         raise ProtocolError("reply word is neither OK nor ER")
@@ -459,8 +470,6 @@ DESC_LEN = 64
 APP_DESC_MAGIC = 0xABCD5432
 CHIP_ESP32C3 = 0x0005
 MERGED_APP_OFFSET = 0x10000   # where merged-*.bin carries the app (after the bootloader)
-BOARDS = ("XIAO", "SUPERMINI", "OTHER")
-VARIANTS = ("NMEA", "CRSF", "NOLINK")   # NOLINK: built without the Lua link
 
 IMAGE_TEXT = {
     "SMALL": "too small for a firmware image (%d bytes at least)" % MIN_IMAGE,
@@ -585,9 +594,13 @@ class Link:
     """One request in flight at a time over a pyserial-like port (read/write/in_waiting/
     reset_input_buffer; read() returns within a short port timeout)."""
 
-    TRIES = 3            # sends of the same line without a reply
-    BACKOFF = {"RATE": 1.0, "WAIT": 0.5, "CRC": 0.0}
+    # Re-sends of the same line (docs/lua-link.md section 3).
+    TRIES = 3                        # sends that got no reply, ER CRC or ER FORMAT
+    AT_ONCE = ("CRC", "FORMAT")      # the line was damaged: re-send at once (a try)
+    BACKOFF = {"RATE": 1.0, "WAIT": 0.5}  # nothing executed: re-send after this (not a try)
     MAX_BACKOFFS = 5
+    # The ER code that, to a re-send of this command, means the first send worked (sections 4, 7.2).
+    RESENT_OK = {"PORTAL": "PORTAL", "UAPPLY": "NOSESS"}
 
     def __init__(self, port, timeout=1.0, verbose=False, log=None, clock=time.monotonic,
                  sleep=time.sleep, start_id=None):
@@ -633,9 +646,10 @@ class Link:
     def request(self, tokens, tries_max=None):
         """Send [CMD, field...]; return the reply tokens [OK|ER, field...].
 
-        Sets self.resent: the reply came to a re-send after a timeout or an ER CRC, so the first
-        send may have been executed (its reply lost). Re-sends after ER RATE/WAIT don't count:
-        those weren't executed. tries_max: sends without a reply before LinkError (default 3).
+        Sets self.resent: an earlier send of the line got no reply, ER CRC or ER FORMAT (a
+        re-send in the sense of section 3). Re-sends that only follow ER RATE/WAIT don't count:
+        those weren't executed. tries_max: tries (sends that got no reply, ER CRC or ER FORMAT)
+        before giving up (default 3): LinkError after no reply, else the last ER reply.
         """
         if not self.drained:
             self.drain()
@@ -650,18 +664,20 @@ class Link:
             self.port.write(line)
             tries += 1
             reply = self._await(rid)
+            more = tries < (tries_max or self.TRIES)
             if reply is None:
-                if tries < (tries_max or self.TRIES):
+                if more:
                     self.resent = True
                     continue
                 raise LinkError("no reply to %s after %d tries" % (tokens[0], tries))
-            if (reply[0] == "ER" and len(reply) > 1 and reply[1] in self.BACKOFF
-                    and backoffs < self.MAX_BACKOFFS):
+            code = reply[1] if reply[0] == "ER" and len(reply) > 1 else None
+            if code in self.AT_ONCE and more:
+                self.resent = True
+                continue
+            if code in self.BACKOFF and backoffs < self.MAX_BACKOFFS:
                 backoffs += 1
-                tries = 0
-                if reply[1] == "CRC":
-                    self.resent = True
-                self.sleep(self.BACKOFF[reply[1]])
+                tries -= 1                  # answered, not executed: not a try
+                self.sleep(self.BACKOFF[code])
                 continue
             return reply
 
@@ -703,6 +719,10 @@ class Link:
         except ProtocolError as e:
             raise LinkError("malformed reply to %s: %s (%s)" % (tokens[0], " ".join(reply), e))
         if d["ok"] == "0":
+            if self.resent and self.RESENT_OK.get(tokens[0]) == d["err"]:
+                # The first send worked and its OK got lost: PORTAL OPEN opened the portal (every
+                # request now gets ER PORTAL), UAPPLY restarted the ESP32 (no session now).
+                return {"ok": "1", "already": "1"}
             raise ErReply(d["err"], d.get("detail"))
         return d
 
@@ -1190,14 +1210,9 @@ def cmd_wipe(link, a, out):
 
 
 def cmd_portal(link, a, out):
-    try:
-        link.call(["PORTAL", "OPEN"])
-    except ErReply as e:
-        # As the radio tool does: ER PORTAL to a re-send is the success asked for (the first
-        # send's OK got lost after it opened the portal). To the first send it means the portal
-        # was open already: an error, like any other request then.
-        if e.err != "PORTAL" or not link.resent:
-            raise
+    # ER PORTAL to a re-send is the success asked for (Link.call); to the first send it means
+    # the portal was open already: an error, like any other request then.
+    link.call(["PORTAL", "OPEN"])
     out("setup portal opening: join the ESP32's access point (TX16S-TimeSync) and browse to 192.168.4.1; "
         "the ESP32 restarts when the portal closes, and answers ER PORTAL until then")
 
@@ -1428,13 +1443,11 @@ def cmd_update(link, a, out):
         raise
     out("image received and verified: installing")
     try:
+        # ER NOSESS to a re-send means the first UAPPLY worked (Link.call returns success)
         link.call(["UAPPLY"])
-    except ErReply as e:
-        # As for PORTAL OPEN: to a re-send, ER NOSESS means the first UAPPLY worked (its OK was
-        # lost, the ESP32 restarted and has no session now).
-        if e.err != "NOSESS" or not link.resent:
-            _abort(link)
-            raise
+    except ErReply:
+        _abort(link)
+        raise
     except LinkError:
         out("no reply to UAPPLY: checking whether the ESP32 restarted")
     out("restarting into the new firmware")

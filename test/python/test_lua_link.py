@@ -393,8 +393,9 @@ class Client(unittest.TestCase):
         self.assertEqual(link.call(["HELLO"])["board"], "XIAO")
         self.assertEqual(len(port.written), 2)
 
-    def test_timeout_then_wait_resets_tries(self):
-        # lost, WAIT, lost, lost, OK: 3 timeouts in total but never 3 in a row.
+    def test_timeout_then_wait_keeps_tries(self):
+        # lost, WAIT, lost, lost: the send WAIT answered is not a try, the 3 lost ones are
+        # (spec section 3): no 5th send.
         seq = [None, ["ER", "WAIT"], None, None, ["OK"]]
 
         def r(req):
@@ -402,8 +403,8 @@ class Client(unittest.TestCase):
             return ll.reply_to(req, t) if t else None
         port = ll.FakePort(r)
         link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=5)
-        link.call(["PPWCLR"])
-        self.assertEqual(len(port.written), 5)
+        self.assertRaises(ll.LinkError, link.call, ["PPWCLR"])
+        self.assertEqual(len(port.written), 4)
 
     def test_random_start_id(self):
         port = ll.FakePort(lambda req: None)
