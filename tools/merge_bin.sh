@@ -150,6 +150,9 @@ echo "merge_bin.sh: WARNING: $out, $upd and $app are a local build: they embed t
 if [ "${BASH_REMATCH[2]}" = NOLINK ]; then
   echo "wrote $out (flash it at 0x0: erases settings), $upd (flash it at 0xe000: keeps settings)"
   echo "  and $app (a build without the Lua link: never installed over it), version $version"
+elif [ "${BASH_REMATCH[2]}" = CRSF ]; then
+  echo "wrote $out (flash it at 0x0: erases settings), $upd (flash it at 0xe000: keeps settings)"
+  echo "  and $app (not for USB, and a CRSF build has no Lua link: not published), version $version"
 else
   echo "wrote $out (flash it at 0x0: erases settings), $upd (flash it at 0xe000: keeps settings)"
   echo "  and $app (update over the Lua link), version $version"
