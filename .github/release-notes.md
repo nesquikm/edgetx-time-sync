@@ -1,7 +1,7 @@
 > ⚠️ **Pre-release, untested on hardware**: designed from the EdgeTX source and datasheets, unit-tested, built by
 > CI; please report results. Read the [hardware warnings]({{REPO_URL}}/blob/{{TAG}}/docs/electrical.md#measure-before-you-plug-in)
-> and [installing it in the radio]({{REPO_URL}}/blob/{{TAG}}/README.md#installing-it-in-the-radio) before you open
-> the radio.
+> and [installing it in the radio]({{REPO_URL}}/blob/{{TAG}}/docs/install.md) before you open the radio. Which radios
+> and routes: [radios.md]({{REPO_URL}}/blob/{{TAG}}/docs/radios.md).
 
 TimeSync **{{VERSION}}**: CI build of commit `{{COMMIT}}` (the tag `{{TAG}}`). The TimeSync tool and the USB log
 show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
@@ -10,7 +10,7 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
 | File | What it is | Use it for |
 |---|---|---|
-| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (GPS on AUX1, Lua link on AUX2): bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
+| `merged-xiao_esp32c3.bin` | Seeed XIAO ESP32C3, NMEA (the GPS port and LUA-only routes, Lua link): bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
 | `merged-supermini_esp32c3.bin` | ESP32-C3 SuperMini, NMEA: bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
 | `merged-xiao_esp32c3_crsf.bin` | XIAO, [CRSF route]({{REPO_URL}}/blob/{{TAG}}/docs/crsf-bay.md): bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
 | `merged-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: bootloader + partitions + app | First install over USB (or to erase everything), at address **0x0**: erases the saved networks and the portal password |
@@ -20,7 +20,7 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 | `update-supermini_esp32c3_crsf.bin` | SuperMini, CRSF route: boot selection + app | Update over USB keeping the settings, at address **0xe000** (never 0x0) |
 | `firmware-xiao_esp32c3.bin` | XIAO, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
 | `firmware-supermini_esp32c3.bin` | SuperMini, NMEA: the app image alone | Update from the radio's SD card over the Lua link only |
-| `TimeSync-lua-{{VERSION}}.zip` | The radio's TimeSync tool, laid out as on the SD card | Unzip onto the SD card's root |
+| `TimeSync-lua-{{VERSION}}.zip` | The radio's Lua scripts, laid out as on the SD card | Unzip onto the SD card's root |
 | `SHA256SUMS` | SHA-256 of every file above | Checking the downloads |
 
 A **XIAO image never goes onto a SuperMini** and vice versa (the LED pin and the board identity differ; the tool
@@ -56,13 +56,17 @@ XIAO: **attach the U.FL antenna before the first USB power-up**, flashing includ
 1. Copy `firmware-<env>.bin` onto the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`**.
 2. Update the radio's tool from the same release (the zip below).
 3. *SYS → Apps → TimeSync → **Update firmware***, pick the file, and keep the radio on and the tool open until it
-   says **"Updated"** (about 4 minutes). Details: [updating the firmware from the radio]({{REPO_URL}}/blob/{{TAG}}/README.md#updating-the-firmware-from-the-radio).
+   says **"Updated"** (about 4 minutes). Details: [updating the firmware from the radio]({{REPO_URL}}/blob/{{TAG}}/docs/radio-tools.md#updating-the-firmware-from-the-radio).
 
-## The radio's Lua tool
+## The radio's Lua scripts
 
 Unzip `TimeSync-lua-{{VERSION}}.zip` onto the **root** of the radio's SD card: it holds
 `SCRIPTS/TOOLS/TimeSync/` (the tool's `*.lua` files) and the empty `SCRIPTS/TOOLS/TimeSync/update/` folder for
 firmware updates. Replace the older files when asked.
+
+<!-- PENDING: monochrome tool; LUA-only route (background Lua script) -->
+Later releases add the monochrome tool and the LUA-only route's background script (`SCRIPTS/FUNCTIONS/`) to the same
+zip: [what goes where]({{REPO_URL}}/blob/{{TAG}}/docs/radio-tools.md#install-the-scripts).
 
 ## Check the downloads
 
