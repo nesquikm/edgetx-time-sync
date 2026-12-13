@@ -8,7 +8,7 @@ have GPS mode, but there the [GPS port route](../README.md#the-routes) is simple
 > ⚠️ **Simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build runs the real script,
 > `/SCRIPTS/FUNCTIONS/tsync.lua`, as a Global Function on an X10 and a Boxer target: it reads a `TIME` reply through
 > EdgeTX's Lua serial path, and EdgeTX's clock ends at the ESP32's UTC plus the time zone (✅ simulated, 2026-12-13;
-> with `utc` 0 the clock stays as it was, and a reply that waited in the buffer while the script didn't run is
+> with `utc` 0 the clock stays as it was (asked again in 20 s, or hourly once the ESP32 gave up), and a reply that waited in the buffer while the script didn't run is
 > dropped, not pushed; once the clock is right it asks again only an hour later, a model without the sensor keeps
 > it asking every 65 s, a clock exactly an hour off is still corrected, :30 and :45 time zones confirm, and a reload
 > starts it over). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
@@ -116,6 +116,12 @@ load pushes at least once: the script starts unconfirmed.
   time zone off, no RTC at all (`getRtcTime` exists only with `RTCLOCK`), or the push not taken for any other reason.
 - **Confirmed and the ESP32 doesn't answer** (or has no time, or the portal is open): the clock is still right, so it
   asks again an hour later rather than backing off.
+- **The ESP32 has no time** (`TIME` answers `utc` 0, [lua-link.md §4](lua-link.md)): while it is still trying (`age`
+  0) the script asks again in 20 s; once it gave up for this power-up (`age` 1: every attempt of its window failed,
+  or no network is known) only at the hourly check, so it never stops for good. A *Sync now* or a network change made
+  in a tool reopens the ESP32's window, but the script learns of it at that hourly check, or sooner when it is
+  reloaded: leaving a **monochrome** tool reloads it (above); a **colour** tool only pauses it, so there use the
+  tool's *Set the clock now* once the sync is done. Firmware before 2026-12-13 always says "still trying" (20 s).
 - Not caught: with *Adjust RTC* **off** and the clock a whole number of 15 min off, the push changes nothing and the
   check passes; turning *Adjust RTC* on later is corrected at the next hourly check or reload. A clock changed by hand
   while the script is confirmed is corrected at the next hourly check (or a model change, a power-on, or the tool's

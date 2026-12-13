@@ -207,12 +207,14 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
    second) or the next request replaces it; after that a `+` gets nothing, and the client's normal timeout and
    re-send (same id, so the replay cache of step 8 holds) recover. The second counts only time the ESP32 could
    answer: when its loop was held up (a sync attempt's scan, up to ~7 s; §5), that hold-up is added to the
-   pending reply's second, to the replay cache's 5 s and to the 1 s a partial line may wait for its end.
+   pending reply's second, to the replay cache's 5 s and to the 1 s a partial line may wait for its end (a partial
+   line that can't become a request, its bytes so far not starting `TS`, is dropped at the hold-up's end instead).
 5. `+` lines are **exempt from the rate limit** (a 200-byte reply needs 8 more pieces at w = 24) and never count
    as requests (§1.1).
 6. **Exempt from pacing:** every reply of **at most 30 bytes** (LF included) goes out whole, whatever the window:
    it fits a 31-byte ring. That covers the replies to `TIME` and `RXWIN` (always ≤ 30 bytes, `OK` or `ER`), and
-   also every reply to a changing command (`OK STARTED`, `OK ADDED 0`, ...) and most `ER` replies, damaged lines'
+   also the short replies of commands that start something or change the list (`SYNC`'s `OK STARTED`, `ADD`'s
+   `OK ADDED 0`, ...) and most `ER` replies, damaged lines'
    included. Only longer replies follow the window. A client must take a whole reply after one request (this was
    always allowed: a reply of at most w bytes came whole); a `+` line that follows gets nothing. Firmware before
    2026-12 paced these too: a client that sends `+` after a short piece gets no reply and goes on as with any
@@ -297,7 +299,7 @@ it gets `ER PORTAL` like everything else).
 | Field | Meaning |
 |---|---|
 | `utc` | the ESP32's UTC time, Unix seconds, **read from its clock as the reply goes out**, rounded to the nearest second; **`0` when it has none the radio may use**: no NTP sync since power-up, or a year outside 2024–2099 (the range in which the NMEA stream calls its time valid), or past 2038-01-19 (the 32-bit field) |
-| `age` | with `utc` ≠ 0: whole hours since the last NTP sync, **0–9** (9 = nine or more). With `utc` = 0: **`0` = the ESP32 is still trying** (a sync window is open: an attempt runs or is due, `STATUS` `IDLE`, `CONNECT` or `NTP`), **`1` = it gave up for this power-up** (`GAVEUP`, `NONETS`, or `DONE` with a time the radio may not use). Gave up ends with `SYNC` (§4), a change to the network list that leaves a network on it (`ADD`, `FORGET`, `UP`, `DOWN`; see `ADD`), or a restart (the portal ends in one). |
+| `age` | with `utc` ≠ 0: whole hours since the last NTP sync, **0–9** (9 = nine or more). With `utc` = 0: **`0` = the ESP32 is still trying** (a sync window is open: an attempt runs or is due, `STATUS` `IDLE`, `CONNECT` or `NTP`), **`1` = it gave up for this power-up** (`GAVEUP`, `NONETS`, or `DONE` with a time the radio may not use). Gave up ends with `SYNC` (§4), a change to the network list after `GAVEUP` or `NONETS` that leaves a network on it (`ADD`, `FORGET`, `UP`, `DOWN`; see `ADD`), or a restart (the portal ends in one). Firmware before 2026-12-13 always sends `0` with `utc` = 0 (as if still trying), so a client that follows this table asks as often as it always did there. |
 
 The whole reply is at most **30 bytes** (`TS1 FFFF OK 2147483647 9*XXXX` and its LF), so it fits a monochrome
 radio's 31-byte ring without pacing, and it is never paced (§3.1). `TIME` needs no `RXWIN` first.
@@ -500,7 +502,7 @@ marked, else from the code:
 
 | When | Silent for | Why |
 |---|---|---|
-| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **2.9–4.4 s** measured after `SYNC` (round 2; 3.96–4.07 s in round 1); up to **~7.3 s** when the scan is slow (the boot's blocking scan took 6.7–7.3 s on 4 of 7 boots, 3.0 s on the other 3; the link measured 7.05 s at one boot); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
+| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **3.1–4.4 s** measured on the link after `SYNC` (round 2, 10 runs: 3.06–4.40 s; 3.96–4.07 s in round 1); up to **~7.3 s** when the scan is slow (by the USB log's times the boot's blocking scan took 6.7–7.3 s on 4 of 7 boots, 3.0 s on the other 3; the link measured 7.05 s at one boot); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
 | After a restart | the boot: **~3.4 s** measured to the first reply after a USB port-open reset (3.39 s, round 2), **3.6 s** after `UAPPLY` (round 2, when it still waited for the BOOT button); after a software restart (`UAPPLY`, the portal's end) now **~0.6 s** (est.: the 3 s button window is skipped). Then a sync attempt's start as above if a network is known | `setup()` runs before `loop()`; at power-up it waits 3 s for the BOOT button |
 | `SCAN`'s own reply | ≤ ~1 s | Wi-Fi start before the scan; the scan itself runs in the background |
 | A join moving to the next candidate | ≤ 0.3 s | it waits for the previous join's disconnect |

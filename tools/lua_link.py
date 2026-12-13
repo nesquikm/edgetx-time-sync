@@ -1010,7 +1010,7 @@ def cmd_time(link, a, out):
                 "SYNC, or a change to the network list; `diag` says why). A radio must leave its clock alone")
         else:
             out("ESP32 UTC:   none yet: not synced since power-up; the ESP32 is still trying (a sync attempt "
-                "runs or is due). A radio must leave its clock alone")
+                "runs or is due; firmware before 2026-12-13 always says this). A radio must leave its clock alone")
         return 1
     out("ESP32 UTC:   %s (%d)" % (iso(utc), utc))
     out("last sync:   %s" % ("less than 1 h ago" if age == 0 else
