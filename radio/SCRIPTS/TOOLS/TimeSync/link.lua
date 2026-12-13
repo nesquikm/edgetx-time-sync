@@ -279,8 +279,12 @@ local SCHEMA = {
   UEND = { {} },
   UAPPLY = { {} },
   UABORT = { {} },
-  -- TIME: utc 0 = no time to use (never set the clock from it); age = hours since the sync, 0..9
-  TIME = { { { "utc", T.uint }, { "age", function(f) if M.dec_int(f, 0, 9) then return f end end } } },
+  -- TIME: utc > 0 and age = hours since the sync, 0..9; or utc 0 = no time to use (never set the
+  -- clock from it) and age 0 = the ESP32 still tries, 1 = it gave up for this power-up
+  TIME = { { { "utc", function(f) if M.dec_int(f, 1) then return f end end },
+    { "age", function(f) if M.dec_int(f, 0, 9) then return f end end } },
+    { { "utc", function(f) if f == "0" then return f end end },
+      { "age", function(f) if M.dec_int(f, 0, 1) then return f end end } } },
   -- RXWIN: the reply window now in force, 0 (whole replies) or 16..200 (spec §3.1)
   RXWIN = { { { "w", function(f)
     local v = M.dec_int(f, 0, 200)

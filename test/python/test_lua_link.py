@@ -16,6 +16,11 @@ ll = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ll)
 
 
+def plain(responder):
+    """A scripted responder behind the CLI's RXWIN 0 (section 3.1): RXWIN gets OK 0, the rest the script."""
+    return lambda req: ll.reply_to(req, ["OK", "0"]) if b" RXWIN " in req else responder(req)
+
+
 def h(b):
     return ll.encode_text(b)
 
@@ -43,8 +48,15 @@ class FakeESP:
         self.portal_open = False
         self.last_change = None   # (line, reply)
         self.lines = []           # every request line received
+        self.rxwin_lines = []     # RXWIN lines (the CLI sends RXWIN 0 first)
 
     def __call__(self, line):
+        if b" RXWIN " in line:
+            # The CLI's RXWIN 0 before its first request (section 3.1): plumbing, not one of the
+            # command's lines (rxwin_lines counts them).
+            self.rxwin_lines.append(line)
+            rid, tokens = ll.parse_line(line, request=True)
+            return ll.encode_line(rid, self.handle(tokens[0], tokens[1:]), request=False)
         self.lines.append(line)
         try:
             rid, tokens = ll.parse_line(line, request=True)
@@ -644,7 +656,7 @@ class Commands(unittest.TestCase):
             r = esp(line)
             return None if len(sent) == 1 else r
         self.esp = esp
-        port = ll.FakePort(lossy)
+        port = ll.FakePort(plain(lossy))
         out = []
         rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
                      sleep=port.clock.sleep, out=out.append)
@@ -656,7 +668,7 @@ class Commands(unittest.TestCase):
     def test_portal_er_portal_after_rate_is_an_error(self):
         # ER RATE: the first send wasn't executed, so ER PORTAL to the re-send isn't ours.
         seq = [["ER", "RATE"], ["ER", "PORTAL"]]
-        port = ll.FakePort(lambda req: ll.reply_to(req, seq.pop(0)))
+        port = ll.FakePort(plain(lambda req: ll.reply_to(req, seq.pop(0))))
         out = []
         rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
                      sleep=port.clock.sleep, out=out.append)
@@ -671,12 +683,12 @@ class Commands(unittest.TestCase):
             t = seq.pop(0)
             return ll.reply_to(req, t) if t else None
         seq.pop(0)
-        port = ll.FakePort(r)
+        port = ll.FakePort(plain(r))
         out = []
         rc = ll.main(["/dev/fake", "portal", "--yes"], open_port=lambda a: port, clock=port.clock,
                      sleep=port.clock.sleep, out=out.append)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(len(port.written), 2)
+        self.assertEqual(len(port.written), 3)          # RXWIN 0, then PORTAL twice
 
     def test_portal_busy(self):
         esp = FakeESP()
@@ -809,7 +821,8 @@ class Commands(unittest.TestCase):
         rc = ll.main(["/dev/fake", "hello"], open_port=lambda a: port, clock=port.clock,
                      sleep=port.clock.sleep, out=out.append)
         self.assertEqual(rc, 1)
-        self.assertEqual(len(port.written), 3)
+        self.assertEqual(len(port.written), 4)          # RXWIN 0 once (no reply: not again), HELLO 3 times
+        self.assertIn(b" RXWIN 0*", port.written[0])
         self.assertIn("no reply", out[0])
 
     def test_serial_port_gone(self):
@@ -955,8 +968,28 @@ class Commands(unittest.TestCase):
         esp = FakeESP()
         esp.utc = 0
         self.assertEqual(self.run_cli("time", esp=esp), 1)
-        self.assertIn("none: not synced since power-up", self.out)
+        self.assertIn("none yet: not synced since power-up; the ESP32 is still trying", self.out)
         self.assertNotIn("minus", self.out)
+
+    def test_time_not_synced_gave_up(self):
+        # utc 0, age 1 (section 4): the ESP32 gave up for this power-up.
+        esp = FakeESP()
+        esp.utc, esp.age = 0, 1
+        self.assertEqual(self.run_cli("time", esp=esp), 1)
+        self.assertIn("gave up trying (until a power-up, SYNC, or a change to the network list", self.out)
+        self.assertNotIn("still trying", self.out)
+        self.assertNotIn("minus", self.out)
+        # utc 0 with 2..9 is malformed
+        esp.age = 2
+        self.assertEqual(self.run_cli("time", esp=esp), 1)
+        self.assertIn("error", self.out)
+
+    def test_rxwin_0_first(self):
+        # Without --rxwin: RXWIN 0 before the first request (a window an earlier client left can't
+        # cut the replies), once.
+        self.assertEqual(self.run_cli("status"), 0)
+        self.assertEqual(len(self.esp.rxwin_lines), 1)
+        self.assertEqual(ll.parse_line(self.esp.rxwin_lines[0], True)[1], ["RXWIN", "0"])
 
     def test_rxwin_status_and_list(self):
         """--rxwin 24: RXWIN first, long replies come in pieces, the output is as without it."""

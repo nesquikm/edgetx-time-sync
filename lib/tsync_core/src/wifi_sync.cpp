@@ -97,8 +97,8 @@ void SyncMachine::networksChanged(bool haveNetworks) {
   const uint32_t now = hal_.nowMs();
   if (!haveNetworks) {
     if (state_ != SyncState::NoNetworks) setState(SyncState::NoNetworks, now);  // step() then does nothing
-  } else if (state_ == SyncState::NoNetworks) {
-    openWindow(now);
+  } else if (state_ == SyncState::NoNetworks || state_ == SyncState::GaveUp) {
+    openWindow(now);  // new networks, or new passwords: worth another window
   }
 }
 

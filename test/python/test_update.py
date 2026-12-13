@@ -113,6 +113,7 @@ class UpdateESP:
         self.flash = bytearray(b"\xff" * max_size)
         self.lines = []
         self.cmds = []
+        self.rxwin_lines = []
         self.violations = []
         self.open = []                 # UDATA in flight: [seq, reply end offset or None, wrote flash]
         self.last_seq = None
@@ -127,6 +128,11 @@ class UpdateESP:
         return self.port.clock() if self.port else 0.0
 
     def __call__(self, line):
+        if b" RXWIN " in line and self.down_until is None:
+            # The CLI's RXWIN 0 first (section 3.1): plumbing, kept out of lines and cmds.
+            self.rxwin_lines.append(line)
+            rid, tokens = ll.parse_line(line, request=True)
+            return ll.encode_line(rid, ["OK", tokens[1]], request=False)
         self.lines.append(line)
         if self.flash_reply_end is not None and self.port.consumed < self.flash_reply_end:
             self.violations.append("a line arrived while flash was written (%r)" % line[:20])
@@ -1302,7 +1308,7 @@ class Update(unittest.TestCase):
         udata = [l for l in r.logs if " UDATA " in l]
         self.assertEqual(len(udata), ll.chunk_count(len(img)))
         self.assertTrue(all(len(l) < 45 for l in udata), udata[:5])
-        self.assertIn("> TS1 0103 UDATA 0 <156 bytes>*", r.log)
+        self.assertIn("> TS1 0104 UDATA 0 <156 bytes>*", r.log)     # after RXWIN 0, HELLO, UINFO, UBEGIN
         self.assertNotIn(ll.udata_field(img, 0)[:40], r.log)
 
     def test_progress(self):

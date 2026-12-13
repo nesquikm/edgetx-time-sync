@@ -139,13 +139,13 @@ for _, r in ipairs(recs) do
       count("x no reply")
     end
   elseif r.kind == "pace" then
-    -- reply pacing (spec §3.1): pieces of at most W bytes (TIME and RXWIN: one whole piece) that
-    -- joined are one reply to the request, decoded as without pacing
+    -- reply pacing (spec §3.1): pieces of at most W bytes (TIME and RXWIN, and any reply of at most
+    -- 30 bytes: one whole piece) that joined are one reply to the request, decoded as without pacing
     local w = tonumber(f[1])
     local fr = L.parse(f[2], "request")
     if check(fr ~= nil, where .. " request parses") then
-      local exempt = fr.word == "TIME" or fr.word == "RXWIN"
       local joined = table.concat(f, "", 3)
+      local exempt = fr.word == "TIME" or fr.word == "RXWIN" or #joined <= 30
       for i = 3, #f do
         if exempt then
           eq(#f, 3, where .. " " .. fr.word .. " reply is one piece")

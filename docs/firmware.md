@@ -114,7 +114,7 @@ All in [`src/config.h`](../src/config.h), overridable with `-D` flags in `platfo
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
-power-ups open the portal); steady while BOOT is held, then a second of fast flashing = portal password and networks
+power-ups open the portal, and after a software restart: an update's `UAPPLY` or the portal's end); steady while BOOT is held, then a second of fast flashing = portal password and networks
 erased; fast blink = connecting / NTP, or a scan for the radio's tool; slow blink = setup portal; a short blip every 3 s =
 synced; a double blip every 3 s = not synced (no network, gave up, or the 30 s pause before the second attempt).
 

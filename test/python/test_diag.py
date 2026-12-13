@@ -591,7 +591,8 @@ class Silence(Base):
         self.assertEqual(self.run_cli(esp, "status"), 1, self.out)
         self.assertIn("no reply to STATUS after 3 tries", self.out)
         self.assertIn("try again", self.out)
-        self.assertEqual(len(esp.lines), 3)
+        self.assertEqual(len(esp.lines), 4)             # RXWIN 0 (once, unanswered), STATUS 3 times
+        self.assertIn(b" RXWIN 0*", esp.lines[0])
 
 
 if __name__ == "__main__":

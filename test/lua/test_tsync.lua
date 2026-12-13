@@ -162,9 +162,11 @@ end
 -- A fake ESP32 answering TIME (and nothing else) with link.lua's encoder. E.utc(): the time it
 -- sends; E.mode: "ok" | "silent" | "er" | "prefix" (LF, then LF + reply: the first reply after its
 -- pin switch, docs/lua-link.md §1.1); E.delay: replies are delivered on the read after this many
--- write-to-read ticks (0: at once).
+-- write-to-read ticks (0: at once); E.age: the age field (default 0; with utc 0: 0 = still trying,
+-- 1 = gave up for this power-up).
 local function esp(R, o)
-  local E = { utc = o and o.utc or 1765000000, mode = o and o.mode or "ok", log = {}, ids = {} }
+  local E = { utc = o and o.utc or 1765000000, mode = o and o.mode or "ok", log = {}, ids = {},
+    age = o and o.age or 0 }
   R.on_write = function(s)
     local fr = L.parse(s, "request")
     check(fr ~= nil, "the script's request parses: " .. s)
@@ -182,7 +184,7 @@ local function esp(R, o)
     elseif mode == "raw" then rep = E.raw(fr.id)
     else
       local u = type(E.utc) == "function" and E.utc() or E.utc
-      rep = L.encode_frame(fr.id, { "OK", tostring(u), "0" })
+      rep = L.encode_frame(fr.id, { "OK", tostring(u), tostring(E.age) })
     end
     if mode == "prefix" then rep = "\n\n" .. rep end
     R.deliver((E.junk or "") .. rep)
@@ -457,6 +459,27 @@ do -- utc 0 (the ESP32 isn't synced yet): no push, asked again in 20 s; then syn
   count("utc 0")
 end
 
+do -- utc 0, age 1 (the ESP32 gave up for this power-up, docs/lua-link.md §4): asked again only after
+  -- an hour, not every 20 s; a Sync now on the ESP32's side then gives age 0 again: back to 20 s
+  local R = radio({ t0 = 6100 })
+  local E = esp(R, { utc = 0, age = 1 })
+  R.step(2)
+  eq(#R.pushes, 0, "gave up: no push")
+  R.step(71980, 5) -- 3599 s
+  eq(#E.log, 1, "gave up: not asked again within the hour")
+  E.age = 0 -- meanwhile a Sync now (or a network list change) opened a new window
+  R.step(30, 5)
+  eq(#E.log, 2, "gave up: asked again after an hour")
+  R.step(390, 5)
+  eq(#E.log, 2, "trying again: not asked within 19.5 s")
+  R.step(10, 5)
+  eq(#E.log, 3, "trying again: asked after 20 s")
+  E.utc = 1765000000
+  R.step(420, 5)
+  eq(#R.pushes, 2, "synced at last: pushed")
+  count("utc 0 gave up")
+end
+
 do -- ER replies (portal open, a firmware without TIME): no push, no retry, ask again in 65 s
   for _, code in ipairs({ "PORTAL", "UNKNOWN", "BUSY" }) do
     local R = radio({ t0 = 6100 })
@@ -578,6 +601,8 @@ do -- replies the script must not take: CRC wrong, lowercase hex, leading zero, 
   answered({ "OK", "1765000000", "10" }, "age 10")
   answered({ "OK", "1765000000", "0", "0" }, "extra field")
   answered({ "OK", "-1", "0" }, "negative")
+  answered({ "OK", "0", "2" }, "utc 0, age 2")
+  answered({ "OK", "0" }, "utc 0, no age")
   answered({ "OK", "1700000000", "0" }, "a 2023 time (EdgeTX's year byte would be off): no push")
   count("bad replies")
 end

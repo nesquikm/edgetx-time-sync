@@ -18,8 +18,15 @@
 //
 // Pacing (docs/lua-link.md §3.1): after RXWIN <w> a reply longer than w bytes
 // goes out in pieces of at most w bytes, the first one at once, each further
-// one when the radio asks for it with a "+<offset>" line. TIME and RXWIN
-// replies are always sent whole (both are at most 30 bytes).
+// one when the radio asks for it with a "+<offset>" line. A reply of at most
+// kWholeMax (30) bytes always goes out whole, whatever the window: TIME and
+// RXWIN replies, OK STARTED, OK ADDED 0, most ER replies.
+//
+// Stalls (docs/lua-link.md §5, "When the ESP32 can't answer"): loop() runs
+// the link, so a blocking scan stops it for seconds while bytes queue up in
+// the UART. The caller tells the handler when that happened (resumed()): its
+// timers then count only the time it could run, and copies of one line that
+// queued up during the stall get one answer.
 #pragma once
 
 #include <stddef.h>
@@ -55,6 +62,13 @@ constexpr uint32_t kPieceKeepMs = 1000;
 constexpr int32_t kTimeAgeMaxH = 9;
 // The longest TIME reply line, LF included (docs/lua-link.md §4).
 constexpr size_t kTimeReplyMax = 30;
+// A reply of at most this many bytes (LF included) is never paced (§3.1
+// step 6): it fits a monochrome radio's 31-byte receive ring as it is.
+constexpr size_t kWholeMax = 30;
+// The link's poll (Arduino loop(), every ~20 ms) that ran this much later
+// than the previous one was stalled (a blocking scan, a flash write that
+// waited): resumed() is due.
+constexpr uint32_t kStallMs = 250;
 
 enum class WifiUse : uint8_t { Off, Sync, Scan };
 
@@ -88,6 +102,31 @@ struct TimeNow {
   int64_t sec;       // the clock: Unix seconds ...
   uint32_t usec;     // ... and microseconds (0..999999)
   int64_t lastSync;  // Unix seconds of the last NTP sync, 0 if none
+  // The sync schedule has stopped trying: no window is open (state GAVEUP,
+  // NONETS or DONE; no attempt runs or is due) until SYNC, a list change or
+  // a restart opens one. False while a window is open (IDLE, CONNECT, NTP).
+  // TIME's age field says it when utc is 0.
+  bool gaveUp;
+};
+
+// Tells linkPoll() when it was stalled: begin() at the start of every poll
+// returns how long it was since the end of the previous poll if that is
+// more than kStallMs (0 otherwise, and at the first poll); end() marks the
+// end of a poll. Wrap-safe (millis()).
+class StallWatch {
+ public:
+  uint32_t begin(uint32_t now) const {
+    const uint32_t gap = now - lastMs_;
+    return seen_ && gap > kStallMs ? gap : 0;
+  }
+  void end(uint32_t now) {
+    lastMs_ = now;
+    seen_ = true;
+  }
+
+ private:
+  uint32_t lastMs_ = 0;
+  bool seen_ = false;
 };
 
 struct ScanResult {
@@ -166,6 +205,23 @@ class Handler {
   // kLineIdleMs passed since its last byte, so a half-received password
   // doesn't sit in RAM. feed() checks the same gap before each byte.
   void idle();
+  // The caller could not run the link for gapMs (a stall, see StallWatch),
+  // and `queued` bytes arrived meanwhile (what the UART holds now). Call it
+  // before feeding any of them. The time-outs that wait for the radio (a
+  // half-received line, a paced reply's pieces, the replay cache of a
+  // changing request) are moved on by gapMs, so the stall doesn't use them
+  // up; and among the next `queued` bytes, a request that repeats the
+  // request answered just before it among them (same id and CRC: a client's
+  // re-sends while it got no answer) gets no reply: the first copy's reply
+  // answers them all.
+  void resumed(uint32_t gapMs, size_t queued);
+  // The pin went back to NMEA (link_pin.h, the hold time ran out): the next
+  // client may want whole replies. Back to the power-up state: window 0,
+  // nothing pending.
+  void resetWindow() {
+    window_ = 0;
+    pendLen_ = 0;
+  }
   // One whole line without its terminator (feed() calls this).
   size_t handleLine(const char* line, size_t len);
   const char* reply() const { return reply_; }
@@ -290,6 +346,14 @@ class Handler {
   char pend_[kMaxReplyLine + 1];
   size_t pendLen_;
   uint32_t pendMs_;  // its first piece or its last "+" line
+  // After resumed(): bytes still to come that queued up during the stall;
+  // the line being handled ended among them; the last request answered
+  // among them (its id and CRC), whose copies get no reply.
+  size_t backlog_;
+  bool lineQueued_;
+  bool dupValid_;
+  uint16_t dupId_;
+  uint16_t dupCrc_;
   // The last line was a TIME request answered OK: its id (refreshTime()).
   bool timeOk_;
   uint16_t timeId_;

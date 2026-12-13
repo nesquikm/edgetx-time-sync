@@ -245,6 +245,25 @@ static void test_the_reboot_after_the_portal_syncs_normally() {
   TEST_ASSERT_EQUAL_UINT8(0, nvs.boots);
 }
 
+// The BOOT-button window runs on every boot but the firmware's own restarts
+// (software reset: UAPPLY, a rollback, the portal's end): power-up, RESET
+// (power-on on the C3), the USB port's reset (unknown), brownout, crashes.
+static void test_boot_button_window_skipped_only_after_a_software_reset() {
+  TEST_ASSERT_FALSE(bootButtonWindow(resetKindFromEspReason(esp_reason::kSoftware)));
+  for (int why : {esp_reason::kUnknown, esp_reason::kPowerOn, esp_reason::kExternal, esp_reason::kPanic,
+                  esp_reason::kIntWdt, esp_reason::kTaskWdt, esp_reason::kWdt, esp_reason::kDeepSleep,
+                  esp_reason::kBrownout, esp_reason::kSdio, 99}) {
+    TEST_ASSERT_TRUE_MESSAGE(bootButtonWindow(resetKindFromEspReason(why)), "a boot that keeps the window");
+  }
+  // Skipping it changes no gesture: a software reset never counts as a quick
+  // power-up, so three quick power-ups still open the portal around one.
+  const PowerCycleTrigger trig(3);
+  FakeNvs nvs;
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_FALSE(boot(nvs, trig, ResetKind::PowerOn, false));
+  TEST_ASSERT_TRUE(boot(nvs, trig, ResetKind::PowerOn, false));
+}
+
 // The portal must never serve WiFiManager's firmware upload, erase, restart
 // or info pages (src/main.cpp ties this list to WiFiManager's own route names).
 static void test_portal_blocks_upload_erase_restart_info() {
@@ -280,6 +299,7 @@ int main(int, char**) {
   RUN_TEST(test_a_normal_boot_in_between_restarts_the_count);
   RUN_TEST(test_crashes_and_brownout_loops_never_open_the_portal);
   RUN_TEST(test_the_reboot_after_the_portal_syncs_normally);
+  RUN_TEST(test_boot_button_window_skipped_only_after_a_software_reset);
   RUN_TEST(test_begin_boot_writes_only_changes);
   RUN_TEST(test_portal_blocks_upload_erase_restart_info);
   RUN_TEST(test_portal_keeps_the_pages_it_needs);

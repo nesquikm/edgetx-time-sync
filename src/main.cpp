@@ -49,6 +49,10 @@
 #error "<DNSServer.h> did not resolve to lib/DNSServer"
 #endif
 
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+#include <hal/usb_serial_jtag_ll.h>
+#endif
+
 #if TSYNC_LUA_LINK
 #include <driver/gpio.h>
 #include <esp_err.h>
@@ -444,25 +448,57 @@ void crsfTask(void*) {
 
 // ---------------------------------------------------------------- USB log --
 // The USB log (Serial = HWCDC, the USB Serial/JTAG port; arduino-esp32
-// 2.0.17 cores/esp32/HWCDC.cpp). A line written while the core thinks no
-// host reads (isCDC_Connected() false: its SOF-based isPlugged() or its
-// `connected` flag says so for a moment) goes into the TX ring without
-// arming the "IN empty" interrupt (write() :419-421), and when idle that
-// interrupt is off (the ISR disables it once the ring is empty, :129). So
-// nothing sends the line until the next write, whose isCDC_Connected() arms
-// it again (:206): the bench saw lines arrive minutes late, 1 ms before the
-// next one. HWCDC::isConnected() runs that same check-and-arm without
-// writing anything: no lock, no wait, so it can never hold up loop() or the
-// NMEA task. (flush() is no fix: with setTxTimeoutMs(0) it declares the host
-// gone and empties the ring, :507/:519-521.) Without a host (in the radio)
-// isPlugged() is false and this does nothing.
+// 2.0.17 cores/esp32/HWCDC.cpp). Ring data goes out only from the ISR, on
+// the "IN empty" interrupt; the ISR disables that interrupt whenever it finds
+// the ring empty (:129), and its paths that move data or see "unplugged"
+// clear the interrupt's status (:121, :135, :146). write() re-arms it only
+// while the core's `connected` flag is set (:437), and when that flag is
+// false it parks the line in the ring (:419-421) through isCDC_Connected(),
+// which arms the interrupt once per disconnected spell (:206) and, while
+// `connected` is true, returns before touching anything at all (:201-203).
+// So a line can sit in the ring until the next write's flush + enable sends
+// it: the bench saw lines arrive up to 89 s late, 1 ms before the next one
+// (round 2, 2026-12-13). Calling HWCDC::isConnected() here, as before, did
+// not help (it re-arms nothing while `connected` is true).
+// kickUsbLog() does what releases them, write()'s flush of the TX FIFO and
+// then the enable (:436-437), when the ring has held bytes at two checks in a
+// row (tsync::UsbLogKick). Register writes and a lock taken with timeout 0
+// (availableForWrite(), which reads 0 when the lock is busy: at worst one
+// kick too many): it can never hold up loop() or the NMEA task. (flush() is
+// no fix: with setTxTimeoutMs(0) it declares the host gone and empties the
+// ring, :507/:519-521.) Without a host (in the radio) isPlugged() is false
+// and this does nothing. The kicks are counted and logged at most every 30 s
+// (with the interrupt's enable and raw bits seen at the last kick), so the
+// bench can tell whether the kick or the next line released a stuck one.
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+tsync::UsbLogKick g_usbKick;
+tsync::RingFill g_usbRing;
+volatile uint32_t g_usbKickBits = 0;  // at the last kick: bit 0 IN_EMPTY enabled, bit 1 its raw status
+#endif
+
 void kickUsbLog() {
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
-  static uint32_t last = 0;
+  static uint32_t last = 0, loggedAt = 0, logged = 0;
   const uint32_t now = millis();
   if (now - last < 50) return;
   last = now;
-  (void)HWCDC::isConnected();
+  const bool plugged = HWCDC::isPlugged();
+  const bool pending = plugged && g_usbRing.pending(static_cast<uint32_t>(Serial.availableForWrite()));
+  if (g_usbKick.check(plugged, pending)) {
+    g_usbKickBits = ((usb_serial_jtag_ll_get_intr_ena_status() & USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY) ? 1u : 0u) |
+                    ((USB_SERIAL_JTAG.int_raw.val & USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY) ? 2u : 0u);
+    usb_serial_jtag_ll_txfifo_flush();
+    usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
+  }
+  const uint32_t kicks = g_usbKick.kicks();
+  if (kicks != logged && now - loggedAt >= 30000) {
+    logged = kicks;
+    loggedAt = now;
+    const uint32_t b = g_usbKickBits;
+    LOG("[usb] log kicked %lu times so far (a line stuck in the USB TX ring for 50+ ms; at the last kick the IN-empty "
+        "interrupt was %s, its status %s)\n",
+        static_cast<unsigned long>(kicks), (b & 1) ? "enabled" : "disabled", (b & 2) ? "set" : "clear");
+  }
 #endif
 }
 
@@ -684,15 +720,62 @@ void clearStaleScanMark(const char* who) {
   WiFiStatusBits::clear(WIFI_SCANNING_BIT);
 }
 
+// The driver's own scan-done event (WIFI_EVENT_SCAN_DONE), for the log only:
+// set in the default event loop's task, read by loop(). It times every scan
+// on the device, the sync attempt's blocking one and the link's async one
+// (the bench found both bimodal: 3.0-7.3 s and 6.2-7.2 s, round 2), and tells
+// a slow scan (late event) from a slow hand-over to the core's
+// "arduino_events" task.
+volatile bool g_scanEvtSeen = false;
+volatile uint32_t g_scanEvtMs = 0;
+volatile uint8_t g_scanEvtStatus = 0;  // 0 = success
+volatile uint8_t g_scanEvtNumber = 0;  // access points found
+
+void onScanDoneEvent(void*, esp_event_base_t, int32_t, void* data) {
+  const wifi_event_sta_scan_done_t* e = static_cast<const wifi_event_sta_scan_done_t*>(data);
+  g_scanEvtMs = millis();
+  g_scanEvtStatus = e != nullptr ? static_cast<uint8_t>(e->status) : 0xFF;
+  g_scanEvtNumber = e != nullptr ? e->number : 0;
+  g_scanEvtSeen = true;
+}
+
+// Registered from setup() once the default event loop exists (the first
+// WiFi.mode() creates it, in loadNetworks()), so the boot's own sync scan is
+// timed too; tried again before every scan if that failed. Failure only
+// costs the log detail.
+void hookScanDoneEvent() {
+  static bool hooked = false;
+  if (hooked) return;
+  hooked = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, onScanDoneEvent, nullptr,
+                                               nullptr) == ESP_OK;
+  if (!hooked) LOG("[wifi] could not hook the scan-done event (log detail only)\n");
+}
+
+// "driver event at N ms, status S, A APs" for the scan started at startMs.
+void scanEventText(char* out, size_t n, uint32_t startMs) {
+  if (!g_scanEvtSeen) {
+    snprintf(out, n, "no driver event");
+    return;
+  }
+  snprintf(out, n, "driver event at %lu ms, status %u, %u APs", static_cast<unsigned long>(g_scanEvtMs - startMs),
+           static_cast<unsigned>(g_scanEvtStatus), static_cast<unsigned>(g_scanEvtNumber));
+}
+
 // One blocking scan (hidden networks not listed). If an SSID shows on several
 // access points, its strongest one is joined (BSSID + channel), which also
 // spares the driver a second scan.
 uint8_t EspSyncHal::scan() {
   g_targetCount = 0;
   clearStaleScanMark("wifi");  // e.g. left by an earlier scan of this kind that timed out
+  hookScanDoneEvent();
+  g_scanEvtSeen = false;
+  const uint32_t t0 = millis();
   const int16_t found = WiFi.scanNetworks(false, false);
+  const unsigned long took = static_cast<unsigned long>(millis() - t0);
+  char evt[64];
+  scanEventText(evt, sizeof evt, t0);
   if (found < 0) {
-    LOG("[wifi] scan failed\n");
+    LOG("[wifi] scan failed after %lu ms (%s)\n", took, evt);
     WiFi.scanDelete();
     return 0;
   }
@@ -723,8 +806,8 @@ uint8_t EspSyncHal::scan() {
   g_targetCount = static_cast<uint8_t>(c);
   g_diag.scanned(g_targetCount);
   WiFi.scanDelete();
-  LOG("[wifi] scan: %d networks, %u known in range (at least %d dBm)\n", found, static_cast<unsigned>(c),
-      TSYNC_WIFI_MIN_RSSI);
+  LOG("[wifi] scan: %d networks, %u known in range (at least %d dBm), %lu ms (%s)\n", found,
+      static_cast<unsigned>(c), TSYNC_WIFI_MIN_RSSI, took, evt);
   return g_targetCount;
 }
 
@@ -1086,42 +1169,16 @@ void applyNetworks() {
 //     owns the result array, scanDelete() and the status bits, so a scan
 //     started past the core would have two owners of that state. The
 //     config's unset fields (scan_time.passive, home_chan_dwell_time, :70)
-//     are the same in the blocking sync scan, which finishes in ~4 s; the
-//     log below says whether the driver itself is slow (its own event time)
-//     before that is worth the risk.
-constexpr uint32_t kLinkScanMaxMs = 10000;
-static_assert(kLinkScanMaxMs > 300 * 20, "beyond the core's own async timeout (its default 300 ms x 20)");
+//     are the same in the blocking sync scan, which took 3.0-7.3 s on the
+//     bench (round 2): both kinds are slow at times, so the config is not
+//     the cause; the log says whether the driver itself is slow (its own
+//     event time, for every scan) before a change is worth the risk.
+using tsync::kLinkScanMaxMs;  // 12 s (esp_glue.h: the bench's 6.2-7.2 s, and the clients' 15 s)
 tsync::link::ScanResult g_scanResults[tsync::link::kMaxScanResults];
 size_t g_scanCount = 0;
 tsync::link::ScanState g_scanState = tsync::link::ScanState::None;
 uint32_t g_scanStartMs = 0;
 uint32_t g_scanCheckedMs = 0;
-
-// The driver's own scan-done event (WIFI_EVENT_SCAN_DONE), for the log only:
-// set in the default event loop's task, read by loop(). Tells a slow scan
-// (late event) from a slow hand-over to the core's "arduino_events" task.
-volatile bool g_scanEvtSeen = false;
-volatile uint32_t g_scanEvtMs = 0;
-volatile uint8_t g_scanEvtStatus = 0;  // 0 = success
-volatile uint8_t g_scanEvtNumber = 0;  // access points found
-
-void onScanDoneEvent(void*, esp_event_base_t, int32_t, void* data) {
-  const wifi_event_sta_scan_done_t* e = static_cast<const wifi_event_sta_scan_done_t*>(data);
-  g_scanEvtMs = millis();
-  g_scanEvtStatus = e != nullptr ? static_cast<uint8_t>(e->status) : 0xFF;
-  g_scanEvtNumber = e != nullptr ? e->number : 0;
-  g_scanEvtSeen = true;
-}
-
-// Registered once, on the first link scan (the default event loop exists
-// once WiFi.mode() has run). Failure only costs the log detail.
-void hookScanDoneEvent() {
-  static bool hooked = false;
-  if (hooked) return;
-  hooked = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, onScanDoneEvent, nullptr,
-                                               nullptr) == ESP_OK;
-  if (!hooked) LOG("[link] could not hook the scan-done event (log detail only)\n");
-}
 
 bool g_linkPortal = false;  // the radio asked for the portal (PORTAL OPEN)
 
@@ -1175,12 +1232,8 @@ void endLinkScan(const char* why, int16_t found, uint32_t now) {
   g_scanState = ok ? tsync::link::ScanState::Done : tsync::link::ScanState::Failed;
   g_linkScanning = false;
   const unsigned long took = static_cast<unsigned long>(now - g_scanStartMs);
-  char evt[64] = "no driver event";
-  if (g_scanEvtSeen) {
-    snprintf(evt, sizeof evt, "driver event at %lu ms, status %u, %u APs",
-             static_cast<unsigned long>(g_scanEvtMs - g_scanStartMs), static_cast<unsigned>(g_scanEvtStatus),
-             static_cast<unsigned>(g_scanEvtNumber));
-  }
+  char evt[64];
+  scanEventText(evt, sizeof evt, g_scanStartMs);
   if (ok) {
     LOG("[link] scan done after %lu ms (%s): %d access points, %u networks, Wi-Fi off\n", took, evt, found,
         static_cast<unsigned>(g_scanCount));
@@ -1263,6 +1316,7 @@ class EspLinkHost : public tsync::link::LinkHost {
     t.sec = static_cast<int64_t>(tv.tv_sec);
     t.usec = static_cast<uint32_t>(tv.tv_usec);
     t.lastSync = g_lastSyncUnix;
+    t.gaveUp = !g_sync.windowOpen();  // GAVEUP, NONETS (or DONE): no attempt runs or is due
   }
 
   tsync::link::ScanStart startScan() override {
@@ -1450,8 +1504,17 @@ void linkSend(size_t n) {
 }
 
 // Reads what has arrived and answers complete requests (bounded per call).
+// A poll that comes more than kStallMs after the previous one was held up
+// (a sync attempt's blocking scan: 3-7.3 s on the bench, round 2): the
+// handler is told before it reads what queued up meanwhile, so a paced
+// reply's next piece, a half-read line and the replay cache survive the
+// stall, and a client's re-sends queued behind one request get one answer.
+tsync::link::StallWatch g_linkStall;
+
 void linkPoll() {
   if (g_link == nullptr) return;
+  const uint32_t gap = g_linkStall.begin(millis());
+  if (gap > 0) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
   // After UAPPLY's OK nothing more is read: loop() restarts next.
   for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
@@ -1460,13 +1523,17 @@ void linkPoll() {
   g_link->idle();  // a half-received line (maybe a password) goes after 1 s of silence
 #if TSYNC_LINK_AUTO_NMEA
   // No valid request for the hold time: the pin goes back to NMEA once the
-  // last reply is out (the NMEA task moves it at its next period).
+  // last reply is out (the NMEA task moves it at its next period). The reply
+  // window goes back to 0 too: the next client to take the pin may be one
+  // that wants whole replies and never sends RXWIN (docs/lua-link.md §3.1).
   if (g_autoPin.holdExpired(millis())) {
     LinkSerial.flush();
     g_autoPin.wantNmea();
+    g_link->resetWindow();
   }
   logLinkPin();
 #endif
+  g_linkStall.end(millis());
 }
 
 bool updating() { return g_link != nullptr && g_link->updating(); }
@@ -1497,7 +1564,8 @@ enum class BootRequest : uint8_t { None, Portal, WipeThenPortal };
 
 // Returns what the user asked for at power-up:
 //   - BOOT pressed (held 100 ms) during the first TSYNC_BOOT_BUTTON_WINDOW_MS
-//     and released: the portal;
+//     and released: the portal (not waited for after a software reset: the
+//     firmware's own restarts, tsync::bootButtonWindow);
 //   - that press kept held until TSYNC_BOOT_WIPE_HOLD_MS after it began: wipe
 //     the portal password and networks, then the portal (recovery). The LED
 //     is on while held, so you can see the press counts;
@@ -1513,11 +1581,15 @@ enum class BootRequest : uint8_t { None, Portal, WipeThenPortal };
 BootRequest portalRequested(tsync::BootStore& store) {
   const tsync::PowerCycleTrigger trig(TSYNC_PORTAL_POWER_CYCLES);
   const esp_reset_reason_t why = esp_reset_reason();
-  const tsync::BootPlan plan = tsync::beginBoot(store, trig, tsync::resetKindFromEspReason(why));
+  const tsync::ResetKind kind = tsync::resetKindFromEspReason(why);
+  const tsync::BootPlan plan = tsync::beginBoot(store, trig, kind);
   const bool cycles = plan.openPortal;
+  // No window after the firmware's own restarts (UAPPLY, a rollback, the
+  // portal's end): 3 s sooner on the link (power_cycle_trigger.h).
+  const bool window = !cycles && tsync::bootButtonWindow(kind);
 
   tsync::BootGesture::Result gesture = tsync::BootGesture::Result::NoPress;
-  if (!cycles) {
+  if (window) {
     g_ledManual = true;
     pinMode(TSYNC_BOOT_BUTTON_PIN, INPUT_PULLUP);
     tsync::BootGesture g(millis(), TSYNC_BOOT_BUTTON_WINDOW_MS, 100, 50, TSYNC_BOOT_WIPE_HOLD_MS);
@@ -1541,7 +1613,7 @@ BootRequest portalRequested(tsync::BootStore& store) {
   const bool wipe = gesture == tsync::BootGesture::Result::Wipe;
   LOG("[boot] reset reason %d, quick power-ups: %u/%u, button: %s\n", static_cast<int>(why),
       cycles ? trig.threshold() : plan.countToStore, trig.threshold(),
-      wipe ? "held (reset)" : (button ? "pressed" : "no"));
+      wipe ? "held (reset)" : (button ? "pressed" : (window || cycles ? "no" : "not waited for (software reset)")));
   if (wipe) return BootRequest::WipeThenPortal;
   return (button || cycles) ? BootRequest::Portal : BootRequest::None;
 }
@@ -2155,6 +2227,7 @@ void setup() {
   if (req != BootRequest::None) runPortal();  // reboots once the portal has run
 
   loadNetworks();
+  hookScanDoneEvent();  // the default event loop exists now: the boot's sync scan is timed too
   if (g_prioCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
   g_sync.begin(g_prioCount > 0);
 }
@@ -2185,6 +2258,9 @@ void loop() {
   // and so it does during a firmware update (UBEGIN needs Wi-Fi off; no
   // window opens until the session ends).
   if (!g_linkScanning && !updating()) g_sync.step();
+  // An attempt that just ended applies a waiting list change now, before
+  // the next pass's linkPoll() could answer STATUS with DONE and pend = 1.
+  applyNetworks();
   radioGuard();
   kickUsbLog();
   // An update streams ~40 lines a second: answer them quickly.

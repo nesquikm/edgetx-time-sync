@@ -209,7 +209,7 @@ local function world(o)
     end
     local rep = answer(fr)
     local line_out = L.encode_frame(fr.id, rep)
-    send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN")
+    send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN" or #line_out <= 30) -- §3.1: <= 30 B whole
   end
   local sensors = o.sensors or { { type = 0, name = "Date", id = 0x5453, instance = 1, unit = 39 } }
   local files = { ["/RADIO/radio.yml"] = o.yml }

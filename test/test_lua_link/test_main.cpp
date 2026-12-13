@@ -502,7 +502,8 @@ static void test_vectors_exchanges() {
 // reply line (with its LF) to cmd that a client accepts. Each shape is a
 // list of field forms: i = integer, n = integer >= 0, f = flag, t = text,
 // a = any field, a range "R:lo:hi", or a literal word list "W:A|B|C". Only
-// utc, last and rssi are signed (§2); TIME's utc is >= 0.
+// utc, last and rssi are signed (§2); TIME's utc is >= 0, and with utc 0 its
+// age is 0 or 1.
 static bool fieldFits(const std::string& form, const std::string& v) {
   if (form == "i") {
     int32_t x = 0;
@@ -558,7 +559,9 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       {"UEND", {{}}},
       {"UAPPLY", {{}}},
       {"UABORT", {{}}},
-      {"TIME", {{"n", "R:0:9"}}},
+      // TIME: a usable utc with the hours since the sync, or utc 0 with 0
+      // (still trying) or 1 (gave up for this power-up)
+      {"TIME", {{"R:1:2147483647", "R:0:9"}, {"R:0:0", "R:0:1"}}},
       {"RXWIN", {{"R:0:0"}, {"R:16:200"}}},
   };
   if (line.empty() || line.back() != '\n') return false;
@@ -800,7 +803,7 @@ static std::string timeReply(Rig& rig, uint16_t id = 0x0070) {
 static void test_time_reads_the_clock_now() {
   Rig rig;
   rig.host.ownClock = true;
-  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000 - 3 * 3600 - 59};
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000 - 3 * 3600 - 59, false};
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 3").c_str(), timeReply(rig).c_str());
   // Read again for each request: never a cached value.
   rig.host.clock.sec = 1765000123;
@@ -812,7 +815,7 @@ static void test_time_reads_the_clock_now() {
   rig.host.clock.usec = 500000;
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000124 3").c_str(), timeReply(rig).c_str());
   // Age: whole hours since the last sync, at most 9.
-  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000, false};
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
   rig.host.clock.lastSync = 1765000000 - 3599;
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
@@ -834,16 +837,16 @@ static void test_time_reads_the_clock_now() {
 static void test_time_refresh() {
   Rig rig;
   rig.host.ownClock = true;
-  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000, false};
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 1765000000 0").c_str(), timeReply(rig, 0x0071).c_str());
   rig.host.clock.usec = 600000;
   size_t n = rig.h.refreshTime();
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 1765000001 0").c_str(), std::string(rig.h.reply(), n).c_str());
-  rig.host.clock = TimeNow{false, 0, 0, 0};  // the clock may even have become unusable meanwhile
+  rig.host.clock = TimeNow{false, 0, 0, 0, false};  // the clock may even have become unusable meanwhile
   n = rig.h.refreshTime();
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 0 0").c_str(), std::string(rig.h.reply(), n).c_str());
   // Not after anything else.
-  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000, false};
   rig.host.now += 1000;
   rig.send(withCrc("TS1 0072 HELLO"));
   TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
@@ -867,27 +870,60 @@ static void test_time_not_usable_is_zero() {
   Rig rig;
   rig.host.ownClock = true;
   const std::string zero = withCrc("TS1 0070 OK 0 0");
-  rig.host.clock = TimeNow{false, 1765000000, 0, 0};
+  rig.host.clock = TimeNow{false, 1765000000, 0, 0, false};
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{false, 1765000000, 0, 1764999000};  // not synced: whatever the rest says
+  rig.host.clock = TimeNow{false, 1765000000, 0, 1764999000, false};  // not synced: whatever the rest says
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 1704067199, 0, 1704067000};  // 2023-12-31 23:59:59
+  rig.host.clock = TimeNow{true, 1704067199, 0, 1704067000, false};  // 2023-12-31 23:59:59
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 1704067199, 500000, 1704067000};  // rounds up to 2024-01-01 00:00:00
+  rig.host.clock = TimeNow{true, 1704067199, 500000, 1704067000, false};  // rounds up to 2024-01-01 00:00:00
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1704067200 0").c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 0, 0, 0};
+  rig.host.clock = TimeNow{true, 0, 0, 0, false};
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, -5, 0, 0};
+  rig.host.clock = TimeNow{true, -5, 0, 0, false};
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 2147483647, 0, 2147483000};
+  rig.host.clock = TimeNow{true, 2147483647, 0, 2147483000, false};
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 2147483647 0").c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 2147483647, 500000, 2147483000};  // rounds past INT32_MAX
+  rig.host.clock = TimeNow{true, 2147483647, 500000, 2147483000, false};  // rounds past INT32_MAX
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
-  rig.host.clock = TimeNow{true, 2147483648LL, 0, 2147483000};
+  rig.host.clock = TimeNow{true, 2147483648LL, 0, 2147483000, false};
   TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
   // The skip minutes are NOT hidden: rtcAdjust skips them itself.
-  rig.host.clock = TimeNow{true, 1765065540, 0, 1765065000};  // 2025-12-06 23:59:00
+  rig.host.clock = TimeNow{true, 1765065540, 0, 1765065000, false};  // 2025-12-06 23:59:00
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765065540 0").c_str(), timeReply(rig).c_str());
+}
+
+// TIME with utc 0 says whether the ESP32 still tries (age 0: a window is
+// open, IDLE/CONNECT/NTP) or gave up for this power-up (age 1: GAVEUP,
+// NONETS, or DONE with a clock the radio may not use). With a usable clock
+// age is the hours since the sync, whatever the schedule does.
+static void test_time_zero_says_trying_or_gave_up() {
+  const struct {
+    SyncState s;
+    const char* age;
+  } kCases[] = {{SyncState::Idle, "0"},  {SyncState::Connecting, "0"}, {SyncState::WaitNtp, "0"},
+                {SyncState::GaveUp, "1"}, {SyncState::NoNetworks, "1"}, {SyncState::Done, "1"}};
+  for (const auto& c : kCases) {
+    Rig rig;  // the default TIME source: STATUS's data
+    rig.host.st.synced = false;
+    rig.host.st.utc = 0;
+    rig.host.st.last = 0;
+    rig.host.st.state = c.s;
+    TEST_ASSERT_EQUAL_STRING(withCrc(std::string("TS1 0070 OK 0 ") + c.age).c_str(), timeReply(rig).c_str());
+  }
+  Rig rig;
+  rig.host.ownClock = true;
+  rig.host.clock = TimeNow{false, 0, 0, 0, true};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 0 1").c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{false, 1765000000, 0, 0, false};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 0 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 1704067199, 0, 1704067000, true};  // synced, but a year the radio mustn't take
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 0 1").c_str(), timeReply(rig).c_str());
+  // A usable clock: the hours, not the flag.
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000 - 3 * 3600, true};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 3").c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000, true};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
 }
 
 // Every reply to TIME, OK or ER, is at most 30 bytes with its LF (a
@@ -899,7 +935,7 @@ static void test_time_worst_case_fits() {
       for (int64_t last : {0LL, 1LL, 1704067200LL, 2147483647LL}) {
         Rig rig;
         rig.host.ownClock = true;
-        rig.host.clock = TimeNow{true, sec, 0, last};
+        rig.host.clock = TimeNow{true, sec, 0, last, false};
         const std::string r = timeReply(rig, static_cast<uint16_t>(id));
         TEST_ASSERT_TRUE(replyFits("TIME", r));
         if (r.size() > longest) longest = r.size();
@@ -1047,11 +1083,16 @@ static void test_pieces_new_request_replaces() {
   TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0103 OK 1765000000 0").c_str(), rig.send(withCrc("TS1 0103 TIME")).c_str());
   TEST_ASSERT_FALSE(rig.h.piecePending());
   TEST_ASSERT_EQUAL_STRING("", rig.send("+16\n").c_str());
-  // A damaged line's ER CRC follows the window (22 bytes > 16).
+  // A damaged line's ER CRC (21 bytes) goes out whole: at most 30 bytes
+  // never are paced, whatever the window (§3.1 step 6). It replaces the
+  // pending reply all the same.
+  rig.send(withCrc("TS1 0102 STATUS"));
+  TEST_ASSERT_TRUE(rig.h.piecePending());
   const std::string crc = rig.send("TS1 0104 HELLO*0000\n");
-  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0104 ER CRC").substr(0, 16).c_str(), crc.c_str());
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0104 ER CRC").c_str(), crc.c_str());
   TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Damaged);
-  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0104 ER CRC").substr(16).c_str(), rig.send("+16\n").c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+  TEST_ASSERT_EQUAL_STRING("", rig.send("+16\n").c_str());
   // Noise doesn't touch the pending reply.
   rig.send(withCrc("TS1 0105 HELLO"));
   rig.send("garbage\n");
@@ -1084,19 +1125,243 @@ static void test_plus_lines_are_not_requests() {
                            plain.send(withCrc("TS1 0102 STATUS")).c_str());
 }
 
-// A changing request's repeat gets its cached reply, paced the same way.
+// A changing request's repeat gets its cached reply, the same way: every
+// changing command's reply is at most 30 bytes, so whole at any window.
 static void test_paced_repeat_of_a_changing_request() {
   Rig rig;
   rig.host.now += 1000;
   rig.send(withCrc("TS1 0100 RXWIN 16"));
   const std::string req = withCrc("TS1 0101 FORGET 1 686F6D65");
   const std::string first = rig.send(req);
-  const std::string rest = rig.send("+16\n");
-  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK").c_str(), (first + rest).c_str());
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK").c_str(), first.c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
   rig.host.now += 100;
   TEST_ASSERT_EQUAL_STRING(first.c_str(), rig.send(req).c_str());
-  TEST_ASSERT_EQUAL_STRING(rest.c_str(), rig.send("+16\n").c_str());
   TEST_ASSERT_EQUAL_UINT(2, rig.nets.list().size());  // forgotten once
+  // The longest changing replies: ADD's (OK UPDATED 4, ER UNAVAIL ...).
+  for (const char* r : {"TS1 FFFF OK UPDATED 4", "TS1 FFFF OK ADDED 4", "TS1 FFFF ER UNAVAIL", "TS1 FFFF ER NOSUCH",
+                        "TS1 FFFF ER PPWCHARS", "TS1 FFFF ER STORE", "TS1 FFFF ER FIXED", "TS1 FFFF ER PPWLEN",
+                        "TS1 FFFF OK STARTED", "TS1 FFFF OK RUNNING", "TS1 FFFF ER NONETS", "TS1 FFFF ER PORTAL",
+                        "TS1 FFFF ER UNKNOWN"}) {
+    TEST_ASSERT_TRUE_MESSAGE(withCrc(r).size() <= kWholeMax, r);
+  }
+}
+
+// At most kWholeMax (30) bytes: whole at any window; 31 and more: paced.
+static void test_short_replies_never_paced() {
+  for (int w : {16, 24, 29}) {
+    Rig rig;
+    rig.host.now += 1000;
+    rig.send(withCrc("TS1 0100 RXWIN " + std::to_string(w)));
+    // SYNC's OK STARTED (25 bytes) at w = 24: whole, nothing pending.
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK STARTED").c_str(), rig.send(withCrc("TS1 0101 SYNC")).c_str());
+    TEST_ASSERT_FALSE(rig.h.piecePending());
+    TEST_ASSERT_EQUAL_STRING("", rig.send("+" + std::to_string(w) + "\n").c_str());
+    // HELLO's reply is 32 bytes: paced.
+    const std::string hello = withCrc("TS1 0102 OK 1 1.0.0 XIAO 5");
+    TEST_ASSERT_EQUAL_UINT(32, hello.size());
+    TEST_ASSERT_EQUAL_STRING(hello.substr(0, w).c_str(), rig.send(withCrc("TS1 0102 HELLO")).c_str());
+    TEST_ASSERT_EQUAL_STRING(hello.substr(w).c_str(), rig.send("+" + std::to_string(w) + "\n").c_str());
+  }
+  // A 31-byte reply is paced, a 30-byte one isn't (DIAG's ER ARGS: 22; an
+  // ER with a detail: ER VERSION 1, 24; the boundary itself is TIME's).
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 16"));
+  rig.host.ownClock = true;
+  rig.host.clock = TimeNow{true, 2147483647, 0, 1, false};
+  TEST_ASSERT_EQUAL_UINT(kWholeMax, rig.send(withCrc("TS1 FFFF TIME")).size());
+}
+
+// ------------------------------------------------ stalls (docs/lua-link.md §5) --
+
+// A paced reply in flight when loop() stalls (the 30 s retry's scan, 7 s):
+// the client's one "+24", queued during the stall, still gets its piece once
+// the poll resumes (resumed() moves the 1 s on by the stall). Without it the
+// reply was gone (round 2, B3).
+static void test_stall_keeps_a_paced_reply() {
+  const std::string full = statusReply();
+  for (bool told : {true, false}) {
+    Rig rig;
+    rig.host.now += 1000;
+    rig.send(withCrc("TS1 0100 RXWIN 24"));
+    TEST_ASSERT_EQUAL_STRING(full.substr(0, 24).c_str(), rig.send(withCrc("TS1 0102 STATUS")).c_str());
+    rig.host.now += 20;  // the rest of this loop pass, then the scan
+    StallWatch w;
+    w.end(rig.host.now);
+    rig.host.now += 7000;
+    const std::string plus = "+24\n";
+    const uint32_t gap = w.begin(rig.host.now);
+    TEST_ASSERT_EQUAL_UINT32(7000, gap);
+    if (told) rig.h.resumed(gap, plus.size());
+    rig.host.now += 1;
+    const std::string got = rig.send(plus);
+    if (!told) {
+      TEST_ASSERT_EQUAL_STRING("", got.c_str());  // the old behaviour
+      continue;
+    }
+    TEST_ASSERT_EQUAL_STRING(full.substr(24, 24).c_str(), got.c_str());
+    // From here on the second counts as before.
+    rig.host.now += 999;
+    TEST_ASSERT_EQUAL_STRING(full.substr(48, 24).c_str(), rig.send("+48\n").c_str());
+    rig.host.now += 1000;
+    TEST_ASSERT_EQUAL_STRING("", rig.send("+72\n").c_str());
+  }
+}
+
+// SYNC at w = 24 (a monochrome tool) with a single "+24" and no re-send, the
+// attempt's scan stalling the loop 7 s: OK STARTED went out whole (25 bytes),
+// the "+24" gets nothing, and nothing else comes: the radio's 31-byte ring
+// holds the reply. The next request after the stall is answered as usual.
+static void test_stall_sync_at_w24_one_plus() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK STARTED").c_str(), rig.send(withCrc("TS1 0101 SYNC")).c_str());
+  StallWatch w;
+  w.end(rig.host.now);
+  rig.host.now += 7000;
+  const std::string q = "+24\n";
+  rig.h.resumed(w.begin(rig.host.now), q.size());
+  TEST_ASSERT_EQUAL_STRING("", rig.send(q).c_str());
+  w.end(rig.host.now);
+  rig.host.now += 50;
+  TEST_ASSERT_EQUAL_UINT32(0, w.begin(rig.host.now));  // a normal pass: no stall
+  const std::string st = rig.send(withCrc("TS1 0102 STATUS"));
+  TEST_ASSERT_EQUAL_UINT(24, st.size());
+}
+
+// A client that does re-send SYNC during the stall (3 tries): one OK RUNNING
+// for its copies, not one each (the burst would overflow a 31-byte ring).
+static void test_stall_resent_sync_answered_once() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  const std::string sync = withCrc("TS1 0101 SYNC");
+  rig.send(sync);
+  rig.host.now += 7000;
+  const std::string queued = "+24\n" + sync + sync;
+  rig.h.resumed(7000, queued.size());
+  std::vector<std::string> replies;
+  for (unsigned char c : queued) {
+    const size_t n = rig.h.feed(c);
+    if (n > 0) replies.push_back(std::string(rig.h.reply(), n));
+  }
+  TEST_ASSERT_EQUAL_UINT(1, replies.size());
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK RUNNING").c_str(), replies[0].c_str());
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+  // After the backlog, the same line is answered again (a new re-send).
+  rig.host.now += 1000;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK RUNNING").c_str(), rig.send(sync).c_str());
+  // Copies are only skipped right behind each other: A A B A gets A, B, A.
+  rig.host.now += 7000;
+  const std::string a = withCrc("TS1 0103 HELLO"), b = withCrc("TS1 0104 TIME");
+  const std::string q2 = a + a + b + a;
+  rig.h.resumed(7000, q2.size());
+  std::vector<std::string> r2;
+  for (unsigned char c : q2) {
+    const size_t n = rig.h.feed(c);
+    if (n > 0) r2.push_back(std::string(rig.h.reply(), n >= 9 ? 9 : n));
+  }
+  TEST_ASSERT_EQUAL_UINT(3, r2.size());
+  TEST_ASSERT_EQUAL_STRING("TS1 0103 ", r2[0].c_str());
+  TEST_ASSERT_EQUAL_STRING("TS1 0104 ", r2[1].c_str());
+  TEST_ASSERT_EQUAL_STRING("TS1 0103 ", r2[2].c_str());
+}
+
+// A request half read when the loop stalls: the rest, read after the stall,
+// completes it (the 1 s line gap counts only time the link could run).
+static void test_stall_splits_a_line() {
+  for (bool told : {true, false}) {
+    Rig rig;
+    rig.host.now += 1000;
+    const std::string line = withCrc("TS1 0102 STATUS");
+    const std::string head = line.substr(0, 9), tail = line.substr(9);
+    TEST_ASSERT_EQUAL_STRING("", rig.send(head).c_str());
+    rig.h.idle();
+    rig.host.now += 7000;
+    if (told) rig.h.resumed(7000, tail.size());
+    rig.h.idle();
+    const std::string got = rig.send(tail);
+    if (told) {
+      TEST_ASSERT_EQUAL_STRING(statusReply().substr(9).c_str(), got.substr(9).c_str());
+      TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+    } else {
+      TEST_ASSERT_EQUAL_STRING("", got.c_str());  // the old behaviour: the head was dropped, the tail is noise
+    }
+  }
+  // A line that really stopped (1 s of link time without a byte) still goes.
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send("TS1 0102 STA");
+  rig.host.now += 999 + 5000;  // 0.999 s of link time, then a stall of 5 s
+  rig.h.resumed(5000, 0);
+  rig.h.idle();
+  TEST_ASSERT_EQUAL_STRING("", rig.send("").c_str());
+  rig.host.now += 1;
+  rig.h.idle();
+  TEST_ASSERT_EQUAL_STRING("", rig.send("TUS*0000\n").c_str());
+}
+
+// ADD to an empty list (it starts a sync, whose scan stalls the loop 7 s),
+// its reply lost, re-sent twice during the stall: answered once, with the
+// cached OK ADDED 0 (not executed again: not SAME), the list written once.
+static void test_stall_add_to_empty_list_resent() {
+  Rig rig;
+  TEST_ASSERT_TRUE(rig.nets.wipe() == NetResult::Ok);
+  TEST_ASSERT_EQUAL_UINT(0, rig.nets.list().size());
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  const std::string add = withCrc("TS1 0101 ADD 6C6162 -");
+  const std::string first = rig.send(add);
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK ADDED 0").c_str(), first.c_str());  // 27 bytes, whole
+  const int changes = rig.host.listChanges;
+  rig.host.now += 7000;
+  const std::string queued = add + add;
+  rig.h.resumed(7000, queued.size());
+  std::vector<std::string> replies;
+  for (unsigned char c : queued) {
+    const size_t n = rig.h.feed(c);
+    if (n > 0) replies.push_back(std::string(rig.h.reply(), n));
+  }
+  TEST_ASSERT_EQUAL_UINT(1, replies.size());
+  TEST_ASSERT_EQUAL_STRING(first.c_str(), replies[0].c_str());
+  TEST_ASSERT_EQUAL_INT(changes, rig.host.listChanges);
+  TEST_ASSERT_EQUAL_UINT(1, rig.nets.list().size());
+  // Without resumed() the replay window (5 s) was used up by the stall: the
+  // copy ran again and said SAME.
+  Rig old;
+  TEST_ASSERT_TRUE(old.nets.wipe() == NetResult::Ok);
+  old.host.now += 1000;
+  old.send(add);
+  old.host.now += 7000;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK SAME 0").c_str(), old.send(add).c_str());
+}
+
+// StallWatch: the first poll is never a stall; > kStallMs since the end of
+// the previous poll is; wrap-safe.
+static void test_stall_watch() {
+  StallWatch w;
+  TEST_ASSERT_EQUAL_UINT32(0, w.begin(123456));
+  w.end(1000);
+  TEST_ASSERT_EQUAL_UINT32(0, w.begin(1000 + kStallMs));
+  TEST_ASSERT_EQUAL_UINT32(kStallMs + 1, w.begin(1000 + kStallMs + 1));
+  w.end(0xFFFFFF00u);
+  TEST_ASSERT_EQUAL_UINT32(0x100u + 7000, w.begin(7000));
+}
+
+// The pin went back to NMEA: window 0 again, nothing pending.
+static void test_reset_window() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  rig.send(withCrc("TS1 0102 STATUS"));
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+  rig.h.resetWindow();
+  TEST_ASSERT_EQUAL_UINT8(0, rig.h.window());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+  TEST_ASSERT_EQUAL_STRING("", rig.send("+24\n").c_str());
+  TEST_ASSERT_EQUAL_STRING(statusReply().c_str(), rig.send(withCrc("TS1 0102 STATUS")).c_str());
 }
 
 static void test_line_kinds() {
@@ -2679,6 +2944,7 @@ int main(int, char**) {
   RUN_TEST(test_time_refresh);
   RUN_TEST(test_time_not_usable_is_zero);
   RUN_TEST(test_time_worst_case_fits);
+  RUN_TEST(test_time_zero_says_trying_or_gave_up);
   RUN_TEST(test_time_rules);
   RUN_TEST(test_rxwin_values);
   RUN_TEST(test_pieces_idempotent_any_offset);
@@ -2687,6 +2953,14 @@ int main(int, char**) {
   RUN_TEST(test_pieces_new_request_replaces);
   RUN_TEST(test_plus_lines_are_not_requests);
   RUN_TEST(test_paced_repeat_of_a_changing_request);
+  RUN_TEST(test_short_replies_never_paced);
+  RUN_TEST(test_stall_keeps_a_paced_reply);
+  RUN_TEST(test_stall_sync_at_w24_one_plus);
+  RUN_TEST(test_stall_resent_sync_answered_once);
+  RUN_TEST(test_stall_splits_a_line);
+  RUN_TEST(test_stall_add_to_empty_list_resent);
+  RUN_TEST(test_stall_watch);
+  RUN_TEST(test_reset_window);
   RUN_TEST(test_line_kinds);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);

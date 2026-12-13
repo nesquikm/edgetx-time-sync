@@ -190,7 +190,12 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
    monochrome tool uses 24. The window is ESP32 RAM: a restart (power, portal, `UAPPLY`) forgets it. A client sends
    `RXWIN` **first, before `HELLO`**, and again **after any timeout**, before re-sending (the ESP32 may have
    restarted). Firmware without pacing answers `ER UNKNOWN` (25 bytes: it fits a 32-byte ring), so the client can
-   say "update the ESP32".
+   say "update the ESP32". The window also goes back to **0 when the link's TX pin returns to NMEA** (auto mode,
+   §1.1: 90 s without a valid request), so a window an earlier client left can't outlive its session by much.
+   A client that wants **whole replies** sends **`RXWIN 0`** first too (another client may have left a window
+   set within the last 90 s); it ignores `ER UNKNOWN` (no pacing at all there) and `ER PORTAL`. `tools/lua_link.py`
+   without `--rxwin` does so, and sends it again before a re-send whose timeout ended in a reply's first piece
+   without its LF.
 2. With a window set, a reply of **at most w bytes** goes out whole, and a longer one goes out as its **first w
    bytes at once**. The rest stays **pending**: a line **`+<offset>\n`** (offset decimal, no leading zeros, below
    the reply's length) gets bytes `[offset, offset + w)` of it, or fewer at its end. A `+` line is **idempotent**:
@@ -198,13 +203,20 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
    or any other form gets no reply.
 3. Joined, the pieces are **byte for byte the reply without pacing** (same id, CRC and LF): the client's line
    parser and every rule of §2–3 stay as they are; reassembly is concatenation up to the LF.
-4. A pending reply is kept until **1 s passes without a `+` line** (each `+` restarts the second) or the next
-   request replaces it; after that a `+` gets nothing, and the client's normal timeout and re-send (same id, so the
-   replay cache of step 8 holds) recover.
+4. A pending reply is kept until **1 s passes without a `+` line** (each `+` that gets a piece restarts the
+   second) or the next request replaces it; after that a `+` gets nothing, and the client's normal timeout and
+   re-send (same id, so the replay cache of step 8 holds) recover. The second counts only time the ESP32 could
+   answer: when its loop was held up (a sync attempt's scan, up to ~7 s; §5), that hold-up is added to the
+   pending reply's second, to the replay cache's 5 s and to the 1 s a partial line may wait for its end.
 5. `+` lines are **exempt from the rate limit** (a 200-byte reply needs 8 more pieces at w = 24) and never count
    as requests (§1.1).
-6. **Exempt from pacing:** the replies to `TIME` and `RXWIN` (≤ 30 bytes), `OK` or `ER`, always go out whole. Every
-   other reply follows the window, `ER` replies to damaged lines included.
+6. **Exempt from pacing:** every reply of **at most 30 bytes** (LF included) goes out whole, whatever the window:
+   it fits a 31-byte ring. That covers the replies to `TIME` and `RXWIN` (always ≤ 30 bytes, `OK` or `ER`), and
+   also every reply to a changing command (`OK STARTED`, `OK ADDED 0`, ...) and most `ER` replies, damaged lines'
+   included. Only longer replies follow the window. A client must take a whole reply after one request (this was
+   always allowed: a reply of at most w bytes came whole); a `+` line that follows gets nothing. Firmware before
+   2026-12 paced these too: a client that sends `+` after a short piece gets no reply and goes on as with any
+   unanswered `+`, which the radio tools and `tools/lua_link.py` already did (they read to the LF).
 
 A client reads a piece, and when no LF has come yet, sends `+<bytes so far>`; with w = 24 a 90-byte `STATUS` takes
 4 pieces (~200 ms at one piece per 50 ms tick). The `pace` records of the vectors give replies with their pieces.
@@ -285,13 +297,15 @@ it gets `ER PORTAL` like everything else).
 | Field | Meaning |
 |---|---|
 | `utc` | the ESP32's UTC time, Unix seconds, **read from its clock as the reply goes out**, rounded to the nearest second; **`0` when it has none the radio may use**: no NTP sync since power-up, or a year outside 2024–2099 (the range in which the NMEA stream calls its time valid), or past 2038-01-19 (the 32-bit field) |
-| `age` | whole hours since the last NTP sync, **0–9** (9 = nine or more) |
+| `age` | with `utc` ≠ 0: whole hours since the last NTP sync, **0–9** (9 = nine or more). With `utc` = 0: **`0` = the ESP32 is still trying** (a sync window is open: an attempt runs or is due, `STATUS` `IDLE`, `CONNECT` or `NTP`), **`1` = it gave up for this power-up** (`GAVEUP`, `NONETS`, or `DONE` with a time the radio may not use). Gave up ends with `SYNC` (§4), a change to the network list that leaves a network on it (`ADD`, `FORGET`, `UP`, `DOWN`; see `ADD`), or a restart (the portal ends in one). |
 
 The whole reply is at most **30 bytes** (`TS1 FFFF OK 2147483647 9*XXXX` and its LF), so it fits a monochrome
 radio's 31-byte ring without pacing, and it is never paced (§3.1). `TIME` needs no `RXWIN` first.
 
 **The radio's rule:** push the time into the radio's clock **only when `utc` ≠ 0**. With `utc` = 0 (the ESP32 is
-not synced) the radio leaves its clock alone: never a stale or unsynced time. Otherwise it treats `utc` as it
+not synced) the radio leaves its clock alone: never a stale or unsynced time. It asks again in ~20 s while `age`
+is 0 (still trying), and only at its hourly check when `age` is 1 (gave up). A decoder rejects `utc` = 0 with
+`age` 2–9 as malformed. Otherwise it treats `utc` as it
 would a GPS time (EdgeTX's `rtcAdjust` keeps the clock unless it is more than 20 s off, so the read's latency of
 up to ~0.1 s does not matter). `age` is for display; the ESP32's clock drifts a few seconds a day, far inside
 that threshold. A background script asks every ~65 s until the radio's clock is right, then hourly (§6.3), drains the receive buffer first, and reads the reply within
@@ -324,7 +338,8 @@ The list the ESP32 tries, top first: the `secrets.h` networks (file order), then
 ### `SCAN`, `SCANR <i>`: what the ESP32 can hear
 
 `SCAN` starts a Wi-Fi scan (Wi-Fi on at the capped transmit power; the sync attempt's scan, the same scan made
-blocking, takes ~4 s on the bench with 31–42 networks in range; the firmware ends a link scan after **10 s** at most)
+blocking, took 3.0–7.3 s on the bench with 31–42 networks in range, round 2, 2026-12-13; link scans 6.2–7.2 s; the
+firmware ends a link scan after **12 s** at most)
 → `OK RUN`, also when one already runs. The `OK` comes once Wi-Fi has started, up to ~1 s after the request (a
 client's re-send then also gets `OK RUN`); the scan itself runs in the background, so `SCANR` is answered meanwhile.
 `ER BUSY` while a sync is due or running (`state` `IDLE`, `CONNECT` or `NTP`).
@@ -334,12 +349,14 @@ client's re-send then also gets `OK RUN`); the scan itself runs in the backgroun
 - `OK <n> <i> <rssi> <open> <ssid>` for entry `i < n`: unique SSIDs (the strongest access point of each), strongest
   first, at most 16, hidden networks left out;
 - `OK <n>` for `i ≥ n`;
-- `ER NOSCAN` before any scan, `ER SCAN` if it failed (no result within the 10 s, the TX power cap broke, or the
+- `ER NOSCAN` before any scan, `ER SCAN` if it failed (no result within the 12 s, the TX power cap broke, or the
   Wi-Fi driver dropped it). The USB log says which, and how long it took (`[link] scan done after N ms ...` /
-  `[link] scan failed after N ms: <why> ...`, with the driver's own scan-done time when it came).
+  `[link] scan failed after N ms: <why> ...`, with the driver's own scan-done time when it came). Every sync
+  attempt's scan logs its time too (`[wifi] scan: ... N ms (...)`).
 - Firmware before this change reported every scan that took over 6 s as failed (the Arduino core's own async-scan
   timeout, 300 ms × 20): on the bench that was every link scan, at 6.1 s (round 1, 2026-12-13). It now waits for the
-  core's scan-done mark, up to its own 10 s.
+  core's scan-done mark, up to its own 10 s; since round 3 up to 12 s (the slowest measured link scan took 7.2 s,
+  and the core's own blocking scan waits 10 s).
 
 ### `ADD <ssid> <pass>`: add or update a portal-list network
 
@@ -353,8 +370,10 @@ slot and gets the new password; a new one goes to the bottom.
 
 When the list changes (`ADD`, `FORGET`, …), the firmware applies it once no sync attempt or scan is running (until
 then `STATUS` shows `pend` = 1). If it knew no network before (state `NONETS`), the first network added starts a
-sync window at once, as `SYNC` would; during a scan this happens as soon as the scan is over. If the change leaves
-no network at all, the schedule parks in `NONETS`: no sync and no radio until a network is added again.
+sync window at once, as `SYNC` would; during a scan this happens as soon as the scan is over. The same goes for any
+list change after the schedule gave up (state `GAVEUP`): a new or changed network gets a fresh window (before
+2026-12-13 only `SYNC` or a restart reopened it). If the change leaves no network at all, the schedule parks in
+`NONETS`: no sync and no radio until a network is added again.
 
 The password is **write-only**: never echoed, logged or listed. The host client `tools/lua_link.py` reads it
 with `getpass` (or one line from stdin), never from the command line: its `raw` command refuses `ADD`/`PPWSET`
@@ -385,7 +404,7 @@ that predates it answers `ER UNKNOWN`.
 
 | Field | Value |
 |---|---|
-| `win` | sync windows opened since power-up (power-up, `SYNC`, the periodic re-sync, the first network added); `0`: none yet |
+| `win` | sync windows opened since power-up (power-up, `SYNC`, the periodic re-sync, the first network added, a list change after `GAVEUP`); `0`: none yet |
 | `res` | the newest window: `-` (none yet), `RUN` (open: an attempt runs or is due), `OK` (NTP set the clock in it), `FAIL` (it ended without a sync; also when the schedule parked because the last network was forgotten) |
 | `att`, `max` | attempts started in the newest window, and the most a window makes (`TSYNC_MAX_ATTEMPTS`). A window that synced keeps the attempt that did it |
 | `cand`, `ncand` | the network being joined (or last joined) in the current attempt, counted from 1, and how many known networks its scan heard (at or above `TSYNC_WIFI_MIN_RSSI`); both `0` before the scan's result and when it heard none |
@@ -460,7 +479,11 @@ replay cache.
 - **Silent during the portal**: requests get `ER PORTAL` and nothing else happens. The portal ends in a restart.
 - **The boot.** UART0 is started early in `setup()`, so its TX pin idles high from then on; replies only start once
   `loop()` runs. Before that the ESP32's ROM prints its boot banner on **GPIO21** (the NMEA line, as before), not on
-  the link's TX. In auto mode (§1.1) the link's TX pin carries the NMEA stream from the end of `setup()` on. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
+  the link's TX. In auto mode (§1.1) the link's TX pin carries the NMEA stream from early in `setup()` on (the NMEA
+task starts before the BOOT-button window: ~0.3–0.5 s after power-up, est. from the code; it does not wait for the
+end of `setup()`). The BOOT-button window (3 s, [wifi-setup.md](wifi-setup.md)) is skipped after a **software**
+restart (`UAPPLY`, the portal's end), which nobody can time a button press to; power-up, the RESET button, a
+USB port-open reset, a crash or a brownout still wait for it, and the quick-power-ups gesture is unchanged. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
   (no `TS` frame, no valid CRC).
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
   when you ask for it from the radio. Don't run them in flight.
@@ -468,14 +491,17 @@ replay cache.
 ### When the ESP32 can't answer
 
 The link is answered from `loop()`, so whatever blocks `loop()` delays every reply. A request that arrives meanwhile
-isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in order, when `loop()` runs again (so
-a client that re-sent gets several late replies at once, one per line it sent). Measured on the bench (round 1,
-2026-12-13, XIAO ESP32-C3, 31–42 networks in range) where marked, else from the code:
+isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in order, when `loop()` runs again. A
+client that re-sent the same line during the hold-up gets one reply for the copies that queued back to back (the
+firmware skips a request identical to the one it just answered from the same backlog), and one reply per different
+line. Before 2026-12-13 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
+(round 2). Measured on the bench (rounds 1 and 2, 2026-12-13, XIAO ESP32-C3, 31–42 networks in range) where
+marked, else from the code:
 
 | When | Silent for | Why |
 |---|---|---|
-| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`); and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **~4 s** measured (3.96–4.07 s after `SYNC`); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
-| After a restart (power-up, `UAPPLY`, the portal's end, a crash) | the boot (not measured; < 1 s est.), then a sync attempt's start as above if a network is known | `setup()` runs before `loop()` |
+| **A sync attempt starts**: right after `SYNC`; after power-up and every restart; after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **2.9–4.4 s** measured after `SYNC` (round 2; 3.96–4.07 s in round 1); up to **~7.3 s** when the scan is slow (the boot's blocking scan took 6.7–7.3 s on 4 of 7 boots, 3.0 s on the other 3; the link measured 7.05 s at one boot); at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (the Arduino core waits ≤ 10 s for it), the join's start |
+| After a restart | the boot: **~3.4 s** measured to the first reply after a USB port-open reset (3.39 s, round 2), **3.6 s** after `UAPPLY` (round 2, when it still waited for the BOOT button); after a software restart (`UAPPLY`, the portal's end) now **~0.6 s** (est.: the 3 s button window is skipped). Then a sync attempt's start as above if a network is known | `setup()` runs before `loop()`; at power-up it waits 3 s for the BOOT button |
 | `SCAN`'s own reply | ≤ ~1 s | Wi-Fi start before the scan; the scan itself runs in the background |
 | A join moving to the next candidate | ≤ 0.3 s | it waits for the previous join's disconnect |
 | A changing command (`ADD` …) | ≤ 120 ms + the flash write (a few ms; 19–31 ms measured with a sector erase) | it waits for an NMEA pair first (§5, *Flash writes*) |
@@ -493,8 +519,10 @@ What a client does:
   then hit the repeat cache, §3 step 8): read the list again before sending it again. A repeat is harmless anyway:
   `ADD` says `SAME`, and `FORGET`/`UP`/`DOWN` carry slot and SSID, so a stale one gets `ER NOSUCH`.
 - **Ignore late replies** to earlier ids (§3: a reply whose id isn't the request's is not its answer), and lines
-  that don't parse: after a silence, the late replies of up to 3 tries can arrive back to back, more than a
-  monochrome radio's 32-byte ring holds, and its next reply may arrive damaged (a re-send follows).
+  that don't parse: after a silence, late replies to different lines can arrive back to back, more than a
+  monochrome radio's 32-byte ring holds, and its next reply may arrive damaged (a re-send follows). A monochrome
+  client waiting for a paced reply sends one `+` line and doesn't re-send during the silence: the pending reply
+  survives the hold-up (§3.1 step 4).
 - `tools/lua_link.py` does this in `sync`, `scan`, `test` and `update`; its one-shot commands (`hello`, `status`, …)
   give up after the 3 tries with a hint to try again. 🟡 The radio tool only partly: its *Test* page waits 15 s, but
   the Status page shows *No answer* (and opens *What to check* once) at the first request that gets no reply after 3
@@ -620,7 +648,8 @@ re-send), accepting the auto mode's LF LF and noise in front of it, checks the C
 more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
 is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
 subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It sends nothing in the minutes EdgeTX
-skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0: asks again in 20 s. `ER`: 65 s. No answer: it
+skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0 with `age` 0 (the ESP32 still tries): asks again in 20 s; with `age` 1 (it gave up for this
+power-up, §4): in an hour. `ER`: 65 s. No answer: it
 backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits.
 **Confirmed:** right after each push it takes `d` = `getRtcTime()` (the radio's local clock, whole seconds) −
 (`utc` + the seconds since the request); the clock is right when −50420 ≤ `d` ≤ 50420 and (`d` + 20) mod 900 ≤ 40 (a time

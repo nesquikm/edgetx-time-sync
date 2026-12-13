@@ -165,6 +165,7 @@ void LinkHost::timeNow(TimeNow& t) {
   t.sec = s.utc;
   t.usec = 0;
   t.lastSync = s.last;
+  t.gaveUp = s.state == SyncState::Done || s.state == SyncState::GaveUp || s.state == SyncState::NoNetworks;
 }
 
 Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn, size_t builtInCount,
@@ -192,6 +193,11 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       window_(0),
       pendLen_(0),
       pendMs_(0),
+      backlog_(0),
+      lineQueued_(false),
+      dupValid_(false),
+      dupId_(0),
+      dupCrc_(0),
       timeOk_(false),
       timeId_(0) {
   cacheReply_[0] = 0;
@@ -206,11 +212,26 @@ void Handler::idle() {
   update_.tick(now);
 }
 
+void Handler::resumed(uint32_t gapMs, size_t queued) {
+  // Each of these stamps was taken before the stall (during an earlier
+  // poll), so moving it on by the gap never puts it after now.
+  lastByteMs_ += gapMs;
+  if (pendLen_ > 0) pendMs_ += gapMs;
+  if (cached_) cacheMs_ += gapMs;
+  backlog_ = queued;
+  dupValid_ = false;
+}
+
 size_t Handler::feed(uint8_t byte) {
   idle();  // a stale partial line doesn't get this byte glued on
   lastByteMs_ = host_.nowMs();
+  const bool queued = backlog_ > 0;
+  if (queued) --backlog_;
   if (!reader_.push(byte)) return 0;
+  lineQueued_ = queued;
   const size_t n = handleLine(reader_.line(), reader_.length());
+  lineQueued_ = false;
+  if (backlog_ == 0) dupValid_ = false;
   reader_.wipe();  // the reply is built: the line (maybe a password) can go
   return n;
 }
@@ -292,7 +313,7 @@ size_t Handler::handleLine(const char* line, size_t len) {
 
 size_t Handler::pace(size_t n, bool exempt) {
   pendLen_ = 0;  // a new reply replaces any older one
-  if (window_ == 0 || exempt || n <= window_) return n;
+  if (window_ == 0 || exempt || n <= window_ || n <= kWholeMax) return n;
   memcpy(pend_, reply_, n);
   pend_[n] = 0;
   pendLen_ = n;
@@ -342,6 +363,14 @@ size_t Handler::answer(const char* line, size_t len, bool* exempt) {
   // line noise lock the radio out.
   // A firmware update streams ~40 UDATA a second: they neither count nor
   // get ER RATE.
+  // A re-send that queued up during a stall behind its first copy: that
+  // copy's reply (just sent) answers it. No reply, nothing counted or done.
+  if (lineQueued_ && dupValid_ && f.id == dupId_ && f.crc == dupCrc_) return 0;
+  if (lineQueued_) {
+    dupValid_ = true;
+    dupId_ = f.id;
+    dupCrc_ = f.crc;
+  }
   const uint32_t now = host_.nowMs();
   const Cmd c = command(f);
   *exempt = c == Cmd::Time || c == Cmd::RxWin;
@@ -493,7 +522,9 @@ size_t Handler::run(Cmd c, const Frame& f) {
 
 // TIME: the clock as it is now, rounded to the nearest second, or 0 when the
 // radio must not take it (no NTP sync since power-up, or a year outside what
-// the NMEA stream would call valid). Age: whole hours since the last sync.
+// the NMEA stream would call valid). Age: whole hours since the last sync;
+// with utc 0, whether the ESP32 still tries (0) or has given up for this
+// power-up (1).
 size_t Handler::doTime(const Frame& f) {
   if (f.fields != 0) return error(f.id, "ARGS");
   TimeNow t;
@@ -507,6 +538,7 @@ size_t Handler::doTime(const Frame& f) {
     if (age > kTimeAgeMaxH) age = kTimeAgeMaxH;
   }
   out_.begin(f.id, "OK");
+  if (!usable) age = t.gaveUp ? 1 : 0;
   out_.integer(usable ? static_cast<int32_t>(utc) : 0);
   out_.integer(static_cast<int32_t>(age));
   const size_t n = finish(f.id);

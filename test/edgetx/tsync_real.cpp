@@ -73,8 +73,9 @@ static void show(const char* tag)
          std::string(tx).erase(tx.find_last_not_of('\n') + 1).c_str());
 }
 
-// The radio's last TIME request -> its reply (prefix: what the ESP32 sends first, e.g. auto mode's LF LF)
-static bool answerTime(uint32_t utc, const char* prefix = "")
+// The radio's last TIME request -> its reply (prefix: what the ESP32 sends first, e.g. auto mode's LF LF;
+// age: the reply's age field; with utc 0: 0 = still trying, 1 = gave up for this power-up)
+static bool answerTime(uint32_t utc, const char* prefix = "", int age = 0)
 {
   size_t p = tx.rfind("TS1 ");
   if (p == std::string::npos || tx.size() < p + 18) return false;
@@ -83,7 +84,7 @@ static bool answerTime(uint32_t utc, const char* prefix = "")
   std::string want = "TS1 " + id + " TIME";
   char c[8]; snprintf(c, sizeof c, "*%04X", crc16(want));
   if (req != want + c) { printf("  bad request: %s\n", req.c_str()); return false; }
-  std::string body = "TS1 " + id + " OK " + std::to_string(utc) + " 0";
+  std::string body = "TS1 " + id + " OK " + std::to_string(utc) + " " + std::to_string(age);
   snprintf(c, sizeof c, "*%04X", crc16(body));
   rx += std::string(prefix) + body + c + "\n";
   printf("  ESP32 <- %s\n  ESP32 -> %s%s\n", req.c_str(), body.c_str(), c);
@@ -289,6 +290,32 @@ TEST(TsyncReal, NoTimeNoChange)
   at(5021);   // asks again after 20 s
   cycles(3);
   show("20 s later");
+  EXPECT_NE(tx.find(" TIME*"), std::string::npos);
+}
+
+TEST(TsyncReal, NoTimeGaveUpWaitsAnHour)
+{
+  // utc 0 with age 1: the ESP32 gave up for this power-up (docs/lua-link.md section 4), so the script
+  // doesn't ask every 20 s but at the hourly check. Far from the other tests' times (it pushes nothing,
+  // but rtcAdjust's once-a-minute window is a static that outlives a test).
+  setup(2);
+  g_rtcTime = mk(2020, 1, 1, 12, 0, 0);
+  at(70000);
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+  cycles(10);
+  ASSERT_TRUE(answerTime(0, "", 1));
+  at(70001);
+  cycles(3);
+  show("utc 0, gave up");
+  EXPECT_EQ(g_rtcTime, mk(2020, 1, 1, 12, 0, 0)) << "utc 0 must never set the clock";
+  for (uint32_t t : {70021u, 70066u, 70600u, 73500u}) {
+    at(t);
+    cycles(3);
+    EXPECT_EQ(tx.find(" TIME*"), std::string::npos) << "asked again at " << t << " s, within the hour";
+  }
+  at(73602);   // an hour after the reply
+  cycles(3);
+  show("an hour later");
   EXPECT_NE(tx.find(" TIME*"), std::string::npos);
 }
 

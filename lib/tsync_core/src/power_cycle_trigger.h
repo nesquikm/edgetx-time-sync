@@ -52,6 +52,16 @@ inline ResetKind resetKindFromEspReason(int why) {
 // sequence.
 inline bool countsAsPowerUp(ResetKind k) { return k == ResetKind::PowerOn || k == ResetKind::Brownout; }
 
+// Whether this boot waits for the BOOT button (the 3 s window, boot_gesture.h).
+// Every boot does but a software reset: the firmware's own restarts (UAPPLY,
+// a rollback, the portal's end), where nobody stands at the board with a
+// finger on BOOT, and the 3 s would only delay the first link reply. A
+// software reset never counts as a power-up either, so the gestures (BOOT
+// after a power-up or a RESET press, which the C3 reports as power-on; three
+// quick power-ups) are unchanged. Crashes, watchdogs, brownouts and the USB
+// port's reset (reported as "unknown" on the C3) keep the window.
+inline bool bootButtonWindow(ResetKind k) { return k != ResetKind::Software; }
+
 struct BootPlan {
   uint8_t countToStore;  // store this at once, before the quick window starts
   bool openPortal;       // the power-cycle gesture is complete

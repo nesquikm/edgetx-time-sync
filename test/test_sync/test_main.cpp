@@ -883,6 +883,33 @@ static void test_networks_changed_other_cases() {
   TEST_ASSERT_TRUE(m3.windowOpen());
 }
 
+// Gave up (no sync in the window), then the list changes: the window gave up
+// on another list, so a fresh one opens at once (round 3, owner decision
+// 2026-12-13: a network change ends "gave up", like SYNC and a restart).
+static void test_list_change_after_gave_up_opens_a_window() {
+  FakeHal h;  // never connects
+  SyncMachine m(h, kDefaults);
+  m.begin(true);
+  run(m, h, 200000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_FALSE(m.windowOpen());
+  const int scans = h.joins;
+  const uint32_t windows = m.windows();
+  m.networksChanged(true);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Idle);
+  TEST_ASSERT_TRUE(m.windowOpen());
+  TEST_ASSERT_EQUAL_UINT32(windows + 1, m.windows());
+  TEST_ASSERT_EQUAL(0, m.attempts());
+  m.step();
+  TEST_ASSERT_EQUAL(scans + 1, h.joins);
+  // Gave up again, then the last network goes: parked, no window.
+  run(m, h, 200000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  m.networksChanged(false);
+  TEST_ASSERT_TRUE(m.state() == SyncState::NoNetworks);
+  TEST_ASSERT_FALSE(m.windowOpen());
+}
+
 // ---------------------------------------------------------------- JoinWatch
 
 static const uint8_t kApA[6] = {1, 2, 3, 4, 5, 6};
@@ -1038,6 +1065,7 @@ int main(int, char**) {
   RUN_TEST(test_request_sync_window_hard_limit_and_resync);
   RUN_TEST(test_emptied_list_parks_the_machine);
   RUN_TEST(test_networks_changed_other_cases);
+  RUN_TEST(test_list_change_after_gave_up_opens_a_window);
   RUN_TEST(test_watch_core_retry_and_own_leave_ignored);
   RUN_TEST(test_watch_only_the_joined_access_point);
   RUN_TEST(test_watch_unpinned_counts_any);

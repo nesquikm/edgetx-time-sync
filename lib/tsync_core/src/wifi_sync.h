@@ -98,8 +98,9 @@ class SyncMachine {
   // The network list changed (call only while no attempt runs, as its
   // networks are fixed for its duration). None left: parked in NoNetworks
   // (no window, no periodic re-sync, so the radio stays off). Networks again
-  // after NoNetworks: a fresh window opens now, as in requestSync(). Any
-  // other case: nothing changes.
+  // after NoNetworks, or any change that leaves networks after GaveUp (the
+  // list the window gave up on is not the list now): a fresh window opens
+  // now, as in requestSync(). Any other case: nothing changes.
   void networksChanged(bool haveNetworks);
 
   SyncState state() const { return state_; }
