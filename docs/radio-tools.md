@@ -50,7 +50,10 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   one connector the port is in LUA mode while the tool runs, so the correction comes after you switch it back to GPS.
 - **No answer**: a request that goes unanswered is "busy", not "gone", for 15 s (spec
   [§5](lua-link.md#when-the-esp32-cant-answer): a sync attempt's start, the boot): the tool says *No reply yet* and
-  asks again; only after **15 s without any reply** does it say *No answer from the ESP32* and show the hints.
+  asks again; only after **15 s without any reply** does it say *No answer from the ESP32* and show the hints. The
+  15 s count from the first request that went unanswered, not from the last reply (time spent on a page that asks
+  nothing isn't silence). A change (*Up*, *Down*, *Forget*, *Save* ...) is not sent twice: within those 15 s it says
+  *No reply yet: the ESP32 is busy ... and may still do it*; check the list before trying again.
 - **What to check**: a short checklist for when the ESP32 doesn't answer (it opens by itself the first time HELLO
   gets no reply for 15 s): the
   port modes, *Port power*, the wiring, an NMEA (not CRSF/NOLINK) build, the bench test. With a port in GPS mode and
@@ -138,7 +141,9 @@ The monochrome tool asks for them: `RXWIN 24` before its first request and again
 but no reply (the ESP32 may have restarted meanwhile and send whole replies again), then it puts each longer reply
 together from 24-byte pieces with `+<offset>` ([lua-link.md §3.1](lua-link.md)), asking once for each piece. A
 silence is a hold-up, not a lost line: it sends the request once more (never `SYNC`), no second `+` for the same
-piece, and says *No answer* only after 15 s without any reply. It empties the port before each request. A firmware without `RXWIN` answers
+piece, and says *No answer* only after 15 s without any reply (a piece still missing 12 s after its `+` won't come:
+then `RXWIN 24` and the request again). After 80 s without a request it sends `RXWIN 24` again first (the ESP32
+resets the window when its pin goes back to NMEA after 90 s). It empties the port before each request. A firmware without `RXWIN` answers
 `ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
 so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.
 

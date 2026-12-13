@@ -635,11 +635,18 @@ follows §5 (*When the ESP32 can't answer*), since 2026-12-13:
   monochrome tool or a bench client left, §3.1); the cut piece is dropped so it can't spoil the next line. The tool
   doesn't wait for `RXWIN`'s reply (the ESP32 handles lines in order) and ignores it, so `ER UNKNOWN` (no pacing at
   all) and `ER PORTAL` change nothing.
-- **15 s of silence before "No answer".** Every reply, to any id, counts as heard. A request whose 3 tries go
+- **15 s of silence before "No answer".** Every reply, to any id, counts as heard. The silence counts from the
+  last reply or from the first line sent after it, whichever is later, and also restarts with the first line sent
+  after 5 s of sending nothing (`link.lua` `heard`, `IDLE_GAP`): a page that asked nothing for a minute has not
+  heard a minute of silence. A request whose 3 tries go
   unanswered is a busy ESP32 until 15 s passed without any reply: the commands safe to run twice (`HELLO`, `STATUS`,
   `NET`, `SCAN`, `SCANR`, `SYNC`, `UINFO`) are sent again with a new id, and the pages show *No reply yet: the ESP32
-  may be busy*. Only then does the tool say *No answer from the ESP32* (and open *What to check* once, if `HELLO`
-  was the request). After `SYNC`'s `OK`, and after a list change while `STATUS` said `NONETS` or `GAVEUP` (or the
+  may be busy*; a changing command (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`, `PORTAL`) is not
+  sent again and says *No reply yet: the ESP32 is busy ... and may still do it*. Only then does the tool say *No
+  answer from the ESP32* (and open *What to check* once, if `HELLO` was the request). (Review, 2026-12-13: before,
+  the count started at the last reply, so the first silence after a minute on a page that sends nothing, e.g. the
+  window's next attempt meeting *Add from scan* or *Up*, said *No answer* at once; and a changing command said *No
+  answer* after its 3 tries whatever the silence.) After `SYNC`'s `OK`, and after a list change while `STATUS` said `NONETS` or `GAVEUP` (or the
   list read empty), both of which start a sync attempt (§4 `ADD`), the text for those 15 s is *Sync attempt
   starting...*. The *Test* page has its own 15 s rule (`selftest.lua`, `STOPPED`).
 - **Add from scan.** `SCAN`'s `OK` comes once Wi-Fi started (up to ~1 s) and a repeat gets `OK RUN`, so a timeout
@@ -673,7 +680,13 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
     keeps the half-sent reply and answers a queued line after the silence, so the tool sends no `RXWIN`, no second
     `+` and never `SYNC` again; it sends the request once more (one copy that the firmware would drop as a repeat
     if the first is still queued) and keeps waiting; *No answer* comes only after 15 s without any reply. A cut
-    `SYNC` reply from a firmware that still paced short replies counts as started.
+    `SYNC` reply from a firmware that still paced short replies counts as started. A piece still missing **12 s**
+    after its `+` (longer than any hold-up, so it won't come: the `+` was damaged on the wire, or the piece expired
+    on a firmware before the stall-safe timers) is treated like bytes without a reply: `RXWIN 24` and the request
+    again (review, 2026-12-13: before, it waited for the 15 s and said *No answer*).
+  - **80 s without a request** (the menu, a page that asks nothing): `RXWIN 24` again before the next one, because in
+    auto mode the ESP32 hands its pin back to NMEA after 90 s and resets the window to 0 (§3.1 step 1); without it
+    the next long reply came whole and overflowed the 31-byte buffer (review, 2026-12-13).
 
   Before, it sent `RXWIN 24` and the request again on every timeout and asked for a piece again after 0.2 s without
   bytes: after a stall the firmware answered every one of those lines, and the replies overflowed the 31-byte

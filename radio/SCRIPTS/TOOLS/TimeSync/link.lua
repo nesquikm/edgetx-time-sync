@@ -22,6 +22,8 @@ M.MAX_FIELD = 128
 M.MAX_DATA_FIELD = 208   -- UDATA's data field (its 2nd), spec §7.2: base64 of a 156-byte chunk
 M.TIMEOUT = 100          -- ticks of 10 ms: 1 s
 M.MAX_TRIES = 3          -- sends of the same line before giving up
+M.CUT_QUIET = 10         -- ticks without a byte: a line begun before them is cut, not arriving
+M.IDLE_GAP = 500         -- ticks without a line sent: a silence heard before them is over (c.heard)
 M.RATE_DELAY = 100       -- ER RATE: re-send after 1 s
 M.WAIT_DELAY = 50        -- ER WAIT: re-send after 0.5 s
 M.MAX_WAITS = 5          -- RATE/WAIT re-sends per request
@@ -372,8 +374,11 @@ end
 -- RATE/WAIT re-sends don't count). PORTAL OPEN answered ER PORTAL, or UAPPLY answered ER NOSESS, to
 -- a re-send: success {ok="1", already="1"} (the lost OK had opened the portal / restarted the ESP32).
 -- Lines that don't parse, and replies with another id, are ignored.
--- c.heard: the time of the last line that parsed (any id: a late reply also proves the ESP32 is
--- there), for the 15 s rule of spec §5 ("no reply at all").
+-- c.heard: when the current silence began, for the 15 s rule of spec §5 ("no reply at all"): the
+-- time of the last line that parsed (any id: a late reply also proves the ESP32 is there), or of
+-- the first line sent after it or after a pause of more than M.IDLE_GAP without sending, whichever
+-- is later. A tool that sent nothing for a minute has not heard a minute of silence: the count
+-- starts with the first request that goes unanswered.
 -- port.whole = true (the colour tool): RXWIN 0 goes out before the first request, and again before
 -- the re-send after a timeout that ended in a cut reply (a line starting "TS" without its LF: a
 -- paced first piece, from a window a monochrome tool or a bench client left, spec §3.1). It is not
@@ -394,10 +399,12 @@ function M.new_client(port)
   }
   local t0 = port.time()
   c.id = (t0 * 7919) % 0xFFFF + 1 -- 1..FFFF; the first request uses this one
-  c.heard = t0
+  c.heard, c.answered, c.sent_t = t0, true, t0
   c.need_win = port.whole == true
 
   local function transmit(req, now)
+    if c.answered or now - c.sent_t > M.IDLE_GAP then c.heard = now end -- see c.heard above
+    c.answered, c.sent_t = false, now
     if c.need_win then -- RXWIN 0 first (see above): its own id, its reply ignored
       c.need_win = false
       port.write(M.encode_request(c.id, "RXWIN", { "0" }))
@@ -433,7 +440,7 @@ function M.new_client(port)
   local function handle(line, now)
     local fr = M.parse_reply(line)
     if not fr then c.stats.noise = c.stats.noise + 1 return end
-    c.heard = now
+    c.heard, c.answered = now, true
     local req = c.cur
     if not req or fr.id ~= req.id then c.stats.foreign = c.stats.foreign + 1 return end
     if req.resend_at then return end -- already answered with RATE/WAIT; a re-send is due
@@ -478,6 +485,7 @@ function M.new_client(port)
     for _ = 1, M.MAX_READS do
       local s = port.read()
       if s == nil or s == "" then break end
+      c.rx_t = now
       local lines = c.asm.feed(s)
       for i = 1, #lines do handle(lines[i], now) end
     end
@@ -487,9 +495,11 @@ function M.new_client(port)
         if now >= req.resend_at then transmit(req, now) end
       elseif now >= req.deadline then
         -- a cut reply (a piece without its LF) never ends now: drop it, or it spoils the next
-        -- reply's line; with port.whole the next send resets the window that cut it
+        -- reply's line; with port.whole the next send resets the window that cut it. Not while bytes
+        -- still come (a whole reply that is arriving right now, e.g. late after a hold-up: its re-send
+        -- has the same id, so its rest still answers the request).
         local a = c.asm
-        if sub(a.buf, 1, 2) == "TS" then
+        if sub(a.buf, 1, 2) == "TS" and now - (c.rx_t or now) >= M.CUT_QUIET then
           c.need_win = port.whole == true
           a.buf = ""
         end

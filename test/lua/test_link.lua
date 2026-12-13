@@ -733,6 +733,17 @@ do -- heard: the time of the last line that parsed, any id (a late reply proves 
   p.now = 160 p.rx = reply(0x1234, "OK", "1") c.poll()
   eq(c.heard, 160, "heard: a foreign reply counts")
   eq(#res, 0, "heard: ... without completing the request")
+  local function run_to(t) while p.now < t do p.now = p.now + 10 c.poll() end end
+  run_to(200) -- HELLO's re-send after the foreign reply: the silence counts from there
+  eq(c.heard, 200, "heard: a send after a reply starts the silence")
+  run_to(400) -- the last try, then TIMEOUT: unanswered re-sends don't restart the count
+  eq(res[1] and res[1].res.err, "TIMEOUT", "heard: HELLO timed out")
+  eq(c.heard, 200, "heard: unanswered re-sends don't restart the count")
+  req("HELLO") -- right after the timeout: the same silence goes on
+  eq(c.heard, 200, "heard: a request right after a timeout continues the silence")
+  run_to(800)
+  run_to(9000) req("HELLO") -- a minute later, nothing sent since: an idle spell isn't silence
+  eq(c.heard, 9000, "heard: the first send after an idle spell starts the count")
   count("client")
 end
 
@@ -771,6 +782,24 @@ do -- port.whole: RXWIN 0 before the first request only, its reply ignored
   eq(#res, 2, "whole: answered")
   eq(res[2].ok, "1", "whole: the whole reply parsed (no piece glued in front)")
   eq(res[2].state, "DONE", "whole: its fields")
+  count("client")
+end
+
+do -- a reply arriving right at the deadline is not a cut one: its rest still answers the request
+  local p = mock_port(0)
+  p.whole = true
+  local c = L.new_client(p)
+  local res = {}
+  c.request("STATUS", {}, function(r) res[#res + 1] = r end)
+  local n0 = #p.tx
+  local sid = idof(p.tx[n0])
+  local full = reply(sid, "OK", "1", "1765000000", "1764999000", "DONE", "OFF", "SET", "S", "-61", "686F6D65",
+    "pool.ntp.org", "0", "0")
+  p.now = 100 p.rx = string.sub(full, 1, 40) c.poll() -- the deadline's poll reads the reply's start
+  eq(#p.tx, n0 + 1, "arriving: just the re-send, no RXWIN 0 (nothing was cut)")
+  p.now = 102 p.rx = string.sub(full, 41) c.poll()
+  eq(#res, 1, "arriving: answered")
+  eq(res[1] and res[1].ok, "1", "arriving: the reply kept whole")
   count("client")
 end
 

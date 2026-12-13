@@ -11,14 +11,16 @@
 --  * No text entry: popupInput is compiled out (ENABLE_LUA_POPUP_INPUT, api_general.cpp:1862).
 --  * The LUA port's receive ring holds 31 bytes and an overflow goes unnoticed: the tool asks for
 --    replies in pieces of 24 bytes (RXWIN 24, then "+<offset>", spec §3.1), sends RXWIN before
---    anything else and again after a timeout that brought bytes but no reply, and drains the port
+--    anything else, again after a timeout that brought bytes but no reply, and again after 80 s
+--    without a request (the ESP32's auto mode resets the window after 90 s), and drains the port
 --    before each request. TIME is never paced, nor any reply of at most 30 bytes.
 --  * A silence is a hold-up, not a lost line (spec §5: a sync attempt's start keeps the ESP32 from
 --    answering for ~3-7 s, at most ~11 s): whatever is sent meanwhile is answered afterwards, back to
 --    back, and more than 31 bytes of that is lost. So during a silence the tool sends the request
 --    once more (an identical copy queued behind the first gets no reply of its own; never SYNC) and
 --    no second "+" for the same piece (every copy would get it), and gives up only after 15 s
---    without any reply.
+--    without any reply. A piece still missing 12 s after its "+" (longer than any hold-up) won't
+--    come: RXWIN and the request again.
 --  * While a tool runs, no other script does (lua/interface.cpp:1031-1034): tsync.lua is paused.
 --  * loadScript(path) compiles a .lua (or loads its .luac) and returns the chunk; the chunk gets
 --    its arguments as "..." (lua/api_general.cpp luaLoadScript).
@@ -27,6 +29,10 @@
 local DIR = "/SCRIPTS/TOOLS/TimeSync/"
 local WIN = 24
 local SILENT = 1500 -- ticks without any reply: then TIMEOUT
+local LOST = 1200 -- ticks without the piece a "+" asked for: past any hold-up, so it won't come
+-- ticks without a request: the ESP32 may have handed its pin back to NMEA (auto mode, after 90 s), which
+-- resets the window to 0 (spec §3.1 step 1): RXWIN again first
+local IDLE = 8000
 local COLS = LCD_W // 6
 local sub, fmt, match, byte = string.sub, string.format, string.match, string.byte
 
@@ -34,7 +40,7 @@ local sub, fmt, match, byte = string.sub, string.format, string.match, string.by
 -- The link: one request at a time, RXWIN first, paced replies reassembled.
 
 local rid = getTime() % 0xFFFF
-local cur, rxbuf, winset, oldfw = nil, "", false, false
+local cur, rxbuf, winset, oldfw, last_t = nil, "", false, false, 0
 
 local function crc(s)
   local c = 0xFFFF
@@ -75,12 +81,15 @@ end
 local P = {} -- the page shown (go, below)
 local function request(cmd, args, cb)
   if cur then return false end
+  local now = getTime()
+  if now - last_t >= IDLE then winset = false end
+  last_t = now
   rid = rid % 0xFFFF + 1
   local page = P
   cur = { cmd = cmd, id = rid, line = frame(rid, cmd .. (args and (" " .. args) or "")), tries = 1,
     cb = function(res) if P == page then cb(res) end end, waits = 0, need = cmd ~= "TIME" and not winset,
-    heard = getTime() }
-  xmit(getTime())
+    heard = now }
+  xmit(now)
   return true
 end
 
@@ -152,14 +161,14 @@ local function poll(now)
   elseif now >= cur.dl then
     -- a firmware that paced OK STARTED (before 2026-12): its 24 bytes lack only the LF
     if part and cur.cmd == "SYNC" and handle(rxbuf, now) then return end
-    if cur.got then -- bytes, but no reply: damaged, or cut (the ESP32 restarted: no window)
-      if cur.tries < 3 then
-        cur.tries, winset = cur.tries + 1, false
-        cur.need = cur.cmd ~= "TIME"
-        xmit(now)
-        return
-      end
-    elseif now - cur.heard < SILENT then -- silent: a hold-up (see the header)
+    -- bytes, but no reply: damaged, or cut (the ESP32 restarted: no window); or a "+" unanswered
+    -- for longer than any hold-up lasts (lost on the wire, or the piece expired)
+    if (cur.got or (part and now - cur.heard >= LOST)) and cur.tries < 3 then
+      cur.tries, winset = cur.tries + 1, false
+      cur.need = cur.cmd ~= "TIME"
+      xmit(now)
+      return
+    elseif not cur.got and now - cur.heard < SILENT then -- silent: a hold-up (see the header)
       cur.quiet, cur.dl = true, now + 100
       if not (cur.re or part or cur.cmd == "SYNC") then
         cur.re, cur.tries = true, cur.tries + 1

@@ -224,6 +224,11 @@ local ERRORS = {
 }
 
 local function err_text(res)
+  -- a TIMEOUT before 15 s of silence (send: S.noanswer false): the ESP32 is busy, most likely a sync
+  -- attempt starting, and runs the request once it is back (spec §5)
+  if res.err == "TIMEOUT" and not S.noanswer then
+    return "No reply yet: the ESP32 is busy (a sync attempt starting?) and may still do it. Check, then try again."
+  end
   local t = ERRORS[res.err] or ("The ESP32 answered error " .. tostring(res.err) .. ".")
   if res.err == "VERSION" and res.detail then
     t = t .. " (it speaks version " .. res.detail .. ", this tool 1)"
@@ -261,7 +266,8 @@ send = function(cmd, fields, cb, patient)
   local ok, why = client.request(cmd, fields, function(res, req)
     if res.err == "TIMEOUT" then
       local silent = getTime() - client.heard >= SILENCE
-      S.noanswer, S.quiet = silent, not silent
+      -- (quiet: asking again; a request that isn't re-sent says so in its own message, err_text)
+      S.noanswer, S.quiet = silent, not silent and patient == true
       if silent then
         ensure_ports() -- the hints name the LUA port
       elseif patient then

@@ -214,6 +214,7 @@ local function world(o)
     end
     local off = string.match(line, "^%+(%d+)$")
     if off then
+      if E.lose_plus and E.lose_plus > 0 then E.lose_plus = E.lose_plus - 1 return end -- damaged on the wire
       E.plus = E.plus + 1
       E.plus_log = E.plus_log or {}
       E.plus_log[#E.plus_log + 1] = tonumber(off)
@@ -231,6 +232,10 @@ local function world(o)
       if E.dup == line then E.dups = (E.dups or 0) + 1 return end
       E.dup = line
     end
+    -- auto mode (spec §1.1, §3.1 step 1): 90 s without a valid request, the pin went back to NMEA and
+    -- the window to 0 (E.no_auto: a build without auto mode)
+    if not E.no_auto and E.req_t and W.t - E.req_t >= 9000 then E.win, E.nmea_returns = 0, (E.nmea_returns or 0) + 1 end
+    E.req_t = W.t
     if E.sync_script then E.sync_script(E, W) end
     if E.drop and E.drop > 0 then
       E.drop = E.drop - 1
@@ -758,6 +763,45 @@ do -- a hold-up right after a paced reply's first piece: one "+24", kept until t
   eq(reqs, 0, "piece stall: no request re-sent during the silence")
   eq(W.lost, lost0, "piece stall: nothing lost from the ring")
   check(has(W.text(), "Network home") and not has(W.text(), "No answer"), "piece stall: status read after it")
+  count("timeouts")
+end
+
+do -- 90 s in the menu: the ESP32's pin went back to NMEA and its window to 0. The next page asks for
+  -- RXWIN again first, so the long replies don't come whole into the 31-byte ring
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "nmea return: status up")
+  W.menu()
+  W.tick(1810) -- 90.5 s: just past the ESP32's 90 s
+  local lost0, n = W.lost, #W.E.log
+  W.open(4)
+  check(W.wait("4 work"), "nmea return: the list read: " .. W.text())
+  eq(W.E.nmea_returns, 1, "nmea return: the window went back to 0")
+  eq(W.E.log[n + 1], "RXWIN 24", "nmea return: RXWIN first")
+  eq(W.lost, lost0, "nmea return: nothing lost from the ring")
+  count("timeouts")
+end
+
+do -- a "+" line lost on the wire (or a piece the ESP32 no longer has): the piece never comes. Not a
+  -- hold-up forever: once any hold-up would be over (~11 s at most), RXWIN and the request again
+  local W = world({ yml = yml() })
+  W.start() W.open(1)
+  check(W.wait("Network home"), "lost +: status up")
+  W.E.lose_plus = 1
+  local seen_noanswer = false
+  for _ = 1, 400 do -- 20 s
+    W.tick(1)
+    if has(W.text(), "No answer") then seen_noanswer = true end
+  end
+  eq(W.E.lose_plus, 0, "lost +: a + was lost")
+  check(not seen_noanswer, "lost +: never 'No answer'")
+  local stuck, last = 0, nil
+  for _, wr in ipairs(W.writes) do
+    if string.sub(wr.s, 1, 1) == "+" then last = wr.t
+    elseif last and has(wr.s, " RXWIN ") then stuck = math.max(stuck, wr.t - last) last = nil end
+  end
+  check(stuck >= 1100 and stuck <= 1300, "lost +: RXWIN again after ~12 s without the piece (" .. stuck .. ")")
+  check(has(W.text(), "Network home"), "lost +: status read again")
   count("timeouts")
 end
 

@@ -943,7 +943,8 @@ W.tick(1)
 check(tes[2].cur.active == false, "add timeout: inactive while waiting")
 W.tick(70)
 check(tes[2].cur.active == true and W.find("button", "Save").cur.active == true, "add timeout: active again")
-check(has(W.screen_text(), "No answer from the ESP32"), "add timeout: explained")
+check(has(W.screen_text(), "No reply yet: the ESP32 is busy") and has(W.screen_text(), "may still do it"),
+  "add timeout: explained (busy for now: under 15 s of silence)")
 check(W.open_keyboard(tes[2]), "add timeout: the keyboard opens again")
 W.close_keyboard("")
 W.esp.online = true
@@ -2051,6 +2052,42 @@ do -- SCAN: a lost OK is asked again (a repeat gets OK RUN); the give-up counts 
   Q.press("Scan again") Q.tick(340)
   check(has(Q.screen_text(), "Wi-Fi is busy (a sync attempt or a scan runs)"), "scan busy: gives up after 15 s")
   Q.esp.force.SCAN = nil
+  count("silence")
+end
+
+do -- the 15 s count from the first unanswered request, not from the last reply: a page that sends
+  -- nothing for a while (Networks, after its list loaded) must not call the next silence "No answer"
+  local I = new_world({})
+  I.init() I.tick(45)
+  I.press("Networks") I.tick(15)
+  I.tick(600) -- 30 s on the list: nothing sent, nothing heard
+  go_blind(I, 800) -- then a sync attempt's start (the window's next attempt): 8 s of silence
+  I.press("Add from scan")
+  I.tick(80) -- 4 s: SCAN's 3 tries went unanswered
+  local s = I.screen_text()
+  check(not has(s, "No answer"), "idle, then a silence: not 'No answer' at 4 s")
+  check(has(s, "No reply yet") and has(s, "Scanning..."), "idle, then a silence: busy")
+  I.tick(300)
+  check(has(I.screen_text(), "3 networks heard"), "idle, then a silence: the scan done")
+  count("silence")
+end
+
+do -- a changing command that meets a silence (the window's next attempt starting): it is not re-sent
+  -- (a new id could run it twice), but its TIMEOUT before 15 s is "busy, may still happen", not "No answer"
+  local F = new_world({})
+  F.init() F.tick(45)
+  F.press("Networks") F.tick(15)
+  check(has(F.screen_text(), ". cafe"), "changing silence: list shown")
+  go_blind(F, 700)
+  F.press("Forget") F.close_modal("confirm")
+  F.tick(80) -- 4 s: FORGET's 3 tries went unanswered
+  local s = F.screen_text()
+  check(not has(s, "No answer"), "changing silence: no 'No answer'")
+  check(has(s, "may still"), "changing silence: said it may still happen")
+  check(not has(s, "Asking again"), "changing silence: not 'asking again' (it isn't re-sent)")
+  F.tick(200)
+  s = F.screen_text()
+  check(not has(s, "No answer") and has(s, ". cafe"), "changing silence: the list read again after it")
   count("silence")
 end
 

@@ -82,6 +82,11 @@ the tools changed on 2026-12-13 (🟡 simulated only, `test/lua/test_color.lua` 
   replies (it sends `RXWIN 0` before `HELLO`) and shows the status at once.
 - The ESP32's link wires pulled: *No reply yet* first, *No answer from the ESP32* (and *What to check*) only 15 s
   later.
+- A minute on the Networks page without touching anything, then *Up* or *Add from scan* while the window's next
+  attempt starts (a failing window: every network out of range, an attempt every 30 s): *No reply yet* (for *Up*:
+  *... may still do it*), never *No answer* at once (review, 2026-12-13).
+- Monochrome: 90 s or more in the menu, then *Networks*: the USB log shows `RXWIN 24` before the first `NET`, and
+  the list reads without a garbled reply (the window went back to 0 with the pin's return to NMEA).
 
 **(e) Install day, radio side first: a fake GPS from the computer** (radios with GPS mode). Before the ESP32 goes
 in, check the radio's half of the GPS port route with a scripted GPS whose time is **30 s off**: with the port
