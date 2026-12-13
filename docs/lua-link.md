@@ -485,7 +485,10 @@ Screens:
   and reports when EdgeTX corrected its clock: that proves the GPS wire, which nothing else can (EdgeTX's
   `getTxGPS()` takes the fix and satellite count from GGA, and this firmware's GGA always says "no fix", so it reads
   the same with or without a GPS stream). Without the time zone it shows both clocks. A GPS port seen while the
-  tool talks on the LUA port means two connectors: separate wires, and the ESP32 keeps sending NMEA during the test. It warns when no
+  tool talks on the LUA port means two connectors: separate wires, and the ESP32 keeps sending NMEA during the test.
+  A GPS port and no AUX port in LUA mode while the tool talks means one connector switched to LUA before `radio.yml`
+  caught up (it is written up to 15 s later): no watch, since EdgeTX reads no time there now; the page says to set
+  the port back to GPS after the tool. It warns when no
   port is in GPS mode (whichever port that is). With a firmware that predates
   `DIAG` the test still runs, with the phases `STATUS` can tell.
 - **Test in the LUA-only route** (a LUA port, no GPS port, and `radio.yml` read: with the settings unread, or lagging

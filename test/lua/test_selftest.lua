@@ -857,6 +857,30 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   count("run: AUX1 watch")
 end
 
+do -- one connector: the tool talks while radio.yml still says GPS (it lags the switch to LUA): no watch
+  for _, port in ipairs({ "AUX1", "AUX2" }) do
+    for _, off in ipairs({ 125, 5 }) do
+      local Wd = world({ radio0 = 1765000000 + 3600 + off })
+      success_script(Wd.E)
+      local ports = { AUX1 = { mode = "NONE", power = 0 }, AUX2 = { mode = "NONE", power = 0 } }
+      ports[port] = { mode = "GPS", power = 1 }
+      local t = Wd.start({ ok = true, tz = 3600, tz_text = "+1:00", adjust_rtc = 1, ports = ports })
+      Wd.run_until(function() return not t.busy() end)
+      eq(t.text("gps"), string.format(T.visit, port), "visit " .. port .. " " .. off .. ": no watch, the way back")
+      check(t.state == "done" and not has(t.text("gps"), "GPIO21"), "visit: no two-connector advice")
+      check(has(t.text("clock"), "Difference:"), "visit: the clocks still compared")
+    end
+  end
+  -- LUA on USB-VCP in the saved settings is no link port either
+  local Wd = world({ radio0 = 1765000000 + 3600 + 125 })
+  success_script(Wd.E)
+  local t = Wd.start({ ok = true, tz = 3600, tz_text = "+1:00", adjust_rtc = 1, ports = {
+    AUX1 = { mode = "GPS", power = 1 }, AUX2 = { mode = "NONE", power = 0 }, VCP = { mode = "LUA", power = 0 } } })
+  Wd.run_until(function() return not t.busy() end)
+  eq(t.text("gps"), string.format(T.visit, "AUX1"), "visit with VCP = LUA: no watch")
+  count("run: one-connector visit")
+end
+
 do -- unknown time zone: both clocks, no delta, no watch
   local Wd = world()
   success_script(Wd.E)
@@ -1109,7 +1133,7 @@ do
   check(has(s, "EdgeTX saves a changed setting up to 15 s later: then reopen this page."), "howto: the save delay said")
   short_lines(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }), "stale file")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 2 end }))
-  check(m[1] == "bad" and has(s, "LUA is on USB-VCP: the ESP32's link needs an AUX port"), "howto 3.0: LUA on USB-VCP (no name)")
+  check(m[1] == "bad" and has(s, "LUA is on USB-VCP: change that first (the link needs an AUX port)"), "howto 3.0: LUA on USB-VCP (no name)")
   check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA while this tool runs"),
     "howto 3.0: LUA on the VCP, GPS on AUX1: the GPS port asked for the tool")
   -- radio.yml missing

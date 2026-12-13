@@ -108,6 +108,9 @@ local T = {
     "Settings > GPS), and the ESP32 TX (GPIO21, XIAO D6) -> 1 kOhm -> %s RX wire.",
   prove_hint = "To prove the %s wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
     "Settings: Date / Time), then run the test again: it watches EdgeTX correct it.",
+  -- one connector on the GPS port, switched to LUA for the tool (the saved settings lag): no watch
+  visit = "One connector: %s is in LUA mode for this tool, so EdgeTX reads no time from it now. " ..
+    "Set it back to GPS after this tool: EdgeTX then corrects its clock from it (Adjust RTC on).",
   -- the LUA-only route (clock = "link"): tsync.lua sets the clock
   corrects_link = "EdgeTX corrects this when tsync (the Global Function) next sends the time, once no tool " ..
     "runs: every 65 s until the clock is right, then once an hour, and at every power-on or model change.",
@@ -596,7 +599,12 @@ function M.new_test(o)
   }
   local roles = M.roles(o.settings)
   local gps = roles.gps -- names the port in the watch's texts (nil: none is GPS)
-  t.link = M.plan(roles.gps, roles.lua, roles.stale or not roles.known).clock == "link"
+  local plan = M.plan(roles.gps, roles.lua, roles.stale or not roles.known)
+  t.link = plan.clock == "link"
+  -- The tool talks, yet the saved settings show a GPS port and no AUX port in LUA mode: one
+  -- connector, its port switched to LUA for this tool, radio.yml not written yet (up to 15 s).
+  -- EdgeTX reads no time from that port now, so there is nothing to watch.
+  if plan.visit then t.visit = gps end
   local function sensor_state()
     if not o.sensor then return nil end
     return o.sensor() or false
@@ -688,6 +696,7 @@ function M.new_test(o)
       finish()
       return
     end
+    if t.visit then t.gps = { format(T.visit, t.visit) } finish() return end
     if t.state == "delta" then
       if M.verdict(c.delta) == "fine" then
         t.gps = { M.say("prove_hint", gps) }
@@ -945,7 +954,8 @@ function M.howto(info)
   end
   -- 1. the LUA port: the one the tool talks over (M.plan; the GPS port itself on a visit)
   if p.lua_ok then mark = "ok"
-  elseif r.lua then mark, why = "bad", "LUA is on " .. r.lua .. ": the ESP32's link needs an AUX port"
+  elseif r.lua then -- EdgeTX lists LUA for no other port meanwhile (gui/gui_common.cpp:569-571)
+    mark, why = "bad", "LUA is on " .. r.lua .. ": change that first (the link needs an AUX port)"
   elseif r.live then mark, why = "bad", "no port is in LUA mode"
   elseif have then mark, why = "bad", "no port is set to LUA (" .. modes(yml) .. ")"
   else mark, why = "unknown", CANT end
