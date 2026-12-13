@@ -507,6 +507,19 @@ UABORT                        -> OK                 (discard, any time)
    confirmed, which rolls back after 5 minutes.
 6. Cancel = `UABORT`, at any point before `UAPPLY`.
 
+Where the two clients differ, harmlessly (the ESP32 never gives them a reason to):
+- A `UINFO` after the restart that is neither *updated* nor *rolled back*: the radio tool ends at the first one,
+  `tools/lua_link.py` polls on until 30 s. After the `OK` to `UAPPLY` the old firmware reads no more requests, so
+  such an answer means every `UAPPLY` was lost, and both end with "the update didn't take".
+- The 30 s end: an ESP32 that first answers within the last second can be *updated* in one client and *no answer*
+  in the other. Both are safe: at worst, a firmware no request reached rolls back.
+- `ER GAP <n>` with `n` below what an `OK` already confirmed (the ESP32 never sends one): the radio tool sends again
+  from `n`, `tools/lua_link.py` from what was confirmed.
+- A file that isn't a usable app image (truncated, a merged or an `update-*.bin` image): both refuse it before
+  anything is sent, sometimes naming different reasons.
+- `tools/lua_link.py` stopped after `UAPPLY` (Ctrl-C, the adapter unplugged) says that the new firmware is on trial
+  and needs a `hello` within the trial window.
+
 ### 7.4 Trial boot and rollback
 
 The ESP32-C3's bootloader (arduino-esp32 2.0.17 ships it with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`) boots a newly
