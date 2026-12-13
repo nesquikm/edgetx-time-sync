@@ -5,6 +5,7 @@
 // repeats, the portal, the flash timing) and a fuzz run under ASan/UBSan.
 #include <unity.h>
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1391,6 +1392,25 @@ static void test_portal_answers_portal_only() {
 }
 
 // The password is write-only: not in any reply, not left in the handler.
+// docs/lua-link.md section 4, ADD: a 64-character key is accepted in lowercase
+// hex as in uppercase (as WPA takes it); a 64-character password with a
+// non-hex character is refused (ER PASS). Bench round 1 saw the lowercase one
+// accepted; the spec now says so.
+static void test_add_64_hex_key_any_case() {
+  Rig rig;
+  const std::string lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "ADD " + hex("lab") + " " + hex(lower))), 1, "OK ADDED 3"));
+  TEST_ASSERT_EQUAL_STRING(lower.c_str(), rig.nets.list().at(3).pass);
+  rig.host.now += 1000;
+  std::string upper = lower;
+  for (char& c : upper) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "ADD " + hex("lab") + " " + hex(upper))), 2, "OK UPDATED 3"));
+  rig.host.now += 1000;
+  std::string bad = lower;
+  bad[63] = 'g';
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "ADD " + hex("lab") + " " + hex(bad))), 3, "ER PASS"));
+}
+
 static void test_password_never_echoed() {
   Rig rig;
   const std::string pw = "s3cret-Pa55word";
@@ -2718,5 +2738,6 @@ int main(int, char**) {
   RUN_TEST(test_diag_fields);
   RUN_TEST(test_diag_worst_case_fits);
   RUN_TEST(test_diag_rules);
+  RUN_TEST(test_add_64_hex_key_any_case);
   return UNITY_END();
 }
