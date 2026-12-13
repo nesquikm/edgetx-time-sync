@@ -10,7 +10,8 @@ have GPS mode, but there the [GPS port route](../README.md#the-routes) is simple
 > EdgeTX's Lua serial path, and EdgeTX's clock ends at the ESP32's UTC plus the time zone (✅ simulated, 2026-12-13;
 > with `utc` 0 the clock stays as it was, and a reply that waited in the buffer while the script didn't run is
 > dropped, not pushed; once the clock is right it asks again only an hour later, a model without the sensor keeps
-> it asking every 65 s, a clock exactly an hour off is still corrected, and a reload starts it over). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
+> it asking every 65 s, a clock exactly an hour off is still corrected, :30 and :45 time zones confirm, and a reload
+> starts it over). Rerun it with `test/edgetx/run.sh` (it fetches EdgeTX v2.12.6 and builds both targets). Its
 > logic is also tested on a host Lua (`test/lua/test_tsync.lua`).
 
 ## How it works
@@ -119,6 +120,11 @@ load pushes at least once: the script starts unconfirmed.
   check passes; turning *Adjust RTC* on later is corrected at the next hourly check or reload. A clock changed by hand
   while the script is confirmed is corrected at the next hourly check (or a model change, a power-on, or the tool's
   *Set the clock now*).
+- The sensor check sees only the id and the instance (`model.getSensor`, `lua/api_model.cpp:1751-1773` ✅), while
+  EdgeTX matches id, subId and instance (or any instance with the model's *Ignore instance* on,
+  `telemetry/telemetry_sensors.cpp:515-518` ✅). A hand-made sensor with id `5453` and instance 1 but a subId other
+  than 0 gets no pushes, yet a clock a whole number of 15 min off would confirm; one with another instance under
+  *Ignore instance* gets the pushes but never confirms (it just keeps the 65 s pace). Make the sensor as in step 5.
 - In auto mode the ESP32's pin goes back to NMEA 90 s after a request ([lua-link.md §1.1](lua-link.md)); the hourly
   request takes it back, like the first one after power-on.
 

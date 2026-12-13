@@ -231,6 +231,49 @@ TEST(TsyncReal, ReloadStartsOver)
   EXPECT_EQ(g_rtcTime, mk(2026, 12, 13, 5, 30, 30)) << "pushed again: right again";
 }
 
+// Loads the script at t0 (s since boot) with the clock at rtc, answers every request with the UTC of that
+// moment for `secs` s; returns how many requests it saw.
+static int pollsOver(uint32_t t0, gtime_t rtc, uint32_t secs)
+{
+  g_rtcTime = rtc;
+  at(t0);
+  luaState = INTERPRETER_RELOAD_PERMANENT_SCRIPTS;
+  cycles(10);
+  int polls = 0;
+  for (uint32_t t = t0; t <= t0 + secs; t++) {
+    tick(t);
+    cycles(2);
+    if (asked()) { polls++; if (!answerTime(UTC + (t - t0))) return -1; }
+  }
+  return polls;
+}
+
+TEST(TsyncReal, QuarterHourZonesAndTheRule)
+{
+  // EdgeTX stores the zone as hours + quarter hours (timezoneOffsetSeconds, strhelpers.cpp:1335-1338): getRtcTime
+  // is local time, so a :45 or :30 zone must confirm. Without Adjust RTC nothing moves the clock, so the rule alone
+  // decides: 7 min off is not a zone (keeps asking every 65 s); exactly 1 h off is (the documented gap).
+  struct { int h, q, adjust, off; int polls; const char* what; } c[] = {
+    {5, 3, 1, 0, 1, "+5:45, clock right: one push, then quiet"},
+    {-3, -2, 1, 99999, 1, "-3:30, clock 2020: set, then quiet"},
+    {2, 0, 0, 7 * 60, 4, "Adjust RTC off, 7 min off: every 65 s"},
+    {2, 0, 0, 3600, 1, "Adjust RTC off, exactly 1 h off: confirms (not caught, docs/lua-only-route.md)"},
+  };
+  for (int i = 0; i < 4; i++) {
+    setup(c[i].h);
+    g_eeGeneral.timezoneMinutes = c[i].q;
+    g_eeGeneral.adjustRTC = c[i].adjust;
+    gtime_t local = (gtime_t)UTC + timezoneOffsetSeconds(c[i].h, c[i].q);
+    gtime_t rtc = c[i].off == 99999 ? mk(2020, 1, 1, 12, 0, 0) : local + c[i].off;
+    int polls = pollsOver(50000 + i * 1000, rtc, 200);
+    show(c[i].what);
+    EXPECT_EQ(polls, c[i].polls) << c[i].what;
+    // (a push lands 1 s after its request here, with the UTC of the request: up to 1 s behind)
+    if (c[i].adjust) EXPECT_NEAR((double)(g_rtcTime - local), 200, 1) << c[i].what << ": the clock = UTC + the zone";
+    else EXPECT_EQ(g_rtcTime, rtc + 200) << c[i].what << ": the clock only ticked";
+  }
+}
+
 TEST(TsyncReal, NoTimeNoChange)
 {
   setup(2);

@@ -291,7 +291,7 @@ radio's 31-byte ring without pacing, and it is never paced (§3.1). `TIME` needs
 not synced) the radio leaves its clock alone: never a stale or unsynced time. Otherwise it treats `utc` as it
 would a GPS time (EdgeTX's `rtcAdjust` keeps the clock unless it is more than 20 s off, so the read's latency of
 up to ~0.1 s does not matter). `age` is for display; the ESP32's clock drifts a few seconds a day, far inside
-that threshold. A background script asks every ~65 s, drains the receive buffer first, and reads the reply within
+that threshold. A background script asks every ~65 s until the radio's clock is right, then hourly (§6.3), drains the receive buffer first, and reads the reply within
 1 s (§3); the ESP32 may need up to ~0.3 s for its first reply after a pause (§1.1).
 
 ### `RXWIN <w>`: the reply window
