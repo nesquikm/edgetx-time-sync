@@ -297,7 +297,8 @@ that threshold. A background script asks every ~65 s, drains the receive buffer 
 
 `w` = `0` (whole replies) or `16`–`200` → `OK <w>`; anything else (missing, extra fields, not an integer of §2,
 another value) → `ER ARGS` and the window stays. See §3.1. Read-only in the sense of steps 8–9 (no flash write,
-no replay cache), allowed at any time. Its reply is never paced.
+no replay cache), allowed at any time (also during a firmware update; during the portal it gets `ER PORTAL` like
+everything else, and the window stays). Its reply is never paced.
 
 ### `NET <i>`: one entry of the priority list
 

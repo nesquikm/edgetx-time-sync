@@ -995,6 +995,22 @@ static void test_pieces_idempotent_any_offset() {
   TEST_ASSERT_EQUAL_STRING(full.substr(72, 24).c_str(), rig.send("+72\n").c_str());
 }
 
+// A reply of exactly w bytes goes out whole and leaves nothing pending (no
+// "+" can fetch anything of it); one byte more is paced.
+static void test_reply_of_exactly_the_window_is_whole() {
+  Rig rig;
+  const std::string full = statusReply();
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN " + std::to_string(full.size())));
+  TEST_ASSERT_EQUAL_STRING(full.c_str(), rig.send(withCrc("TS1 0102 STATUS")).c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+  TEST_ASSERT_EQUAL_STRING("", rig.send("+0\n").c_str());
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN " + std::to_string(full.size() - 1)));
+  TEST_ASSERT_EQUAL_STRING(full.substr(0, full.size() - 1).c_str(), rig.send(withCrc("TS1 0102 STATUS")).c_str());
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+}
+
 static void test_pieces_expire_after_1s_without_plus() {
   Rig rig;
   rig.host.now += 1000;
@@ -2646,6 +2662,7 @@ int main(int, char**) {
   RUN_TEST(test_time_rules);
   RUN_TEST(test_rxwin_values);
   RUN_TEST(test_pieces_idempotent_any_offset);
+  RUN_TEST(test_reply_of_exactly_the_window_is_whole);
   RUN_TEST(test_pieces_expire_after_1s_without_plus);
   RUN_TEST(test_pieces_new_request_replaces);
   RUN_TEST(test_plus_lines_are_not_requests);

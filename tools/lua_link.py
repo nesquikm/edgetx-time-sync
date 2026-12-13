@@ -666,6 +666,7 @@ class Link:
         self.in_window = False        # sending RXWIN itself
         self.rx_since_send = 0        # bytes received since the last line written
         self.pacing_errors = 0
+        self.resent = False           # see request()
         self.timeout = timeout
         self.verbose = verbose
         self.log = log or (lambda s: print(s, file=sys.stderr))
@@ -793,19 +794,24 @@ class Link:
         if not self.rxwin or self.window_set or self.in_window:
             return
         self.in_window = True
+        resent = self.resent            # RXWIN's own request() resets it: the caller's re-send
+        d = None                        # state must survive (PORTAL/UAPPLY take a re-sent ER as OK)
         try:
             d = self.call(["RXWIN", str(self.rxwin)], tries_max=1)
-            if d.get("w") != str(self.rxwin):
-                raise LinkError("RXWIN %d answered with window %s" % (self.rxwin, d.get("w")))
-            self.window_set = True
         except ErReply as e:
             if e.err == "UNKNOWN":
                 raise LinkError("this firmware predates RXWIN (no pacing): update it, or drop --rxwin")
-            raise
+            # Any other ER (PORTAL, CRC, RATE...): no window yet. The request itself goes out and
+            # gets its own answer (during the portal: ER PORTAL, which a re-sent PORTAL takes as OK).
         except LinkError:
             pass                        # no reply: the request after it tries again
         finally:
             self.in_window = False
+            self.resent = resent
+        if d is not None:
+            if d.get("w") != str(self.rxwin):
+                raise LinkError("RXWIN %d answered with window %s" % (self.rxwin, d.get("w")))
+            self.window_set = True
 
     def _await(self, rid):
         r = self.next_reply(self.clock() + self.timeout, (rid,))
@@ -2374,6 +2380,37 @@ def client_checks():
         check(link.window_set, "rxwin stalled piece: RXWIN's reply lost")
     except LinkError as e:
         check(False, "rxwin stalled piece: %s" % e)
+
+    # 11. --rxwin and a re-send: PORTAL OPEN's OK is lost, the ESP32 is in the portal now, so the
+    #     re-sent PORTAL (and the RXWIN that goes before it after the timeout) get ER PORTAL.
+    #     That is still "opened" (RESENT_OK), as without --rxwin: RXWIN's own request must not
+    #     reset the re-send state, nor may its ER PORTAL escape as the command's error.
+    portal = [False]
+
+    def portaling(req):
+        if portal[0]:
+            return reply_to(req, ["ER", "PORTAL"])
+        if b"PORTAL" in req:
+            portal[0] = True
+            return None                 # the OK is lost
+        return reply_to(req, ["OK", "24"])
+    port = FakePort(portaling)
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        d = link.call(["PORTAL", "OPEN"])
+        check(d.get("already") == "1", "rxwin re-sent PORTAL: %r" % d)
+    except (LinkError, ErReply) as e:
+        check(False, "rxwin re-sent PORTAL: %s" % e)
+    sent = [w.split(b" ")[2].split(b"*")[0] for w in port.written if w.startswith(b"TS1")]
+    check(sent == [b"RXWIN", b"PORTAL", b"RXWIN", b"PORTAL"], "rxwin re-sent PORTAL: sent %r" % sent)
+    # An RXWIN answered with another window is an error, not a silent "no reply".
+    port = FakePort(lambda req: reply_to(req, ["OK", "32"]) if b"RXWIN" in req else reply_to(req, ["OK"]))
+    link = Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24, log=lambda m: None)
+    try:
+        link.call(["UABORT"])
+        check(False, "rxwin wrong window: no error")
+    except LinkError as e:
+        check("window 32" in str(e), "rxwin wrong window: %s" % e)
 
     return failures
 
