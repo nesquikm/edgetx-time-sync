@@ -138,6 +138,31 @@ for _, r in ipairs(recs) do
       check(fr == nil, where .. " only malformed requests go unanswered")
       count("x no reply")
     end
+  elseif r.kind == "pace" then
+    -- reply pacing (spec §3.1): pieces of at most W bytes (TIME and RXWIN: one whole piece) that
+    -- joined are one reply to the request, decoded as without pacing
+    local w = tonumber(f[1])
+    local fr = L.parse(f[2], "request")
+    if check(fr ~= nil, where .. " request parses") then
+      local exempt = fr.word == "TIME" or fr.word == "RXWIN"
+      local joined = table.concat(f, "", 3)
+      for i = 3, #f do
+        if exempt then
+          eq(#f, 3, where .. " " .. fr.word .. " reply is one piece")
+        elseif i < #f then
+          eq(#f[i], w, where .. " piece " .. (i - 2) .. " is W bytes")
+        else
+          check(#f[i] >= 1 and #f[i] <= w, where .. " last piece is 1..W bytes")
+        end
+      end
+      local rf = L.parse_reply(joined)
+      if check(rf ~= nil, where .. " joined pieces parse") then
+        eq(rf.id, fr.id, where .. " reply id")
+        local d, why = L.decode(fr.word, joined)
+        check(d ~= nil, where .. " reply decodes for " .. fr.word .. ": " .. tostring(why))
+      end
+    end
+    count("pace")
   elseif r.kind ~= "resend" and r.kind ~= "udatalost" then -- resend: with the client, below;
     -- udatalost: with the sender, in test_update.lua
     check(false, where .. ": unknown record kind")
@@ -146,7 +171,7 @@ end
 
 -- vector-set sanity: every kind present
 for _, k in ipairs({ "crc", "hex", "badhex", "int", "badint", "frame", "reject", "decode", "baddecode",
-  "x reply decoded" }) do
+  "x reply decoded", "pace" }) do
   check((C.counts[k] or 0) > 0, "vectors contain " .. k)
 end
 

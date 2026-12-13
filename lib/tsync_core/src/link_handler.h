@@ -15,6 +15,11 @@
 // changing request within 500 ms of the previous one: ER WAIT), a firmware
 // update in progress (ER BUSY for the commands it excludes, docs/lua-link.md
 // §3 step 10), then the command.
+//
+// Pacing (docs/lua-link.md §3.1): after RXWIN <w> a reply longer than w bytes
+// goes out in pieces of at most w bytes, the first one at once, each further
+// one when the radio asks for it with a "+<offset>" line. TIME and RXWIN
+// replies are always sent whole (both are at most 30 bytes).
 #pragma once
 
 #include <stddef.h>
@@ -40,6 +45,16 @@ constexpr uint32_t kReplayMs = 5000;      // how long a changing request's reply
 constexpr uint32_t kWritePacingMs = 500;  // between changing requests
 constexpr size_t kMaxScanResults = 16;
 constexpr size_t kMaxNtpName = 40;
+// RXWIN: 0 (whole replies) or kWindowMin..kWindowMax bytes per piece.
+constexpr uint8_t kWindowMin = 16;
+constexpr uint8_t kWindowMax = 200;
+// A paced reply is dropped this long after its last "+<offset>" line (or
+// after its first piece).
+constexpr uint32_t kPieceKeepMs = 1000;
+// TIME's age field: whole hours since the last NTP sync, at most this.
+constexpr int32_t kTimeAgeMaxH = 9;
+// The longest TIME reply line, LF included (docs/lua-link.md §4).
+constexpr size_t kTimeReplyMax = 30;
 
 enum class WifiUse : uint8_t { Off, Sync, Scan };
 
@@ -67,6 +82,14 @@ enum class PortalOpen : uint8_t { Opening, Busy, Disabled };
 // DIAG's data (docs/lua-link.md §4): the firmware's SyncDiag report.
 using Diag = DiagReport;
 
+// TIME: the clock right now (not a cached reading).
+struct TimeNow {
+  bool synced;       // NTP has set the clock since power-up
+  int64_t sec;       // the clock: Unix seconds ...
+  uint32_t usec;     // ... and microseconds (0..999999)
+  int64_t lastSync;  // Unix seconds of the last NTP sync, 0 if none
+};
+
 struct ScanResult {
   char ssid[kSsidMaxLen + 1];
   int32_t rssi;
@@ -81,6 +104,9 @@ class LinkHost {
   virtual void status(Status& s) = 0;
   // DIAG: what the sync schedule is doing (read-only).
   virtual void diag(Diag& d) = 0;
+  // TIME: read the clock now. The default takes STATUS's data (whole
+  // seconds); the firmware reads the system clock.
+  virtual void timeNow(TimeNow& t);
   virtual ScanStart startScan() = 0;
   virtual ScanState scanState() = 0;
   virtual size_t scanCount() = 0;
@@ -117,6 +143,15 @@ struct LinkInfo {
   const char* variant;  // NMEA (the CRSF build has no link)
 };
 
+// What the last complete line was (Handler::lastLine()).
+enum class LineKind : uint8_t {
+  None,     // no line yet
+  Noise,    // ignored, no reply (not a frame, or a "+" line with nothing to send)
+  Damaged,  // a frame refused with ER CRC, ER VERSION or ER FORMAT
+  Request,  // a valid request (the frame's shape and CRC are right): answered
+  Piece,    // a "+<offset>" line answered with a piece of the pending reply
+};
+
 class Handler {
  public:
   // builtIn: the usable secrets.h networks (valid, non-empty SSIDs), in order.
@@ -134,6 +169,18 @@ class Handler {
   // One whole line without its terminator (feed() calls this).
   size_t handleLine(const char* line, size_t len);
   const char* reply() const { return reply_; }
+  // What the last complete line was. The link's auto mode (link_pin.h) takes
+  // only a Request as proof that a link client is there.
+  LineKind lastLine() const { return lastLine_; }
+  // RXWIN's window: 0 = whole replies.
+  uint8_t window() const { return window_; }
+  // If the reply just handed out is TIME's OK, builds it again from the clock
+  // as it is now and returns its length (same id; reply() points to it);
+  // otherwise 0 (the reply stands). For a reply that waited before going out
+  // (the link pin's hand-over, link_pin.h).
+  size_t refreshTime();
+  // A paced reply has pieces left to ask for (kept for kPieceKeepMs).
+  bool piecePending() const { return pendLen_ > 0; }
   // The longest flash-writing command so far (STATUS "flash"), ms.
   uint32_t longestFlashMs() const { return flashMaxMs_; }
   // A firmware update session is open (UBEGIN .. its end): the firmware
@@ -163,7 +210,9 @@ class Handler {
     UData,
     UEnd,
     UApply,
-    UAbort
+    UAbort,
+    Time,
+    RxWin
   };
   static Cmd command(const Frame& f);
   static bool changes(Cmd c);
@@ -173,6 +222,14 @@ class Handler {
   size_t errorNum(uint16_t id, const char* code, uint32_t v);
   size_t finish(uint16_t id);
   size_t run(Cmd c, const Frame& f);
+  // The reply to one line (no pacing); *exempt: a TIME or RXWIN reply.
+  size_t answer(const char* line, size_t len, bool* exempt);
+  // Pacing: the reply of n bytes in reply_ goes out whole or as its first
+  // piece; returns what to send now.
+  size_t pace(size_t n, bool exempt);
+  size_t piece(const char* line, size_t len);
+  size_t doTime(const Frame& f);
+  size_t doRxWin(const Frame& f);
   bool rateAllow(uint32_t now);
   size_t doStatus(const Frame& f);
   size_t doDiag(const Frame& f);
@@ -227,6 +284,15 @@ class Handler {
   size_t cacheLen_;
   const char* reply_;
   update::Session update_;
+  LineKind lastLine_;
+  uint8_t window_;
+  // The paced reply being handed out (pendLen_ 0: none).
+  char pend_[kMaxReplyLine + 1];
+  size_t pendLen_;
+  uint32_t pendMs_;  // its first piece or its last "+" line
+  // The last line was a TIME request answered OK: its id (refreshTime()).
+  bool timeOk_;
+  uint16_t timeId_;
 };
 
 }  // namespace link

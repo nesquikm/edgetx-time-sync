@@ -196,6 +196,18 @@ class FakeHost : public LinkHost {
   void restartAfterReply() override { ++restarts; }
   void beforeFlashWrite() override { ++flashCalls; }
   void flashWriteTook(uint32_t ms) override { tookLog.push_back(ms); }
+  // TIME: STATUS's clock (the default), or this one.
+  bool ownClock = false;
+  TimeNow clock{};
+  int timeReads = 0;
+  void timeNow(TimeNow& t) override {
+    ++timeReads;
+    if (ownClock) {
+      t = clock;
+    } else {
+      LinkHost::timeNow(t);
+    }
+  }
 };
 
 // The inactive OTA slot: stores what is written; can fail; may move the
@@ -296,8 +308,8 @@ std::string unescape(const std::string& s) {
 
 // Every record kind the vectors' header defines; each test below consumes
 // some, and test_vectors_every_kind_used checks that none is left out.
-const char* const kKinds[] = {"crc",    "hex",    "badhex", "int",       "badint", "frame",
-                              "reject", "x",      "decode", "baddecode", "resend", "udatalost"};
+const char* const kKinds[] = {"crc",    "hex",    "badhex",    "int",    "badint",    "frame", "reject",
+                              "x",      "decode", "baddecode", "resend", "udatalost", "pace"};
 std::set<std::string> g_kindsUsed;
 
 bool knownKind(const std::string& k) {
@@ -488,8 +500,8 @@ static void test_vectors_exchanges() {
 // The reply shapes of docs/lua-link.md §4, as the clients check them: a
 // reply line (with its LF) to cmd that a client accepts. Each shape is a
 // list of field forms: i = integer, n = integer >= 0, f = flag, t = text,
-// a = any field, or a literal word list "W:A|B|C". Only utc, last and rssi
-// are signed (§2).
+// a = any field, a range "R:lo:hi", or a literal word list "W:A|B|C". Only
+// utc, last and rssi are signed (§2); TIME's utc is >= 0.
 static bool fieldFits(const std::string& form, const std::string& v) {
   if (form == "i") {
     int32_t x = 0;
@@ -506,6 +518,13 @@ static bool fieldFits(const std::string& form, const std::string& v) {
     return decodeText(v.data(), v.size(), buf, sizeof buf, &n);
   }
   if (form == "a") return true;
+  if (form.compare(0, 2, "R:") == 0) {
+    const size_t colon = form.find(':', 2);
+    const int32_t lo = static_cast<int32_t>(strtol(form.substr(2, colon - 2).c_str(), nullptr, 10));
+    const int32_t hi = static_cast<int32_t>(strtol(form.substr(colon + 1).c_str(), nullptr, 10));
+    int32_t x = 0;
+    return decodeInt(v.data(), v.size(), lo, hi, &x);
+  }
   const std::string words = "|" + form.substr(2) + "|";  // "W:..."
   return words.find("|" + v + "|") != std::string::npos;
 }
@@ -538,6 +557,8 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       {"UEND", {{}}},
       {"UAPPLY", {{}}},
       {"UABORT", {{}}},
+      {"TIME", {{"n", "R:0:9"}}},
+      {"RXWIN", {{"R:0:0"}, {"R:16:200"}}},
   };
   if (line.empty() || line.back() != '\n') return false;
   Frame f;
@@ -725,9 +746,361 @@ static void test_vectors_udatalost_never_sent() {
   TEST_ASSERT_TRUE(n >= 5);
 }
 
+// The pace records (§3.1): RXWIN W on a fresh fixture, then the request; the
+// reply comes as the listed pieces, each next one after "+<bytes so far>"
+// 100 ms later, and joined they are the unpaced reply.
+static void test_vectors_pace() {
+  int n = 0;
+  for (const auto& r : records("pace")) {
+    Rig rig;
+    rig.host.now += 1000;
+    const std::string w = r[1];
+    const std::string ok = rig.send(withCrc("TS1 0100 RXWIN " + w));
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0100 OK " + w).c_str(), ok.c_str());
+    rig.host.now += 100;
+    std::string got = rig.send(r[2]);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(r[3].c_str(), got.c_str(), r[2].c_str());
+    std::string all = got;
+    for (size_t k = 4; k < r.size(); ++k) {
+      rig.host.now += 100;
+      got = rig.send("+" + std::to_string(all.size()) + "\n");
+      TEST_ASSERT_EQUAL_STRING_MESSAGE(r[k].c_str(), got.c_str(), r[2].c_str());
+      TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Piece);
+      all += got;
+    }
+    // Nothing past the end; the joined pieces are the reply without pacing.
+    TEST_ASSERT_EQUAL_STRING("", rig.send("+" + std::to_string(all.size()) + "\n").c_str());
+    Rig plain;
+    plain.host.now += 1000;
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(plain.send(r[2]).c_str(), all.c_str(), r[2].c_str());
+    std::string cmdLine = r[2];
+    Frame f;
+    TEST_ASSERT_TRUE(parseLine(cmdLine.data(), cmdLine.size() - 1, kMaxRequestLine, kMaxRequestFields, f) == Parse::Ok);
+    TEST_ASSERT_TRUE_MESSAGE(replyFits(std::string(f.word, f.wordLen), all), all.c_str());
+    ++n;
+  }
+  TEST_ASSERT_TRUE(n >= 5);
+}
+
 // After every other vectors test: no record kind went unread.
 static void test_vectors_every_kind_used() {
   for (const char* k : kKinds) TEST_ASSERT_TRUE_MESSAGE(g_kindsUsed.count(k) == 1, k);
+}
+
+// ---------------------------------------------------------- TIME (§4) --
+
+static std::string timeReply(Rig& rig, uint16_t id = 0x0070) {
+  char head[16];
+  snprintf(head, sizeof head, "TS1 %04X TIME", id);
+  rig.host.now += 1000;
+  return rig.send(withCrc(head));
+}
+
+static void test_time_reads_the_clock_now() {
+  Rig rig;
+  rig.host.ownClock = true;
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000 - 3 * 3600 - 59};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 3").c_str(), timeReply(rig).c_str());
+  // Read again for each request: never a cached value.
+  rig.host.clock.sec = 1765000123;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000123 3").c_str(), timeReply(rig).c_str());
+  TEST_ASSERT_EQUAL_INT(2, rig.host.timeReads);
+  // Rounded to the nearest second.
+  rig.host.clock.usec = 499999;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000123 3").c_str(), timeReply(rig).c_str());
+  rig.host.clock.usec = 500000;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000124 3").c_str(), timeReply(rig).c_str());
+  // Age: whole hours since the last sync, at most 9.
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock.lastSync = 1765000000 - 3599;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock.lastSync = 1765000000 - 3600;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 1").c_str(), timeReply(rig).c_str());
+  rig.host.clock.lastSync = 1765000000 - 10 * 3600 + 1;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 9").c_str(), timeReply(rig).c_str());
+  rig.host.clock.lastSync = 1000;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 9").c_str(), timeReply(rig).c_str());
+  // No last sync, or one "after" now (the clock stepped back): age 0.
+  rig.host.clock.lastSync = 0;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock.lastSync = 1765000001;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765000000 0").c_str(), timeReply(rig).c_str());
+}
+
+// A TIME reply that waits (the link pin's hand-over, link_pin.h) is built
+// again right before it goes out; nothing else is.
+static void test_time_refresh() {
+  Rig rig;
+  rig.host.ownClock = true;
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 1765000000 0").c_str(), timeReply(rig, 0x0071).c_str());
+  rig.host.clock.usec = 600000;
+  size_t n = rig.h.refreshTime();
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 1765000001 0").c_str(), std::string(rig.h.reply(), n).c_str());
+  rig.host.clock = TimeNow{false, 0, 0, 0};  // the clock may even have become unusable meanwhile
+  n = rig.h.refreshTime();
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0071 OK 0 0").c_str(), std::string(rig.h.reply(), n).c_str());
+  // Not after anything else.
+  rig.host.clock = TimeNow{true, 1765000000, 0, 1765000000};
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0072 HELLO"));
+  TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0073 TIME 1"));
+  TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
+  timeReply(rig, 0x0074);
+  rig.send("+0\n");
+  TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
+  timeReply(rig, 0x0075);
+  rig.send("TS1 0076 TIME*0000\n");  // damaged
+  TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
+  // Rate-limited: ER RATE, nothing to refresh.
+  for (int i = 0; i < 12; ++i) rig.send(withCrc("TS1 0077 TIME"));
+  TEST_ASSERT_EQUAL_UINT(0, rig.h.refreshTime());
+}
+
+// utc 0 = the radio must not take it: never synced, or a year the NMEA stream
+// would call invalid too (sync_policy.h), or past the 32-bit field.
+static void test_time_not_usable_is_zero() {
+  Rig rig;
+  rig.host.ownClock = true;
+  const std::string zero = withCrc("TS1 0070 OK 0 0");
+  rig.host.clock = TimeNow{false, 1765000000, 0, 0};
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{false, 1765000000, 0, 1764999000};  // not synced: whatever the rest says
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 1704067199, 0, 1704067000};  // 2023-12-31 23:59:59
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 1704067199, 500000, 1704067000};  // rounds up to 2024-01-01 00:00:00
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1704067200 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 0, 0, 0};
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, -5, 0, 0};
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 2147483647, 0, 2147483000};
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 2147483647 0").c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 2147483647, 500000, 2147483000};  // rounds past INT32_MAX
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  rig.host.clock = TimeNow{true, 2147483648LL, 0, 2147483000};
+  TEST_ASSERT_EQUAL_STRING(zero.c_str(), timeReply(rig).c_str());
+  // The skip minutes are NOT hidden: rtcAdjust skips them itself.
+  rig.host.clock = TimeNow{true, 1765065540, 0, 1765065000};  // 2025-12-06 23:59:00
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0070 OK 1765065540 0").c_str(), timeReply(rig).c_str());
+}
+
+// Every reply to TIME, OK or ER, is at most 30 bytes with its LF (a
+// monochrome radio's 32-byte RX ring takes it whole), and it is never paced.
+static void test_time_worst_case_fits() {
+  size_t longest = 0;
+  for (uint32_t id : {0x0000u, 0xFFFFu, 0x1234u}) {
+    for (int64_t sec : {0LL, 1704067200LL, 1999999999LL, 2147483647LL}) {
+      for (int64_t last : {0LL, 1LL, 1704067200LL, 2147483647LL}) {
+        Rig rig;
+        rig.host.ownClock = true;
+        rig.host.clock = TimeNow{true, sec, 0, last};
+        const std::string r = timeReply(rig, static_cast<uint16_t>(id));
+        TEST_ASSERT_TRUE(replyFits("TIME", r));
+        if (r.size() > longest) longest = r.size();
+      }
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT(kTimeReplyMax, longest);  // OK 2147483647 9
+  // The ER replies a TIME can get.
+  const std::string reqs[] = {withCrc("TS1 FFFF TIME X"), "TS1 FFFF TIME*0000\n", withCrc("TS2 FFFF TIME"),
+                              withCrc("TS1 FFFF  TIME"), withCrc("TS1 FFFF FOO")};
+  for (const std::string& q : reqs) {
+    Rig rig;
+    rig.host.now += 1000;
+    const std::string r = rig.send(q);
+    TEST_ASSERT_TRUE_MESSAGE(!r.empty() && r.size() <= kTimeReplyMax, r.c_str());
+  }
+  {
+    Rig rig;  // ER RATE
+    for (int i = 0; i < 10; ++i) rig.send(withCrc("TS1 0001 HELLO"));
+    const std::string r = rig.send(withCrc("TS1 FFFF TIME"));
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 FFFF ER RATE").c_str(), r.c_str());
+  }
+  {
+    Rig rig;  // ER PORTAL
+    rig.host.portal = true;
+    const std::string r = rig.send(withCrc("TS1 FFFF TIME"));
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 FFFF ER PORTAL").c_str(), r.c_str());
+    TEST_ASSERT_TRUE(r.size() <= kTimeReplyMax);
+  }
+  // A firmware that predates TIME answers ER UNKNOWN: 25 bytes.
+  TEST_ASSERT_TRUE(withCrc("TS1 FFFF ER UNKNOWN").size() <= kTimeReplyMax);
+}
+
+// TIME is an ordinary request: rate limited, refused during the portal,
+// allowed during an update, and it confirms a firmware on trial.
+static void test_time_rules() {
+  Rig rig;
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(rig.send(withCrc("TS1 0001 UBEGIN 1000 " + std::string(64, 'A'))).find(" OK 156 7*") == 8);
+  const int seen = rig.host.seen;
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0002 OK 1765000000 0").c_str(), rig.send(withCrc("TS1 0002 TIME")).c_str());
+  TEST_ASSERT_EQUAL_INT(seen + 1, rig.host.seen);
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+}
+
+// ------------------------------------------------------- pacing (§3.1) --
+
+static void test_rxwin_values() {
+  Rig rig;
+  const struct {
+    const char* req;
+    const char* reply;
+    uint8_t window;
+  } kCases[] = {{"RXWIN 16", "OK 16", 16},   {"RXWIN 200", "OK 200", 200}, {"RXWIN 0", "OK 0", 0},
+                {"RXWIN 15", "ER ARGS", 0},  {"RXWIN 24", "OK 24", 24},    {"RXWIN 201", "ER ARGS", 24},
+                {"RXWIN 1", "ER ARGS", 24},  {"RXWIN", "ER ARGS", 24},     {"RXWIN 24 1", "ER ARGS", 24},
+                {"RXWIN 00", "ER ARGS", 24}, {"RXWIN -16", "ER ARGS", 24}, {"RXWIN 4294967312", "ER ARGS", 24}};
+  for (const auto& c : kCases) {
+    rig.host.now += 1000;
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(withCrc(std::string("TS1 0100 ") + c.reply).c_str(),
+                                     rig.send(withCrc(std::string("TS1 0100 ") + c.req)).c_str(), c.req);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(c.window, rig.h.window(), c.req);
+  }
+  // A new handler (an ESP32 restart) starts with whole replies.
+  Rig fresh;
+  TEST_ASSERT_EQUAL_UINT8(0, fresh.h.window());
+}
+
+static std::string statusReply() { return withCrc("TS1 0102 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0"); }
+
+static void test_pieces_idempotent_any_offset() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  const std::string full = statusReply();
+  TEST_ASSERT_EQUAL_STRING(full.substr(0, 24).c_str(), rig.send(withCrc("TS1 0102 STATUS")).c_str());
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+  // The same offset twice (a lost piece), out of order, any byte offset.
+  TEST_ASSERT_EQUAL_UINT(86, full.size());
+  for (size_t off : {24u, 24u, 0u, 5u, 48u, 47u, 72u, 80u, 85u}) {
+    rig.host.now += 50;
+    const std::string want = full.substr(off, 24);
+    TEST_ASSERT_EQUAL_STRING(want.c_str(), rig.send("+" + std::to_string(off) + "\n").c_str());
+    TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Piece);
+  }
+  // Past the end, malformed: nothing.
+  for (const char* bad : {"+86\n", "+87\n", "+200\n", "+201\n", "+\n", "+01\n", "+-1\n", "+-0\n", "+abc\n",
+                          "+ 1\n", "++1\n", "+1 \n", "+99999999999\n", "+2147483648\n", "+24*\n"}) {
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("", rig.send(bad).c_str(), bad);
+    TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Noise);
+  }
+  // ... and a valid one still works after them.
+  TEST_ASSERT_EQUAL_STRING(full.substr(72, 24).c_str(), rig.send("+72\n").c_str());
+}
+
+static void test_pieces_expire_after_1s_without_plus() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  const std::string full = statusReply();
+  rig.send(withCrc("TS1 0102 STATUS"));
+  // Each "+" keeps it another second.
+  for (int i = 0; i < 5; ++i) {
+    rig.host.now += 999;
+    TEST_ASSERT_EQUAL_STRING(full.substr(24, 24).c_str(), rig.send("+24\n").c_str());
+  }
+  rig.host.now += 1000;
+  TEST_ASSERT_EQUAL_STRING("", rig.send("+24\n").c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+  // idle() drops it too (no + line needed).
+  rig.send(withCrc("TS1 0103 STATUS"));
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+  rig.host.now += 999;
+  rig.h.idle();
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+  rig.host.now += 1;
+  rig.h.idle();
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+}
+
+static void test_pieces_new_request_replaces() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 16"));
+  rig.send(withCrc("TS1 0102 STATUS"));
+  TEST_ASSERT_TRUE(rig.h.piecePending());
+  // TIME goes out whole and drops the paced STATUS.
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0103 OK 1765000000 0").c_str(), rig.send(withCrc("TS1 0103 TIME")).c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+  TEST_ASSERT_EQUAL_STRING("", rig.send("+16\n").c_str());
+  // A damaged line's ER CRC follows the window (22 bytes > 16).
+  const std::string crc = rig.send("TS1 0104 HELLO*0000\n");
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0104 ER CRC").substr(0, 16).c_str(), crc.c_str());
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Damaged);
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0104 ER CRC").substr(16).c_str(), rig.send("+16\n").c_str());
+  // Noise doesn't touch the pending reply.
+  rig.send(withCrc("TS1 0105 HELLO"));
+  rig.send("garbage\n");
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0105 OK 1 1.0.0 XIAO 5").substr(16, 16).c_str(), rig.send("+16\n").c_str());
+  // RXWIN 0: whole replies again; RXWIN's own reply is never paced.
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0106 OK 0").c_str(), rig.send(withCrc("TS1 0106 RXWIN 0")).c_str());
+  TEST_ASSERT_EQUAL_STRING(statusReply().substr(9).c_str(), rig.send(withCrc("TS1 0102 STATUS")).substr(9).c_str());
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+}
+
+// "+" lines are not requests: no rate limit, no trial confirmation, and with
+// no window set (an old-style client) nothing changes.
+static void test_plus_lines_are_not_requests() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 16"));
+  rig.send(withCrc("TS1 0102 STATUS"));
+  const int seen = rig.host.seen;
+  for (int i = 0; i < 50; ++i) TEST_ASSERT_EQUAL_UINT(16, rig.send("+16\n").size());
+  TEST_ASSERT_EQUAL_INT(seen, rig.host.seen);
+  // 8 more requests in the same second are let through (with RXWIN and
+  // STATUS, 10 in all).
+  for (int i = 0; i < 8; ++i) TEST_ASSERT_TRUE(rig.send(withCrc("TS1 0103 TIME")).find(" OK ") == 8);
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0103 ER RATE").c_str(), rig.send(withCrc("TS1 0103 TIME")).c_str());
+  Rig plain;
+  plain.host.now += 1000;
+  TEST_ASSERT_EQUAL_STRING("", plain.send("+0\n").c_str());
+  TEST_ASSERT_TRUE(plain.h.lastLine() == LineKind::Noise);
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0102 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0").c_str(),
+                           plain.send(withCrc("TS1 0102 STATUS")).c_str());
+}
+
+// A changing request's repeat gets its cached reply, paced the same way.
+static void test_paced_repeat_of_a_changing_request() {
+  Rig rig;
+  rig.host.now += 1000;
+  rig.send(withCrc("TS1 0100 RXWIN 16"));
+  const std::string req = withCrc("TS1 0101 FORGET 1 686F6D65");
+  const std::string first = rig.send(req);
+  const std::string rest = rig.send("+16\n");
+  TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK").c_str(), (first + rest).c_str());
+  rig.host.now += 100;
+  TEST_ASSERT_EQUAL_STRING(first.c_str(), rig.send(req).c_str());
+  TEST_ASSERT_EQUAL_STRING(rest.c_str(), rig.send("+16\n").c_str());
+  TEST_ASSERT_EQUAL_UINT(2, rig.nets.list().size());  // forgotten once
+}
+
+static void test_line_kinds() {
+  Rig rig;
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::None);
+  rig.host.now += 1000;
+  rig.send("hello\n");
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Noise);
+  rig.send(withCrc("TS1 0001 HELLO"));
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+  rig.send(withCrc("TS2 0001 HELLO"));
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Damaged);
+  rig.send(withCrc("TS1 0001  HELLO"));
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Damaged);
+  rig.send("TS1 0001 HELLO*0000\n");
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Damaged);
+  rig.send(withCrc("TS1 0002 FOO"));  // ER UNKNOWN: still a valid request
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
+  rig.host.portal = true;
+  rig.send(withCrc("TS1 0003 HELLO"));  // ER PORTAL: still a valid request
+  TEST_ASSERT_TRUE(rig.h.lastLine() == LineKind::Request);
 }
 
 // ------------------------------------------------------------ line reader --
@@ -2264,7 +2637,20 @@ int main(int, char**) {
   RUN_TEST(test_handler_may_send_sanity);
   RUN_TEST(test_vectors_resend_replies_fit);
   RUN_TEST(test_vectors_udatalost_never_sent);
+  RUN_TEST(test_vectors_pace);
   RUN_TEST(test_vectors_every_kind_used);
+  RUN_TEST(test_time_reads_the_clock_now);
+  RUN_TEST(test_time_refresh);
+  RUN_TEST(test_time_not_usable_is_zero);
+  RUN_TEST(test_time_worst_case_fits);
+  RUN_TEST(test_time_rules);
+  RUN_TEST(test_rxwin_values);
+  RUN_TEST(test_pieces_idempotent_any_offset);
+  RUN_TEST(test_pieces_expire_after_1s_without_plus);
+  RUN_TEST(test_pieces_new_request_replaces);
+  RUN_TEST(test_plus_lines_are_not_requests);
+  RUN_TEST(test_paced_repeat_of_a_changing_request);
+  RUN_TEST(test_line_kinds);
   RUN_TEST(test_line_reader);
   RUN_TEST(test_line_reader_limits);
   RUN_TEST(test_line_reader_wipe);

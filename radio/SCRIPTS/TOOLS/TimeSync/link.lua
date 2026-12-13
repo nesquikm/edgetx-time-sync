@@ -279,6 +279,13 @@ local SCHEMA = {
   UEND = { {} },
   UAPPLY = { {} },
   UABORT = { {} },
+  -- TIME: utc 0 = no time to use (never set the clock from it); age = hours since the sync, 0..9
+  TIME = { { { "utc", T.uint }, { "age", function(f) if M.dec_int(f, 0, 9) then return f end end } } },
+  -- RXWIN: the reply window now in force, 0 (whole replies) or 16..200 (spec §3.1)
+  RXWIN = { { { "w", function(f)
+    local v = M.dec_int(f, 0, 200)
+    if v and (v == 0 or v >= 16) then return f end
+  end } } },
 }
 M.COMMANDS = SCHEMA
 local ER_NUMBER = { GAP = true, SIZE = true, VERSION = true }

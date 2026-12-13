@@ -1,33 +1,76 @@
 # Lua link: managing the ESP32 from the radio (protocol v1)
 
-The **Lua link** is an optional second serial connection between the ESP32 and the radio's spare **AUX2** header
-(`USART3`). With it, an EdgeTX tool script on the radio (*SYS → Apps → TimeSync*) shows the sync status and edits
-the saved Wi-Fi networks, without opening the radio and without the Wi-Fi setup portal. The portal stays available;
-both edit the same list. Wiring: [electrical.md §3](electrical.md#3-optional-lua-link-on-aux2). Bench testing
-without a radio: [README](../README.md#bench-test-before-installing-flipper-zero).
+The **Lua link** is an optional second serial connection between the ESP32 and the radio's **LUA port**: the serial
+port set to mode *LUA* in *SYS → Hardware* (EdgeTX allows one). On the colour radios this was built on that is the
+spare **AUX2** header (`USART3`), next to the GPS stream on AUX1; monochrome radios have a single AUX port, so there
+the LUA port is the only one (§1.1, `TIME` in §4). This page says "the LUA port" wherever any radio is meant, and
+names AUX1/AUX2 only for the colour-radio wiring and tool. With it, an EdgeTX tool script on the radio (*SYS → Apps →
+TimeSync*) shows the sync status and edits the saved Wi-Fi networks, without opening the radio and without the Wi-Fi
+setup portal. The portal stays available; both edit the same list.
+Wiring: [electrical.md §3](electrical.md#3-optional-lua-link-on-aux2). Bench testing without a radio:
+[README](../README.md#bench-test-before-installing-flipper-zero).
 
 This page is the **specification**. Three implementations follow it and are tested against the same vectors,
-[`test/vectors/lua_link.txt`](../test/vectors/lua_link.txt), so they cannot drift apart:
+[`test/vectors/lua_link.txt`](../test/vectors/lua_link.txt), so they cannot drift apart: the C++ unit tests, the
+Lua tests and `tools/lua_link.py --self-test` each read every record of it (framing, values, exchanges with a
+fixture, re-sends, firmware-update losses, and the reply pacing of §3.1: `pace` records), and each fails on a
+record kind it doesn't know:
 
 | Side | Code | Tests |
 |---|---|---|
-| ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), glue in `src/main.cpp` | `test/test_lua_link` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`); on the bench also in EdgeTX Companion's simulator, with its AUX2 mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
+| ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), `link_pin.h` (auto mode, §1.1), glue in `src/main.cpp` | `test/test_lua_link`, `test/test_link_pin` (native) |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
 | Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero), a client like the radio's tool: it needs a real ESP32 | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
 
-- AUX2 in EdgeTX mode **LUA**: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's default for LUA ports,
+- The LUA port: **115200 baud, 8N1**, 3.3 V TTL, no flow control (EdgeTX's default for LUA ports,
   `LUA_DEFAULT_BAUDRATE`; a script could change it with `setSerialBaudrate()`, and this one never does).
 - The ESP32 uses its **UART0**, routed through the GPIO matrix to RX = GPIO20 (XIAO `D7`) and TX = GPIO6 (XIAO `D4`)
-  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to AUX2 (a 5-pin header: GND, 5V,
-  RX, TX, CS): GND; ESP32 TX → 1 kΩ → radio RX; radio TX → 1 kΩ → small-signal Schottky (band towards the radio) →
-  ESP32 RX. **Never AUX2's 5V or CS.** The diode
+  ([electrical.md §3](electrical.md#3-optional-lua-link-on-aux2)). Three wires to the LUA port (on the colour radios'
+  AUX2, a 5-pin header: GND, 5V, RX, TX, CS): GND; ESP32 TX → 1 kΩ → radio RX; radio TX → 1 kΩ → small-signal
+  Schottky (band towards the radio) → ESP32 RX. **Never the header's 5V or CS.** The diode
   stops the radio's idle-high TX from back-powering an unpowered ESP32; the internal pull-up on RX makes the high
   level, so an unconnected RX idles high and reads nothing.
-- The link is **optional**: with nothing wired, the firmware behaves as before. It only ever speaks in reply to a
-  valid request, so an unconnected TX pin just idles high.
+- The link is **optional**: with nothing wired, the firmware behaves as before. The link itself only ever speaks in
+  reply to a request; what an unconnected TX pin carries besides is the NMEA stream of auto mode (§1.1).
 - Not in the CRSF builds (`-DTSYNC_MODE_CRSF`): the module bay has no second UART, so the link is compiled out.
+
+### 1.1 Auto mode: NMEA on the link's TX pin until a link client talks
+
+The ESP32-C3 has two UARTs: UART1 sends the NMEA stream (9600 baud, GPIO21), UART0 is the link (115200, TX GPIO6).
+In **auto mode** the link's TX pin (GPIO6) carries **the same NMEA stream as GPIO21** whenever no link client is
+there, so one wire serves either kind of radio: a port in mode *GPS* gets NMEA, a port in mode *LUA* gets the link.
+Through the GPIO matrix one UART signal can drive both pins; the pin is switched between UART1's and UART0's TX
+signal, never cut in the middle of a byte.
+
+- **From power-up**, GPIO6 carries NMEA (sentence for sentence what GPIO21 carries, at 9600).
+- **To the link:** the first **valid request** (a `TS1` frame with a correct CRC, §2; whatever its command, and
+  even if its reply is an `ER`) moves the pin to the link. The NMEA task does it before its next sentence pair,
+  after UART1 has sent its last byte, so no sentence is cut (≤ 100 ms, the NMEA period). The ESP32 then sends a lone
+  **LF** at 115200 (it ends whatever NMEA junk the radio's line buffer holds), waits **100 ms** (the radio's script
+  reads its buffer about every 50 ms), and sends one more **LF** and the reply. For `TIME` the reply is built again
+  at that moment, so it carries the clock as it is when it goes out. The first reply of a session thus arrives
+  within ~0.3 s, well within a client's 1 s timeout.
+- **Only valid requests count.** Noise, damaged frames (`ER CRC`/`FORMAT`/`VERSION`) and `+` lines (§3.1) never
+  move the pin; while it carries NMEA the ESP32 sends no reply to them at all. A radio whose port is in *GPS* mode
+  sends UBX and `$PUBX` configuration messages (EdgeTX's GPS auto-detection, at each baud rate it tries): none of it
+  is a `TS1` frame with a valid CRC, so a GPS-mode radio never takes the pin.
+- **Back to NMEA:** after **90 s** without a valid request (`TSYNC_LINK_AUTO_HOLD_S`; the background `TIME` poll of
+  a monochrome radio runs every ~65 s, so it keeps the link), once the last reply is out the pin goes back to NMEA
+  at the next sentence pair: whole sentences, with the stream's usual timing.
+- **No gap over 200 ms** on the pin while it carries NMEA (EdgeTX's GPS driver changes its baud rate after 200 ms of
+  silence): it is the 100 ms stream of GPIO21; the switch back starts with a whole pair.
+- The ESP32's USB log reports every change: `[link] GPIO6: Lua link, 115200 baud (...)` and
+  `[link] GPIO6: NMEA, 9600 baud (no valid link request for 90 s)`.
+- On by default in the NMEA builds (`TSYNC_LINK_AUTO_NMEA`, default = `TSYNC_LUA_LINK`); `-DTSYNC_LINK_AUTO_NMEA=0`
+  keeps GPIO6 idle until the first request, as before. The CRSF builds have neither.
+- A radio's port in **LUA** mode receives the 9600-baud NMEA as noise at 115200 until it sends its first request.
+  The clients drain their receive buffer before each request and ignore lines that aren't frames, so they need no
+  change. `tools/check_nmea.py` reads the pin at 9600 like GPIO21 (bench test).
+- Tested in `test/test_link_pin` (a timed model of both ESP32 tasks, a monochrome radio's 32-byte receive ring and
+  EdgeTX's GPS auto-detection: the switch at every phase of the NMEA period, the hold time, a GPS-mode radio that
+  locks and never moves the pin, random noise). 🟡 Not yet measured on hardware.
 
 ## 2. Lines
 
@@ -50,11 +93,15 @@ TS1 <id> <word> [<field> ...]*<crc>\n
 Why these choices:
 - **LF only.** EdgeTX's `serialRead()` returns at the first `\n` *or* `\r` (`lua/api_general.cpp`); a CR would split
   a line in two. Receivers treat a CR like an LF (an empty line is ignored), senders never send one.
-- **Replies ≤ 200 bytes, one request at a time.** The AUX2 receive buffer on the radio is a 512-byte ring with no
-  overflow detection (filled by circular DMA; it is empty when its read and write positions meet, so it holds at most
-  511 unread bytes: more than 511 are silently overwritten, `stm32_serial_driver.cpp`,
-  [electrical.md §3.1](electrical.md#31-what-the-radio-offers)), and it fills even while no script reads it. The ESP32
-  never sends anything unasked, so at most one reply is ever in flight; lists are read one entry per request.
+- **Replies ≤ 200 bytes, one request at a time.** The LUA port's receive buffer on the radio is a ring with no
+  overflow detection, filled by circular DMA even while no script reads it (it is empty when its read and write
+  positions meet, so it holds one byte less than its size: more are silently overwritten, `stm32_serial_driver.cpp`,
+  [electrical.md §3.1](electrical.md#31-what-the-radio-offers)). Its size: **512 bytes on colour radios with SDRAM**
+  (511 usable), **32 bytes on monochrome radios** (31 usable). A script reads it about every 50 ms. The link sends
+  nothing unasked (only replies, pieces of replies when asked, §3.1, and in auto mode the NMEA stream before the
+  first request, §1.1), so at most one reply is ever in flight; lists are read one entry per request. A 200-byte
+  reply fits a 512-byte ring; on a 32-byte ring a client asks for replies in pieces (§3.1). `TIME`'s reply (≤ 30
+  bytes) fits whole.
 - **CRC-16, not CRC-32.** EdgeTX 2.12 runs Lua 5.3 with 32-bit integers and single-precision floats
   (`LUA_32BITS`); a 16-bit CRC needs no sign or precision tricks there.
 
@@ -78,7 +125,8 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 ## 3. The exchange
 
 - The **radio is the master**: it sends one request, waits for its reply, and only then sends the next.
-- The **ESP32 only ever sends replies**, and one reply per request at most.
+- The **ESP32 only ever sends replies**, and one reply per request at most (a paced reply comes in pieces, each one
+  asked for, §3.1).
 - Timeout: a client waits **1 s** for a reply, then re-sends the **same line** (same id). A changing command may take
   a few hundred ms when it writes flash.
 - **Re-sends.** A client re-sends the same line (same id), and only in these cases:
@@ -99,7 +147,9 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 ### What the ESP32 does with a line
 
 1. A line that doesn't start with `TS`, a digit and a space, or that is longer than 240 bytes, is **ignored**
-   (noise; e.g. a boot log). No reply. So is a line whose bytes stop for **1 s** or more before its LF: the bytes
+   (noise; e.g. a boot log). No reply. The one exception is a **`+<offset>` line** (§3.1): it asks for a piece of
+   the pending paced reply, is not a request (no id, no CRC, no rate limit, doesn't move the auto-mode pin) and gets
+   that piece or nothing. So is a line whose bytes stop for **1 s** or more before its LF: the bytes
    after the gap start a new line. A sender writes each line in one go, and a client re-sends the whole line after
    1 s without a reply anyway.
 2. A line in that shape whose id isn't 4 hex digits is ignored. No reply.
@@ -126,6 +176,35 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 11. Otherwise the command runs (§4, §7).
 
 `ER` replies: `TS1 <id> ER <CODE> [<detail>]*<crc>`.
+
+### 3.1 Reply pacing for small receive buffers: `RXWIN` and `+<offset>`
+
+A monochrome radio's LUA port buffers only 31 bytes (§2), and its script reads them about every 50 ms; most replies
+are longer. So a client may ask the ESP32 to hand replies out in pieces:
+
+1. `RXWIN <w>` (§4) sets the **window** w: **16–200** bytes, or **0** = off (whole replies, the power-up state). The
+   monochrome tool uses 24. The window is ESP32 RAM: a restart (power, portal, `UAPPLY`) forgets it. A client sends
+   `RXWIN` **first, before `HELLO`**, and again **after any timeout**, before re-sending (the ESP32 may have
+   restarted). Firmware without pacing answers `ER UNKNOWN` (25 bytes: it fits a 32-byte ring), so the client can
+   say "update the ESP32".
+2. With a window set, a reply of **at most w bytes** goes out whole, and a longer one goes out as its **first w
+   bytes at once**. The rest stays **pending**: a line **`+<offset>\n`** (offset decimal, no leading zeros, below
+   the reply's length) gets bytes `[offset, offset + w)` of it, or fewer at its end. A `+` line is **idempotent**:
+   a lost piece is asked for again with the same offset. A `+` line with nothing pending, a bad or too large offset,
+   or any other form gets no reply.
+3. Joined, the pieces are **byte for byte the reply without pacing** (same id, CRC and LF): the client's line
+   parser and every rule of §2–3 stay as they are; reassembly is concatenation up to the LF.
+4. A pending reply is kept until **1 s passes without a `+` line** (each `+` restarts the second) or the next
+   request replaces it; after that a `+` gets nothing, and the client's normal timeout and re-send (same id, so the
+   replay cache of step 8 holds) recover.
+5. `+` lines are **exempt from the rate limit** (a 200-byte reply needs 8 more pieces at w = 24) and never count
+   as requests (§1.1).
+6. **Exempt from pacing:** the replies to `TIME` and `RXWIN` (≤ 30 bytes), `OK` or `ER`, always go out whole. Every
+   other reply follows the window, `ER` replies to damaged lines included.
+
+A client reads a piece, and when no LF has come yet, sends `+<bytes so far>`; with w = 24 a 90-byte `STATUS` takes
+4 pieces (~200 ms at one piece per 50 ms tick). The `pace` records of the vectors give replies with their pieces.
+`tools/lua_link.py --rxwin W` emulates such a client from a computer.
 
 | Code | Meaning | Retry? |
 |---|---|---|
@@ -193,6 +272,32 @@ they come out negative. That is also when this firmware stops syncing ([README](
 guard then leaves the radio's clock alone). Both clients accept a negative `utc` or `last` and show it as
 invalid (the radio tool's Status page too: the reply is not malformed); a firmware built on a 64-bit-`time_t` core
 would need a new protocol version with wider fields.
+
+### `TIME`: the clock, for the radio to set its own
+
+→ `OK <utc> <age>`. Read-only, repeatable, allowed at any time (also during a firmware update; during the portal
+it gets `ER PORTAL` like everything else).
+
+| Field | Meaning |
+|---|---|
+| `utc` | the ESP32's UTC time, Unix seconds, **read from its clock as the reply goes out**, rounded to the nearest second; **`0` when it has none the radio may use**: no NTP sync since power-up, or a year outside 2024–2099 (the range in which the NMEA stream calls its time valid), or past 2038-01-19 (the 32-bit field) |
+| `age` | whole hours since the last NTP sync, **0–9** (9 = nine or more) |
+
+The whole reply is at most **30 bytes** (`TS1 FFFF OK 2147483647 9*XXXX` and its LF), so it fits a monochrome
+radio's 31-byte ring without pacing, and it is never paced (§3.1). `TIME` needs no `RXWIN` first.
+
+**The radio's rule:** push the time into the radio's clock **only when `utc` ≠ 0**. With `utc` = 0 (the ESP32 is
+not synced) the radio leaves its clock alone: never a stale or unsynced time. Otherwise it treats `utc` as it
+would a GPS time (EdgeTX's `rtcAdjust` keeps the clock unless it is more than 20 s off, so the read's latency of
+up to ~0.1 s does not matter). `age` is for display; the ESP32's clock drifts a few seconds a day, far inside
+that threshold. A background script asks every ~65 s, drains the receive buffer first, and reads the reply within
+1 s (§3); the ESP32 may need up to ~0.3 s for its first reply after a pause (§1.1).
+
+### `RXWIN <w>`: the reply window
+
+`w` = `0` (whole replies) or `16`–`200` → `OK <w>`; anything else (missing, extra fields, not an integer of §2,
+another value) → `ER ARGS` and the window stays. See §3.1. Read-only in the sense of steps 8–9 (no flash write,
+no replay cache), allowed at any time. Its reply is never paced.
 
 ### `NET <i>`: one entry of the priority list
 
@@ -339,7 +444,7 @@ replay cache.
 - **Silent during the portal**: requests get `ER PORTAL` and nothing else happens. The portal ends in a restart.
 - **The boot.** UART0 is started early in `setup()`, so its TX pin idles high from then on; replies only start once
   `loop()` runs. Before that the ESP32's ROM prints its boot banner on **GPIO21** (the NMEA line, as before), not on
-  the link's TX. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
+  the link's TX. In auto mode (§1.1) the link's TX pin carries the NMEA stream from the end of `setup()` on. A crash dump (panic handler) would come out on the link's TX: the radio's tool ignores such lines
   (no `TS` frame, no valid CRC).
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
   when you ask for it from the radio. Don't run them in flight.
@@ -348,7 +453,7 @@ replay cache.
 
 `radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* as
 **TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), colour screen. Set **AUX2 = LUA** in *SYS →
-Hardware* first (only one port can be in LUA mode). Screens:
+Hardware* first (only one port can be in LUA mode; AUX2 is the LUA port of §1 on these radios). Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
@@ -385,7 +490,7 @@ Hardware* first (only one port can be in LUA mode). Screens:
   with a progress bar and *Cancel*, and the result (§7).
 - **Wipe**: with a confirmation.
 
-The tool drains the AUX2 receive buffer when it starts (bytes that arrived while no script read them), polls
+The tool drains the LUA port's receive buffer when it starts (bytes that arrived while no script read them), polls
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
 simulator; the ESP32 is powered from AUX1 anyway).
 
@@ -488,7 +593,7 @@ UABORT                        -> OK                 (discard, any time)
    to can't write anything wrong; at worst it costs a restart. `UEND` reads the whole slot
    back (well under 1 s): the radio tool allows 3 × 1 s, `tools/lua_link.py` 3 × 5 s. Five restarts in a row without
    progress: give up (`UABORT`).
-4. **The radio's TX FIFO**: EdgeTX's AUX2 transmit FIFO is a 512-byte ring that holds 511 and drops what doesn't fit.
+4. **The radio's TX FIFO**: EdgeTX's LUA-port transmit FIFO (on the colour radios) is a 512-byte ring that holds 511 and drops what doesn't fit.
    The tool keeps an estimate (bytes written minus 11 bytes/ms since the last write, counting only d − 1 of the d
    10 ms ticks `getTime()` moved: a reading can be up to one tick ahead of real time) and writes a line only if the
    estimate plus the line stays ≤ 480 bytes: in practice two, then one `UDATA` line per `run()` (~50 ms), alternating.
@@ -557,7 +662,7 @@ request confirms it anyway).
 
 ### 7.6 Why not faster
 
-The bottleneck is the radio, not the baud rate: EdgeTX's AUX2 transmit FIFO holds 511 bytes and a tool runs about
+The bottleneck is the radio, not the baud rate: EdgeTX's LUA-port transmit FIFO holds 511 bytes and a tool runs about
 every 50 ms, so a script can hand over at most ~10 KB/s whatever the baud rate; at 115200 baud the UART already
 drains 576 bytes per 50 ms. A higher baud rate (`setSerialBaudrate()` plus a matching switch on the ESP32) would
 mostly let the tool's cautious FIFO estimate send two lines every tick instead of 1.5: ~30 % at most, for a second

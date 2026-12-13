@@ -1,5 +1,7 @@
 #include "link_handler.h"
+#include "civil_time.h"
 #include "secure_zero.h"
+#include "sync_policy.h"
 
 #include <string.h>
 
@@ -155,6 +157,16 @@ int32_t clampInt(uint32_t v) { return static_cast<int32_t>(v > 0x7FFFFFFF ? 0x7F
 
 }  // namespace
 
+void LinkHost::timeNow(TimeNow& t) {
+  Status s;
+  memset(&s, 0, sizeof s);
+  status(s);
+  t.synced = s.synced;
+  t.sec = s.utc;
+  t.usec = 0;
+  t.lastSync = s.last;
+}
+
 Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn, size_t builtInCount,
                  const LinkInfo& info, update::Flash* flash)
     : host_(host),
@@ -175,14 +187,22 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       cacheMs_(0),
       cacheLen_(0),
       reply_(cacheReply_),
-      update_(flash, info.board, variantOf(info)) {
+      update_(flash, info.board, variantOf(info)),
+      lastLine_(LineKind::None),
+      window_(0),
+      pendLen_(0),
+      pendMs_(0),
+      timeOk_(false),
+      timeId_(0) {
   cacheReply_[0] = 0;
+  pend_[0] = 0;
   memset(rateMs_, 0, sizeof rateMs_);
 }
 
 void Handler::idle() {
   const uint32_t now = host_.nowMs();
   if (reader_.partial() && now - lastByteMs_ >= kLineIdleMs) reader_.wipe();
+  if (pendLen_ > 0 && now - pendMs_ >= kPieceKeepMs) pendLen_ = 0;
   update_.tick(now);
 }
 
@@ -203,7 +223,8 @@ Handler::Cmd Handler::command(const Frame& f) {
                {"SCANR", Cmd::ScanR}, {"ADD", Cmd::Add},       {"FORGET", Cmd::Forget}, {"UP", Cmd::Up},
                {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"DIAG", Cmd::Diag},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
                {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}, {"UINFO", Cmd::UInfo}, {"UBEGIN", Cmd::UBegin},
-               {"UDATA", Cmd::UData}, {"UEND", Cmd::UEnd},     {"UAPPLY", Cmd::UApply}, {"UABORT", Cmd::UAbort}};
+               {"UDATA", Cmd::UData}, {"UEND", Cmd::UEnd},     {"UAPPLY", Cmd::UApply}, {"UABORT", Cmd::UAbort},
+               {"TIME", Cmd::Time},   {"RXWIN", Cmd::RxWin}};
   for (const auto& c : kCmds) {
     if (is(f, c.word)) return c.cmd;
   }
@@ -262,8 +283,46 @@ size_t Handler::error(uint16_t id, const char* code, const char* detail) {
 }
 
 size_t Handler::handleLine(const char* line, size_t len) {
+  timeOk_ = false;
+  if (len > 0 && line[0] == '+') return piece(line, len);
+  bool exempt = false;
+  const size_t n = answer(line, len, &exempt);
+  return n > 0 ? pace(n, exempt) : 0;
+}
+
+size_t Handler::pace(size_t n, bool exempt) {
+  pendLen_ = 0;  // a new reply replaces any older one
+  if (window_ == 0 || exempt || n <= window_) return n;
+  memcpy(pend_, reply_, n);
+  pend_[n] = 0;
+  pendLen_ = n;
+  pendMs_ = host_.nowMs();
+  reply_ = pend_;
+  return window_;
+}
+
+// "+<offset>": decimal, no leading zeros, below the pending reply's length.
+// Anything else, or nothing pending: no reply.
+size_t Handler::piece(const char* line, size_t len) {
+  lastLine_ = LineKind::Noise;
+  const uint32_t now = host_.nowMs();
+  if (pendLen_ > 0 && now - pendMs_ >= kPieceKeepMs) pendLen_ = 0;
+  int32_t off = 0;
+  if (pendLen_ == 0 || !decodeInt(line + 1, len - 1, 0, static_cast<int32_t>(kMaxReplyLine), &off) ||
+      static_cast<size_t>(off) >= pendLen_) {
+    return 0;
+  }
+  pendMs_ = now;
+  lastLine_ = LineKind::Piece;
+  reply_ = pend_ + off;
+  const size_t left = pendLen_ - static_cast<size_t>(off);
+  return left < window_ ? left : window_;
+}
+
+size_t Handler::answer(const char* line, size_t len, bool* exempt) {
   Frame f;
   const Parse p = parseLine(line, len, kMaxRequestLine, kMaxRequestFields, f);
+  lastLine_ = p == Parse::Ok ? LineKind::Request : p == Parse::Ignore ? LineKind::Noise : LineKind::Damaged;
   if (p == Parse::Ignore) return 0;
   switch (p) {
     case Parse::BadCrc:
@@ -285,6 +344,7 @@ size_t Handler::handleLine(const char* line, size_t len) {
   // get ER RATE.
   const uint32_t now = host_.nowMs();
   const Cmd c = command(f);
+  *exempt = c == Cmd::Time || c == Cmd::RxWin;
   if (c != Cmd::UData && !rateAllow(now)) return error(f.id, "RATE");
   if (host_.portalRunning()) return error(f.id, "PORTAL");
   host_.requestSeen();  // the link works: a firmware on trial confirms itself
@@ -421,10 +481,58 @@ size_t Handler::run(Cmd c, const Frame& f) {
       update_.abort();
       out_.begin(f.id, "OK");
       return finish(f.id);
+    case Cmd::Time:
+      return doTime(f);
+    case Cmd::RxWin:
+      return doRxWin(f);
     case Cmd::Unknown:
       break;
   }
   return error(f.id, "UNKNOWN");
+}
+
+// TIME: the clock as it is now, rounded to the nearest second, or 0 when the
+// radio must not take it (no NTP sync since power-up, or a year outside what
+// the NMEA stream would call valid). Age: whole hours since the last sync.
+size_t Handler::doTime(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  TimeNow t;
+  memset(&t, 0, sizeof t);
+  host_.timeNow(t);
+  const int64_t utc = t.sec + (t.usec >= 500000 ? 1 : 0);
+  const bool usable = t.synced && utc > 0 && utc <= INT32_MAX && yearIsReportable(utcFromUnix(utc, 0).year);
+  int64_t age = 0;
+  if (usable && t.lastSync > 0 && t.lastSync <= utc) {
+    age = (utc - t.lastSync) / 3600;
+    if (age > kTimeAgeMaxH) age = kTimeAgeMaxH;
+  }
+  out_.begin(f.id, "OK");
+  out_.integer(usable ? static_cast<int32_t>(utc) : 0);
+  out_.integer(static_cast<int32_t>(age));
+  const size_t n = finish(f.id);
+  timeOk_ = true;
+  timeId_ = f.id;
+  return n;
+}
+
+size_t Handler::refreshTime() {
+  if (!timeOk_ || lastLine_ != LineKind::Request) return 0;
+  Frame f;
+  memset(&f, 0, sizeof f);
+  f.id = timeId_;
+  return doTime(f);  // TIME replies are never paced
+}
+
+// RXWIN <w>: 0 (whole replies) or kWindowMin..kWindowMax.
+size_t Handler::doRxWin(const Frame& f) {
+  int32_t w = 0;
+  if (f.fields != 1 || !decodeInt(f.field[0], f.fieldLen[0], 0, kWindowMax, &w) || (w != 0 && w < kWindowMin)) {
+    return error(f.id, "ARGS");
+  }
+  window_ = static_cast<uint8_t>(w);
+  out_.begin(f.id, "OK");
+  out_.integer(w);
+  return finish(f.id);
 }
 
 size_t Handler::doStatus(const Frame& f) {
