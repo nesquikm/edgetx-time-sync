@@ -609,6 +609,11 @@ static void test_sector_chunks() {
   TEST_ASSERT_FALSE(Session::sectorChunk(25, 10000));  // 3900..4055
   TEST_ASSERT_TRUE(Session::sectorChunk(26, 10000));   // 4056..4211: crosses 4096
   TEST_ASSERT_FALSE(Session::sectorChunk(27, 10000));
+  // At the bound: 4056 bytes are 26 chunks, so 25 is the last (it ends the
+  // image) and 26 is past it, although its range would cross 4096.
+  TEST_ASSERT_TRUE(Session::sectorChunk(25, 4056));
+  TEST_ASSERT_FALSE(Session::sectorChunk(26, 4056));
+  TEST_ASSERT_FALSE(Session::sectorChunk(27, 4056));
   TEST_ASSERT_FALSE(Session::sectorChunk(64, 1000000));  // ends at 10140
   TEST_ASSERT_TRUE(Session::sectorChunk(1023, 159744));  // ends exactly at 159744 = 39 sectors
   TEST_ASSERT_TRUE(Session::sectorChunk(1023, 1000000));
