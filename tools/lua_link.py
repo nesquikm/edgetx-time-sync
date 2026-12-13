@@ -15,8 +15,6 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
   - GND <-> GND. Never connect the adapter's (or a Flipper's) 3.3 V / 5 V pins.
   - A Flipper Zero works as the adapter: GPIO -> USB-UART Bridge, pins 13 (TX) / 14 (RX),
     baud rate fixed at 115200 (not "Host").
-  - Or no hardware at all: EdgeTX Companion's simulator with AUX2 (LUA mode) mapped to
-    a host serial port.
 
     python3 tools/lua_link.py /dev/ttyUSB0 status        # needs: pip install pyserial
     python3 tools/lua_link.py /dev/cu.usbmodemflip_XXX1 list

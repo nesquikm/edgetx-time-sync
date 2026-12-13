@@ -205,9 +205,9 @@ Over USB:
 `pio run -t upload` and an [update over the Lua link](#updating-the-firmware-from-the-radio) keep the settings too.
 
 > ⚠️ **`update-<env>.bin` goes at 0xe000, never at 0x0.** Written at 0x0 it overwrites the bootloader and the board
-> stops booting (no USB log, the SuperMini's LED stays dark), although the flasher reports success. Nothing is
-> damaged: flash `merged-<env>.bin` at **0x0** (BOOT-button dance if the flasher doesn't connect) and it boots again,
-> with the settings erased as above.
+> stops booting (the USB log shows only the chip's ROM repeating `invalid header: 0x00000001`; the SuperMini's blue
+> LED stays dark), although the flasher reports success. Nothing is damaged: flash `merged-<env>.bin` at **0x0**
+> (BOOT-button dance if the flasher doesn't connect) and it boots again, with the settings erased as above.
 
 ### Build and flash with PlatformIO
 
@@ -426,8 +426,9 @@ Not tried on hardware yet.
 2. Copy it to the SD card into **`/SCRIPTS/TOOLS/TimeSync/update/`** (create the folder; not `/FIRMWARE`, which is
    the radio's own). Update the tool's Lua files from the same release or commit too.
 3. *SYS → Apps → TimeSync → **Update firmware***. The tool lists the files there with what they are; a file for the
-   other board, a CRSF build, a merged image or a damaged header is greyed out with the reason. Pick one: it shows
-   the installed and the new version (the same version asks whether to reinstall) and the expected time.
+   other board, a CRSF build, a merged image, an `update-*.bin` or a damaged header is greyed out with the reason.
+   Pick one: it shows the installed and the new version (the same version asks whether to reinstall) and the expected
+   time.
 4. Wait **about 4 minutes** (~935 KB at ~4.1 KB/s, 🟡 modelled): a bar, the speed and the time left. *Cancel* stops
    it at any point before the switch; the old firmware stays.
 5. The ESP32 checks the image (the SHA-256 of what it received, the image's own checks), switches, restarts, and the
@@ -441,8 +442,9 @@ What protects you:
   352 bytes, before anything is written.
 - **Rollback**: a newly installed firmware must prove that its Lua link works (the tool's first request after the
   restart does that). If it doesn't within 5 minutes (`TSYNC_UPDATE_TRIAL_S`), or the ESP32 is reset before that,
-  the bootloader starts the previous firmware again and the tool says it was rolled back. So switching the radio off
-  right after an update also brings the old firmware back: harmless, update again.
+  the bootloader starts the previous firmware again: the tool says it was rolled back if that happens while it
+  waits; otherwise the Update page says so later, with the old version running. So switching the radio off right
+  after an update also brings the old firmware back: harmless, update again.
 - A firmware whose link works but that is broken in some other way stays installed: recovery is USB flashing
   (`update-<env>.bin` at 0xe000, which keeps the settings), with the radio open as for the first install.
 - During the update Wi-Fi is off (the tool waits until a running sync is over) and the NMEA output keeps going; a
@@ -711,7 +713,7 @@ against `check_nmea.py`.)
 | TimeSync tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off |
 | Update: the file is greyed out | Its reason is shown: use `firmware-<env>.bin` for **your** board (not `merged-*.bin` or `update-*.bin`, which are for USB, not a CRSF build); a too-big or damaged file needs a fresh copy |
 | Flashed over USB, but the old firmware still runs (the tool or the USB log shows the old version, or NMEA instead of CRSF) | An app image (`firmware-*.bin`) written at 0x10000: after an odd number of successful (confirmed) updates over the Lua link the boot selection points at the second app slot (0x150000), so the old firmware keeps booting and esptool still reports success. Flash `update-<env>.bin` at **0xe000** (keeps the settings) or `merged-<env>.bin` at **0x0** (erases them): both reset the boot selection |
-| Flashed over USB, and now the board doesn't boot (no USB log, the SuperMini's LED stays dark) | `update-*.bin` written at 0x0 overwrites the bootloader. Nothing is damaged: flash `merged-<env>.bin` at **0x0** (BOOT-button dance if the flasher doesn't connect); that erases the settings. `update-*.bin` belongs at **0xe000** |
+| Flashed over USB, and now the board doesn't boot (the USB log shows only the ROM repeating `invalid header: 0x00000001`; the SuperMini's blue LED stays dark) | `update-*.bin` written at 0x0 overwrites the bootloader. Nothing is damaged: flash `merged-<env>.bin` at **0x0** (BOOT-button dance if the flasher doesn't connect); that erases the settings. `update-*.bin` belongs at **0xe000** |
 | Saved networks and the portal password gone after a USB flash | `merged-*.bin` at 0x0 erases the settings area: set them up again in the portal (an open first setup). Next time update with `update-<env>.bin` at **0xe000**, `pio run -t upload` or over the Lua link |
 | Update: "too old to update from the radio" | The ESP32 runs firmware from before link updates: flash it over USB once (`update-<env>.bin` at 0xe000 keeps its settings) |
 | Update: "rolled back" | The new firmware crashed or was reset before the tool confirmed it (or, seen later on the Update page, nothing used the link within 5 min of the restart, or the radio went off first): the old one runs again. Retry with the tool kept open; if it rolls back again, check that firmware on the bench (`lua_link.py update`, USB log) |

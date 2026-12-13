@@ -12,8 +12,8 @@ This page is the **specification**. Three implementations follow it and are test
 | Side | Code | Tests |
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), glue in `src/main.cpp` | `test/test_lua_link` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
-| Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero, the Companion simulator via its Tools → Serial Ports menu) | `tools/lua_link.py --self-test`, `test/python/` |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua` (+ `link.lua`, `selftest.lua`, `update.lua`); on the bench also in EdgeTX Companion's simulator, with its AUX2 mapped to a USB-UART adapter wired to a real ESP32 (README, bench kit (d)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API) |
+| Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero), a client like the radio's tool: it needs a real ESP32 | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
 
@@ -330,7 +330,7 @@ replay cache.
 - **Flash writes and the NMEA stream.** On the single-core ESP32-C3 a flash write disables the cache, so no task runs
   from flash until it ends; the UART keeps sending what is already in its 128-byte hardware FIFO. EdgeTX switches its
   GPS baud rate after ~200 ms without a byte. So a changing command waits for the NMEA task to queue a sentence pair
-  (at most ~100 ms (120 ms timeout)) and starts writing right after it: the ~82 ms the pair takes on the wire then
+  (~100 ms, 120 ms at most) and starts writing right after it: the ~82 ms the pair takes on the wire then
   count towards the stall, and the line goes quiet only if the write takes more than ~280 ms. A typical NVS write
   takes a few ms; one that has to erase a 4 KB sector takes typically tens of ms, rarely more (flash datasheets allow
   a few hundred ms per sector erase). If it ever exceeds that, EdgeTX cycles its baud rates and re-locks within ~10 s
@@ -417,7 +417,7 @@ The descriptor is a 64-byte string the firmware places right after the IDF's app
 `0.1.0+1a2b3c4`: the version in `config.h`, plus the git commit when the build had one, and `-dirty` if the work tree
 had uncommitted changes). Single spaces, NUL after
 the version, NULs to the end. The board and variant must equal the running firmware's: a XIAO image never goes onto
-a SuperMini (their LED and flash settings differ), and a CRSF or NOLINK image would leave no Lua link to undo it
+a SuperMini (the LED pin and the board identity differ), and a CRSF or NOLINK image would leave no Lua link to undo it
 (nor to confirm it: such a build confirms itself at boot, §7.4).
 
 The **announced hash** is the image's own appended digest: SHA-256 of every byte but the last 32, which are that
@@ -538,7 +538,7 @@ request confirms it anyway).
   rare slow erase (datasheets allow a few hundred ms) can make EdgeTX re-lock its GPS port (~10 s), with no wrong
   time. Wi-Fi stays off for the whole session (`UBEGIN` needs it off; no sync or scan can start).
 - **Time**: two, then one 156-byte chunk per ~50 ms `run()` (the conservative FIFO estimate), and per sector the NMEA
-  wait (at most ~100 ms (120 ms timeout), ~50 ms on average) plus the flash write: ~4.1 KB/s, **~4 minutes** for a
+  wait (~100 ms, 120 ms at most; ~50 ms on average) plus the flash write: ~4.1 KB/s, **~4 minutes** for a
   ~935 KB image (the Lua tests' model of the radio and the ESP32: 235 s; 🟡 not measured; slower if the radio's GUI
   loop runs slower). Over a USB-UART adapter `tools/lua_link.py` has no 511-byte FIFO in the way.
 
