@@ -847,6 +847,67 @@ class Commands(unittest.TestCase):
         rc, out = run(["monitor"], port)
         self.assertEqual((rc, out[-1]), (2, "error: serial port: [Errno 6] Device not configured"))
 
+    def test_monitor_ctrl_c_at_the_first_read(self):
+        # Ctrl-C while monitor clears the port's input: a normal end (0), like any later Ctrl-C
+        for where in ("reset", "read"):
+            port = ll.FakePort(lambda req: None)
+            port.rx = b"stale\n"
+
+            def stop(*a, **k):
+                raise KeyboardInterrupt
+            if where == "reset":
+                port.reset_input_buffer = stop
+            else:
+                port.read = stop
+            out = []
+            rc = ll.main(["/dev/fake", "monitor"], open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, out=out.append)
+            self.assertEqual((rc, out), (0, []), where)
+            self.assertTrue(port.closed)
+
+    @unittest.skipIf(not hasattr(ll, "termios"), "no termios here")
+    def test_termios_error_is_a_serial_port_error(self):
+        # pyserial's reset_input_buffer (tcflush) raises termios.error, not an OSError, when the
+        # adapter is unplugged right after the port opened: still one clean line and exit 2
+        for argv in (["hello"], ["monitor"]):
+            port = ll.FakePort(FakeESP())
+
+            def gone():
+                raise ll.termios.error(6, "Device not configured")
+            port.reset_input_buffer = gone
+            port.close = gone
+            out = []
+            rc = ll.main(["/dev/fake"] + argv, open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, out=out.append, log=lambda s: None)
+            self.assertEqual(rc, 2, (argv, out))
+            self.assertEqual(out, ["error: serial port: (6, 'Device not configured')"], argv)
+
+    def test_stdout_closed(self):
+        # `monitor | head`: our stdout goes away. Not a serial port error, no traceback, no more
+        # output attempts; the port is still closed
+        for argv in (["monitor"], ["status"]):
+            port = ll.FakePort(FakeESP())
+            feed = [b"TS1 001E OK*C756\n"] * 5
+
+            def read(n=1, _orig=port.read, _feed=feed, _argv=argv):
+                if _argv == ["monitor"] and not port.rx:
+                    if not _feed:
+                        raise KeyboardInterrupt
+                    port.rx = _feed.pop(0)
+                return _orig(n)
+            port.read = read
+            calls = []
+
+            def out(line):
+                calls.append(line)
+                raise BrokenPipeError(32, "Broken pipe")
+            rc = ll.main(["/dev/fake"] + argv, open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, out=out, log=lambda s: None)
+            self.assertEqual(rc, 1, argv)
+            self.assertEqual(len(calls), 1, (argv, calls))
+            self.assertFalse(any("serial port" in c for c in calls), calls)
+            self.assertTrue(port.closed)
+
     def test_serial_port_wont_open(self):
         out = []
 

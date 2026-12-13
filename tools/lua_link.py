@@ -73,6 +73,12 @@ import re
 import sys
 import time
 
+try:
+    import termios                 # pyserial's reset_input_buffer can raise termios.error (POSIX)
+    PORT_ERRORS = (OSError, termios.error)
+except ImportError:                # Windows
+    PORT_ERRORS = (OSError,)
+
 # --------------------------------------------------------------------------
 # Protocol (pure functions, no I/O)
 # --------------------------------------------------------------------------
@@ -1228,10 +1234,15 @@ BUSY_RETRY_S = 2.0
 BUSY_MAX_S = 180.0
 UEND_TIMEOUT = 5.0        # UEND reads the whole slot back: allow more than the usual 1 s
 REBOOT_WAIT_S = 30.0
+TRIAL_TEXT = "5 minutes"  # the firmware's TSYNC_UPDATE_TRIAL_S, default 300
 
 
 class UpdateFailed(Exception):
     """The update stopped; the message says why (exit 1)."""
+
+
+class StdoutClosed(Exception):
+    """Our own output went away (`monitor | head`): not a serial port error, nothing more to say."""
 
 
 def ask_stdin(prompt):
@@ -1349,11 +1360,11 @@ def _ubegin(link, size, sha, out):
 def _after_restart(link, old, new):
     """Section 7.3 rule 5: HELLO every second until the ESP32 answers, then UINFO. -> (message, exit code).
 
-    Updated: the new version and boot NEW. Rolled back: the old version and boot RB. Anything else
-    (also the old firmware answering just before its restart) is polled again until 30 s, then
-    reported as "still runs <fw>: the update didn't take". An ER reply to HELLO or UINFO (ER CRC:
-    the line arrived damaged, so it confirmed nothing) is no answer either: HELLO again a second
-    later, as long as the 30 s last."""
+    Updated: the new version and boot NEW. Rolled back: the old version and boot RB. Any other
+    UINFO is polled again until 30 s, then reported as "still runs <fw>: the update didn't take"
+    (the radio tool ends at the first one; the same verdict, see section 7.3 rule 5). An ER reply
+    to HELLO or UINFO (ER CRC: the line arrived damaged, so it confirmed nothing) is no answer
+    either: HELLO again a second later, as long as the 30 s last."""
     end = link.clock() + REBOOT_WAIT_S
     last = er = None
     link.sleep(1.0)               # let the old firmware restart first
@@ -1363,7 +1374,7 @@ def _after_restart(link, old, new):
             link.call(["HELLO"], tries_max=1)
             last, er = link.call(["UINFO"]), None
         except LinkError:
-            pass
+            er = None             # silence since: the last word is no answer, not that ER
         except ErReply as e:
             er = e
         if last is not None and er is None:
@@ -1377,11 +1388,11 @@ def _after_restart(link, old, new):
         link.sleep(max(0.0, start + 1.0 - link.clock()))
     if er is not None:
         return ("no usable answer after the restart (%d s; the last: ER %s%s): run `hello` now to confirm the "
-                "new firmware, else the ESP32 rolls back by itself within 5 minutes"
-                % (REBOOT_WAIT_S, er.err, " " + er.detail if er.detail else "")), 1
+                "new firmware, else the ESP32 rolls back by itself within %s"
+                % (REBOOT_WAIT_S, er.err, " " + er.detail if er.detail else "", TRIAL_TEXT)), 1
     if last is None:
         return ("no answer after the restart (%d s): if the new firmware's link doesn't work, the ESP32 "
-                "rolls back by itself within 5 minutes or at its next power cycle" % REBOOT_WAIT_S), 1
+                "rolls back by itself within %s or at its next power cycle" % (REBOOT_WAIT_S, TRIAL_TEXT)), 1
     return ("still runs %s: the update didn't take (boot %s, session %s)"
             % (last["fw"], last["boot"], last["sess"])), 1
 
@@ -1455,17 +1466,32 @@ def cmd_update(link, a, out):
         raise
     out("image received and verified: installing")
     try:
-        # ER NOSESS to a re-send means the first UAPPLY worked (Link.call returns success)
-        link.call(["UAPPLY"])
-    except ErReply:
-        _abort(link)
-        raise
-    except LinkError:
-        out("no reply to UAPPLY: checking whether the ESP32 restarted")
-    out("restarting into the new firmware")
-    msg, rc = _after_restart(link, old, new)
+        try:
+            # ER NOSESS to a re-send means the first UAPPLY worked (Link.call returns success)
+            link.call(["UAPPLY"])
+        except ErReply:
+            _abort(link)
+            raise
+        except LinkError:
+            out("no reply to UAPPLY: checking whether the ESP32 restarted")
+        out("restarting into the new firmware")
+        msg, rc = _after_restart(link, old, new)
+    except KeyboardInterrupt:
+        out("interrupted")
+        out(_trial_advice(old))
+        return 1
+    except PORT_ERRORS as e:
+        out("error: serial port: %s" % e)
+        out(_trial_advice(old))
+        return 2
     out(msg)
     return rc
+
+
+def _trial_advice(old):
+    """Stopped waiting after UAPPLY: what keeps the new firmware (section 7.4)."""
+    return ("the new firmware, if the ESP32 restarted into it, is on trial: run `hello` (or open the radio's "
+            "TimeSync tool) within %s to keep it, else the ESP32 rolls back to %s by itself" % (TRIAL_TEXT, old))
 
 
 def cmd_raw(link, a, out):
@@ -1490,9 +1516,9 @@ def cmd_raw(link, a, out):
 
 
 def cmd_monitor(link, a, out):
-    link.drain()
-    start = link.clock()
     try:
+        link.drain()
+        start = link.clock()
         while True:
             raw = link.read_line(link.clock() + 3600)
             if raw is None:
@@ -1579,6 +1605,23 @@ def open_serial(a):
 
 def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.sleep, start_id=None,
          out=print, log=None, ask=ask_stdin, wallclock=time.time):
+    def guarded(*args, **kwargs):
+        try:
+            return out(*args, **kwargs)
+        except BrokenPipeError:
+            raise StdoutClosed()
+    try:
+        return _main(argv, open_port, clock, sleep, start_id, guarded, log, ask, wallclock)
+    except StdoutClosed:
+        if out is print:       # keep the interpreter's final flush from failing too
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            except (OSError, ValueError):
+                pass
+        return 1
+
+
+def _main(argv, open_port, clock, sleep, start_id, out, log, ask, wallclock):
     ap = build_parser()
     if "--self-test" in (sys.argv[1:] if argv is None else argv):
         return self_test()
@@ -1592,7 +1635,7 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
     a.tty = log is None and sys.stderr.isatty()     # progress: redraw one line, or plain lines
     try:
         port = open_port(a)
-    except OSError as e:      # serial.SerialException is one
+    except PORT_ERRORS as e:  # serial.SerialException is an OSError
         out("error: serial port: %s" % e)
         return 2
     try:
@@ -1612,7 +1655,7 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
         except KeyboardInterrupt:
             out("interrupted")
             return 1
-        except OSError as e:  # the adapter went away mid-command (unplugged): SerialException
+        except PORT_ERRORS as e:  # the adapter went away mid-command (unplugged): SerialException
             out("error: serial port: %s" % e)
             return 2
         return rc or 0
@@ -1621,7 +1664,7 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
         if close:
             try:
                 close()
-            except OSError:
+            except PORT_ERRORS:
                 pass          # already gone: the command's outcome stands
 
 

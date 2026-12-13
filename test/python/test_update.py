@@ -1104,6 +1104,16 @@ class Update(unittest.TestCase):
             self.assertIn("updated: 1.0.0 -> 1.2.0", r.out)
             self.assertEqual((esp.fw, esp.boot), ("1.2.0", "NEW"))
 
+    def test_er_then_silence_after_the_restart(self):
+        # ER CRC to the first HELLO, then nothing at all: the last word is silence, not that ER
+        esp = UpdateESP()
+        esp.fault = self.after_apply(esp, "HELLO", ["damage_req"] + ["drop_req"] * 1000)
+        r = Run(self, make_image(), "--yes", esp=esp)
+        self.assertEqual(r.rc, 1)
+        self.assertIn("no answer after the restart (30 s)", r.out)
+        self.assertNotIn("ER CRC", r.out)
+        self.assertNotEqual(esp.pending, None)
+
     def test_er_after_the_restart_for_ever(self):
         # Every HELLO after the restart arrives damaged: one a second for the whole 30 s, then a
         # message that says the trial is not confirmed and how to confirm it.
@@ -1151,7 +1161,15 @@ class Update(unittest.TestCase):
             rc = ll.main(["/dev/fake", "update", path, "--yes"], open_port=lambda a: port, clock=port.clock,
                          sleep=port.clock.sleep, out=out.append, log=lambda s: None)
             self.assertEqual(rc, 2, (at, out))
-            self.assertEqual(out[-1], "error: serial port: [Errno 6] Device not configured")
+            if at == "UDATA":
+                self.assertEqual(out[-1], "error: serial port: [Errno 6] Device not configured")
+                self.assertFalse(any("on trial" in o for o in out), out)
+            else:     # after UAPPLY: the new firmware is on trial, and the user is told how to keep it
+                self.assertEqual(out[-2], "error: serial port: [Errno 6] Device not configured")
+                self.assertTrue(out[-1].startswith("the new firmware, if the ESP32 restarted into it, is on "
+                                                   "trial: run `hello`"), out[-1])
+                self.assertIn("within 5 minutes", out[-1])
+                self.assertIn("rolls back to 1.0.0", out[-1])
 
     def test_update_did_not_take(self):
         esp = UpdateESP()
@@ -1249,9 +1267,33 @@ class Update(unittest.TestCase):
         esp.restart = restart
         r = Run(self, make_image(), "--yes", esp=esp)
         self.assertEqual(r.rc, 1)
-        self.assertTrue(r.out.endswith("interrupted"), r.out)
+        lines = r.out.split("\n")
+        self.assertEqual(lines[-2], "interrupted", r.out)
+        self.assertIn("is on trial: run `hello` (or open the radio's TimeSync tool) within 5 minutes", lines[-1])
         self.assertNotIn("UABORT", esp.cmds)
         self.assertEqual(esp.cmds[-1], "UAPPLY")
+        self.assertIsNotNone(esp.pending)            # nothing confirmed it: the advice is needed
+        # Ctrl-C while waiting for UAPPLY's reply: it may or may not have arrived, the same advice
+        esp = UpdateESP()
+
+        class Interrupting(LinePort):
+            def write(self, data):
+                n = LinePort.write(self, data)
+                if b" UAPPLY*" in data:
+                    self.interrupt_at = self.consumed
+                return n
+        port = Interrupting(esp)
+        esp.port = port
+        fd, path = tempfile.mkstemp(suffix=".bin")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(make_image())
+        self.addCleanup(os.unlink, path)
+        out = []
+        rc = ll.main(["/dev/fake", "update", path, "--yes"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append, log=lambda s: None)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out[-2], "interrupted")
+        self.assertIn("is on trial", out[-1])
 
     def test_verbose_is_short(self):
         img = make_image(size=6000)
