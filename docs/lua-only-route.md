@@ -1,8 +1,9 @@
 # The LUA-only route
 
 <!-- PENDING: LUA-only route (background Lua script) -->
-For radios that have an AUX port but **no GPS mode**: every monochrome radio with an AUX port, and the colour GX10,
-T15 H7, V12, V15 and X12S (through AUX1). Which radios: [radios.md](radios.md). It also works on the radios that do
+For radios that have an AUX port but **no GPS mode**: the monochrome radios with an AUX port, and the colour GX10,
+T15 H7, V12 and X12S (through AUX1). Still ❓ on the MT12 (one signal pin) and the V15 (its EXT port carries only
+the radio's TX). Which radios: [radios.md](radios.md). It also works on the radios that do
 have GPS mode, but there the [GPS port route](../README.md#the-routes) is simpler.
 
 > ⚠️ **Designed, simulated, not yet tested on a radio.** EdgeTX 2.12.6's own test build sets the clock this way on

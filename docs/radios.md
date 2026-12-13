@@ -37,7 +37,7 @@ Some facts hold for every radio:
   - AUX1 on TX16S MK3, TX15, GX15, H17, TX16S, F16, V16, GX10, T15 H7, V15;
   - AUX2 on TX16S MK3, TX15, GX15, H17, TX16S, T16.
   That a GPIO switches the connector's 5 V pin is 🟡 on every radio: measure it. Every other AUX connector has either
-  an always-on supply, a 3.3 V pad, or no power pin at all.
+  an unswitched supply, a 3.3 V pad, or no power pin at all.
 - **Monochrome radios read their AUX port through a 32-byte buffer**, colour radios through 512 bytes
   (`boards/generic_stm32/aux_ports.cpp:32-37` ✅; no taranis target defines `SDRAM`). The ESP32 keeps its replies
   short for them ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)).
@@ -64,12 +64,12 @@ does not cover that.
 | [TX15](#tx15) | ✅ | ✅ fw | ✅ JR | header 5 V, switched | high (source) |
 | [GX15](#gx15) | ✅ | ✅ fw | ✅ JR | switched 5 V in firmware; connector ❓ | medium |
 | [GX10](#gx10) | custom | ✅ fw | ✅ nano | switched in firmware; connector ❓ | medium |
-| [Boxer](#boxer) | custom | ✅ fw | ✅ JR | header 5 V, always on 🟡 | medium |
+| [Boxer](#boxer) | custom | ✅ fw | ✅ JR | header 5 V, not switchable 🟡 | medium |
 | [TX12 MK2](#tx12-mk2) | custom | ✅ fw | ✅ JR | ❓ | medium |
 | [Pocket](#pocket) | custom | ✅ fw | ✅ nano | ❓ | medium |
 | [Zorro](#zorro) | custom | ✅ fw | ✅ nano | maybe 3.3 V only ❓ | medium-low |
 | [GX12](#gx12) | custom | ✅ fw | ✅ nano | ❓ | medium |
-| [MT12](#mt12) | custom | ❓ unproven | ✅ nano | port "+" 5 V, always on 🟡 | low |
+| [MT12](#mt12) | custom | ❓ unproven | ✅ nano | port "+" 5 V, not switchable 🟡 | low |
 | [TX12 MK1](#tx12-mk1-t8-t8l) | — | — | self-built 2.12 only ❓ | — | high |
 | [T8 / T8 Pro / T8 Lite, T8L](#tx12-mk1-t8-t8l) | — | — | — | — | high |
 | **Jumper** | | | | | |

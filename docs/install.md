@@ -16,7 +16,7 @@ Look up your radio in [radios.md](radios.md):
 - **AUX port, no GPS mode:** the [LUA-only route](lua-only-route.md).
 - **No usable AUX port:** the [CRSF bay route](crsf-bay.md) (EdgeTX 2.12.1 or later).
 
-Then note what the port offers for power: switched 5 V, always-on 5 V, 3.3 V only, or nothing
+Then note what the port offers for power: switched 5 V, unswitched 5 V, 3.3 V only, or nothing
 ([electrical.md §1.4](electrical.md#14-where-the-esp32-gets-its-power)).
 
 ## 2. Bench test
@@ -104,8 +104,8 @@ Anything odd: power off and investigate.
 
 ## 8. Radio settings
 
-**Both routes:** **SYS → Radio Settings → GPS** (colour radios; on monochrome radios the *Adjust RTC* item is in the
-radio setup page, `gui/128x64/radio_setup.cpp:704-705` @v2.12.6 ✅):
+**Both AUX routes:** **SYS → Radio Settings → GPS** on colour radios; on monochrome radios, the GPS section of the
+radio setup page (`gui/128x64/radio_setup.cpp:689-705`, `gui/212x64/radio_setup.cpp:672-673` @v2.12.6 ✅):
 - **Time zone**: your offset from UTC. The ESP32 always sends UTC. EdgeTX has no automatic daylight-saving
   switching, so change it yourself twice a year if your region uses DST.
 - **Adjust RTC: ON**. It is off by default (`edgetx.cpp:330` @v2.12.6 ✅).

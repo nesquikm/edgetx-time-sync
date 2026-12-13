@@ -68,7 +68,8 @@ For monochrome radios. It shows the **status**, runs the **test** and the clock
 comparison, starts **Sync now**, lists the **networks** and moves them **up**, **down** or **forgets** them, and
 opens the **setup portal**. It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out:
 `ENABLE_LUA_POPUP_INPUT` is never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone
-[setup portal](wifi-setup.md).
+[setup portal](wifi-setup.md). It has no firmware update either: on a monochrome radio, update the ESP32 over USB
+([firmware.md](firmware.md#download-a-release)), unplugged from the radio first.
 
 <!-- PENDING: firmware TIME command and RXWIN reply chunking -->
 Monochrome radios read the port through a 32-byte buffer, so the firmware sends them short replies

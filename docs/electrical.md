@@ -83,7 +83,7 @@ When can the ESP32 be off with the radio on?
   listens to. Ports with a *Port power* switch in the firmware: AUX1 on TX16S MK3, TX15, GX15, H17, TX16S, F16, V16,
   GX10, T15 H7, V15; AUX2 on TX16S MK3, TX15, GX15, H17, TX16S, T16 (on the T16 it probably drives a module-enable
   pad, not the supply, 🟡) ([radios.md](radios.md)).
-- **Not** when the supply is on whenever the radio is on: an always-on 5 V header, or a separate supply that is off
+- **Not** when the supply is on whenever the radio is on: a 5 V header that EdgeTX cannot switch, or a separate supply that is off
   only when the radio is off. Then the diode is optional; keep both resistors.
 
 If you keep a switched port's *Port power* **ON** and open the setup portal with the radio tool's **Portal**
@@ -141,7 +141,7 @@ regulate it down (§1.5). What the radio's connector offers decides how you powe
 | The connector offers | Radios (see [radios.md](radios.md)) | Power the ESP32 from | Diode (§1.3) |
 |---|---|---|---|
 | **5 V, switched by *Port power*** | TX16S MK3, TX16S MK1/MK2, TX15, V15 (EXT port) (🟡 silkscreen or reports). The firmware also has a *Port power* switch on GX15, H17, F16, V16, GX10 and T15 H7, but what their connector carries is ❓: measure | the connector's 5V pin; keep its *Port power* ON | only if that 5 V can be off while the radio is on |
-| **5 V, always on** | Boxer "BLE" header, MT12 "+" (🟡 both) | the connector's 5V pin; check that it is **off with the radio off**, or the ESP32 keeps running and drains the battery | optional |
+| **5 V, not switchable** (on whenever the radio is on) | Boxer "BLE" header, MT12 "+" (🟡 both) | the connector's 5V pin; check that it is **off with the radio off**, or the ESP32 keeps running and drains the battery | optional |
 | **3.3 V only** | Jumper T16 and T18 AUX1 pads, T15 (F429) header, FrSky X10 P2, maybe Zorro | a **separate supply** (below). Do not run Wi-Fi from the radio's MCU rail: its current budget is unknown | optional if that supply is off whenever the radio is off |
 | **no power pin** | HelloRadioSky V12 | a separate supply | as above |
 | **the battery pack** | FrSky X12S P13 (VMAIN), external module bays | a **5 V buck converter** (below) | — |
@@ -557,7 +557,7 @@ differ from the MK3:
 - **3.3 V pads instead of 5 V** on Jumper T16/T18 (AUX1), Jumper T15 (F429) and FrSky X10 (P2): power the ESP32
   separately (§1.4).
 - **Pack voltage on the connector** on the FrSky X12S (P13 "VMAIN", a 9.6 V NiMH pack): buck only (§1.4).
-- **Always-on 5 V** on the RadioMaster Boxer "BLE" header and the MT12 "+" pin (🟡): no power-toggle portal trick;
+- **Unswitchable 5 V** on the RadioMaster Boxer "BLE" header and the MT12 "+" pin (🟡): no power-toggle portal trick;
   use the tool's Portal button. Measure that the 5 V is off with the radio off.
 - **Floating serial lines** on the Boxer froze one radio when a cable was left unterminated
   ([EdgeTX #7644](https://github.com/EdgeTX/edgetx/issues/7644) 🟡): never leave a loose wire on the radio's RX.

@@ -16,13 +16,12 @@ Radio real-time clocks drift. One TX16S MK3 owner measured **+289 ppm ≈ +25 s 
 time, but it **can** set its clock from a GPS, or from a GPS-time telemetry sensor. So we give it one that knows the
 time from the internet.
 
-EdgeTX v3.0 adds automatic drift learning ([PR #7763](https://github.com/EdgeTX/edgetx/pull/7763)). It is not in 2.12.x,
-and 3.0 is only out as a release candidate (v3.0.0-rc1) so far. Syncs from this device go through the same
-`rtcAdjust()` → `rtcSetTime()` path, so 3.0 can learn from them, but only on a radio that drifts **less than
-200 ppm**. 3.0 still sets the clock on every correction, but it doesn't learn from one that implies more ("clock
-assumed moved on purpose", `RTC_CALIB_MAX_PPM`), or that comes less than a day after the previous one
-(`RTC_CALIB_MIN_ELAPSED`). The +289 ppm radio from #7759 is over that cap, so 3.0 would learn nothing from it; this
-device keeps such a radio right anyway (🟡 from reading the v3.0.0-rc1 `rtc.cpp`, untested).
+EdgeTX 3.0 learns the clock's drift by itself ([PR #7763](https://github.com/EdgeTX/edgetx/pull/7763)). It is not in
+2.12.x, and 3.0 is only a release candidate (v3.0.0-rc1) so far. 3.0 learns from this device's corrections too, but
+only on a radio that drifts **less than 200 ppm** (`RTC_CALIB_MAX_PPM`), and not from a correction that comes less
+than a day after the previous one (`RTC_CALIB_MIN_ELAPSED`). It still sets the clock every time. The +289 ppm radio
+from #7759 is over that limit, so 3.0 would learn nothing from it; this device keeps such a radio right anyway (🟡
+from reading the v3.0.0-rc1 `rtc.cpp`, untested).
 
 ## How it works
 
@@ -90,8 +89,8 @@ NMEA on one, the Lua link on the other.
 5. **Bench test** it on USB with a 3.3 V USB-UART adapter or a Flipper Zero ([below](#bench-test-before-installing-flipper-zero)).
 6. **Wire and install** it: [install.md](docs/install.md) for any radio, [install-tx16s-mk3.md](docs/install-tx16s-mk3.md)
    for the worked example, [crsf-bay.md](docs/crsf-bay.md) for the bay. **Measure every pin first.**
-7. **Radio settings**: *Adjust RTC* **ON** and your *Time zone* (SYS → Radio Settings → GPS on colour radios), and the
-   port's mode (SYS → Hardware). The LUA-only route also needs its script and a sensor per model.
+7. **Radio settings**: *Adjust RTC* **ON** and your *Time zone* (SYS → Radio Settings → GPS on colour radios, the
+   GPS section of the radio setup page on monochrome ones), and the port's mode (SYS → Hardware). The LUA-only route also needs its script and a sensor per model.
 8. **Test**: set the radio clock 1 minute wrong, reboot the radio, and wait 2–3 minutes. Or use the radio tool's
    *Test*.
 
@@ -106,7 +105,7 @@ NMEA on one, the Lua link on the other.
 | **A cable for your radio's port** | Per radio ([radios.md](docs/radios.md)). E.g. a JST-GH 1.25 mm 4-pin pigtail for the TX16S MK3's UART5 header. Wire colours are arbitrary: map them with a meter. |
 | **Two 1 kΩ resistors** (any small ones: ¼ W through-hole or 0805) | **Required**, one in each signal wire, at the ESP32 end under heat-shrink (one for the CRSF bay route). They current-limit wiring mistakes and power mismatches ([why](docs/electrical.md#12-why-each-signal-wire-has-a-resistor)). |
 | *(only if the ESP32 can be unpowered while the radio is on)* a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35), or a plain BAT54 (SOT-23; not BAT54A/C/S) | In the radio-TX wire, band towards the radio. A power Schottky (1N5817, SS14) is too slow at 115200 baud ([when and why](docs/electrical.md#13-when-the-radio-tx-line-needs-a-schottky-diode)). |
-| *(some radios, and the bay)* **5 V buck converter**, ≥ 0.5 A | For a 3.3 V-only port, a port with no power pin, a pack-voltage pin, or the module bay ([power options](docs/electrical.md#14-where-the-esp32-gets-its-power)). |
+| *(some radios, and the bay)* **5 V buck converter**, ≥ 0.5 A | For a 3.3 V-only port, a port with no power pin, a pack-voltage pin, or the module bay. Its input rating depends on what feeds it: 24 V or more for the bay ([power options](docs/electrical.md#14-where-the-esp32-gets-its-power), [bay buck](docs/crsf-bay.md#wiring)). |
 | Schottky diode, e.g. 1N5817 / SS14 (optional) | In the 5V wire: lets you plug USB into the ESP32 without back-feeding the radio. Unplugging is simpler ([electrical §1.6](docs/electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)). |
 | 22–47 µF / ≥ 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Use an **aluminium electrolytic** (or polymer) and **mind its polarity**. **Never a solid tantalum** on a hot-switched rail. A ceramic only with about 1 Ω in series. Keep it small ([electrical §1.5](docs/electrical.md#15-the-esp32-boards-power-path-regulator-current)). |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
