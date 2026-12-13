@@ -1,10 +1,22 @@
 -- TNS|TimeSync|TNE
--- TimeSync: manage the ESP32 time-sync board over the Lua link on AUX2 (docs/lua-link.md §6).
+-- TimeSync: manage the ESP32 time-sync board over the Lua link (docs/lua-link.md §6).
 -- SD card: /SCRIPTS/TOOLS/TimeSync/main.lua + link.lua + update.lua + selftest.lua. EdgeTX 2.12.6+,
--- colour screen (800x480).
--- Set AUX2 = LUA in SYS -> Hardware first.
+-- any colour screen (800x480, 480x272, 480x320, 320x480, 320x240).
+-- Set the AUX port wired to the ESP32's link = LUA in SYS -> Hardware first; the other one, wired
+-- to its NMEA output, = GPS. Which port has which role is read from the radio's settings.
 --
 -- EdgeTX 2.12.6 facts this file relies on (file:line in the v2.12.6 tree):
+--  * The lvgl module exists on colour radios only (lua/CMakeLists.txt:45-49 compiles
+--    api_colorlcd_lvgl.cpp for colorlcd, api_stdlcd.cpp otherwise). On a B&W radio the global is
+--    nil: run() draws a short refusal with lcd.drawText and returns 1 on EVT_VIRTUAL_EXIT
+--    (util/hw_defs/lua_keys.jinja:70, generated for every radio); init() touches nothing.
+--  * Layout: LCD_W/LCD_H are globals on every radio (lua/api_general.cpp:3409-3410), lvgl.page is
+--    always the full screen (lua_lvgl_widget.cpp:2698-2701), and only FLOW_ROW/FLOW_COLUMN are
+--    exported (api_colorlcd_lvgl.cpp:1362-1363: no wrap flow). So rows are packed here (pack/rows):
+--    a row that would exceed the width W goes on into another FLOW_ROW box. A box with flexFlow
+--    pads its content by PAD_OUTLINE on each side (lua_lvgl_widget.cpp:1542-1557), flexPad goes
+--    between children; the PAD_* values scale with the screen (libui/etx_lv_theme.h:58-91).
+--    Widths are the 800x480 ones; narrower screens (W < 600) stack label/field pairs and wrap.
 --  * The tool table is read for init, run and useLvgl only (gui/colorlcd/standalone_lua.cpp:91-106).
 --  * run() must return 0: only then are function-valued widget params re-evaluated
 --    (standalone_lua.cpp:277-309). A non-zero number closes the tool; we return 1 only when the
@@ -22,9 +34,10 @@
 --  * serialRead() without argument returns up to and including the first '\n' or '\r', possibly a
 --    partial line, "" when nothing waits (lua/api_general.cpp:2429-2476); serialRead(n) returns up
 --    to n bytes. serialWrite(s) returns nothing (api_general.cpp:2411-2428).
---  * serialSetPower is never called: the ESP32 is powered from AUX1, which the user switches on.
---    serialGetPower(0) (AUX1's Port power, api_general.cpp:2487-2505) is only read for the
---    What-to-check list, guarded: it is nil in the simulator (api_general.cpp:3242).
+--  * serialSetPower is never called: the ESP32 is assumed powered from the GPS port, which the user
+--    switches on. serialGetPower(<the GPS port's number>) (api_general.cpp:2487-2505; nothing for a
+--    port without a power switch) is only read for the What-to-check list, guarded: it exists only
+--    where some AUX port has a switchable 5 V, and never in the simulator (api_general.cpp:3241-3244).
 --  * The Test page (selftest.lua) reads the radio clock with getRtcTime() (RTCLOCK is defined on
 --    the TX16S MK3; api_general.cpp:259-275, 3180-3182), guarded, else with getDateTime()
 --    (api_general.cpp:250). Both are LOCAL time: g_rtcTime holds UTC + the Time zone (rtc.cpp
@@ -34,7 +47,7 @@
 --    391, 392, 437; yaml_datastructs_funcs.cpp:2571-2626). EdgeTX corrects its clock from the GPS
 --    at most once a minute and only beyond 20 s (rtc.cpp:450-491): the Test watches for that.
 --    getTxGPS() is not used: this firmware's GGA always says fix 0, and EdgeTX takes fix and
---    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without AUX1.
+--    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without a GPS.
 --  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
 --    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
 --    editing ends with a changed text, and gets it with trailing spaces trimmed
@@ -54,19 +67,20 @@
 --    the "close the keyboard with its check-mark key" hint could then mention Enter.
 --  * serialGetLuaPort() is added (port number 0 AUX1 / 1 AUX2 / 2 USB-VCP and name of the LUA
 --    port, nil if none). Not in 2.12.6: the What-to-check list calls it only `if serialGetLuaPort`
---    and otherwise marks AUX2 from radio.yml.
+--    and otherwise finds the LUA port in radio.yml.
 --  * Serial internals (512-byte AUX RX ring, 256-byte serialRead) are unchanged.
 
 local LINK_PATH = "/SCRIPTS/TOOLS/TimeSync/link.lua"
 local UPDATE_PATH = "/SCRIPTS/TOOLS/TimeSync/update.lua"
 local SELFTEST_PATH = "/SCRIPTS/TOOLS/TimeSync/selftest.lua"
 local HOWTO_EVERY = 200 -- ticks between HELLOs on the What-to-check page
-local W = 760 -- content width inside a page (LCD 800 wide)
+local W, IW, NARROW, BAR -- layout, from LCD_W (set_layout): page content width, a box's inner one
 local STATUS_EVERY = 200 -- ticks (10 ms): poll STATUS about every 2 s while shown
 local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
 local SCAN_GIVEUP = 1500 -- ticks: a scan takes at most ~10 s
 
 local link, client, fatal
+local ensure_ports -- reads the ports' roles once the ESP32 fails to answer (below the Test page)
 local upd, upd_err -- update.lua, loaded when the Update page is first opened
 local stm, st_err -- selftest.lua, loaded when the Test or What-to-check page is first opened
 
@@ -83,6 +97,80 @@ local S = {
 -- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
 -- when the screen is left. Never shown in a label (only their length is).
 local pw, ppw1, ppw2
+
+-- ---------------------------------------------------------------------------------------------
+-- Layout: every width derives from LCD_W, rows are packed to fit (see the header).
+
+local TOGGLE_ROOM = 80 -- room for a toggle: TOGGLE_W is 52 scaled (libui/toggleswitch.h:51), 72 at 800 wide
+
+local function set_layout()
+  W = LCD_W - 40 -- 760 on the 800-wide screen, as before
+  IW = W - 2 * lvgl.PAD_OUTLINE -- inside a box of width W with a flexFlow
+  NARROW = W < 600
+  BAR = math.min(600, W - 4) -- the progress bar's length
+end
+
+-- Greedy packing, pure: widths -> rows of their indexes, each row's widths plus pad between them
+-- at most room. A width over room counts as room (rows() clamps the widget to it).
+local function pack(widths, room, pad)
+  local out, row, used = {}, nil, 0
+  for i, w in ipairs(widths) do
+    if w > room then w = room end
+    if row and used + pad + w <= room then
+      row[#row + 1] = i
+      used = used + pad + w
+    else
+      row = { i }
+      out[#out + 1] = row
+      used = w
+    end
+  end
+  return out
+end
+
+-- Widgets { kind, params [, width when params has no w] } into as many FLOW_ROW boxes of width
+-- o.w (W) as they need, in parent. o.pad: flexPad (PAD_MEDIUM); o.visible: for every box.
+local function rows(parent, items, o)
+  o = o or {}
+  local w = o.w or W
+  local pad = o.pad or lvgl.PAD_MEDIUM
+  local room = w - 2 * lvgl.PAD_OUTLINE
+  local widths = {}
+  for i, it in ipairs(items) do
+    local p = it[2]
+    if p.w and p.w > room then p.w = room end
+    widths[i] = p.w or it[3] or 0
+  end
+  for _, r in ipairs(pack(widths, room, pad)) do
+    local box = parent:box({ flexFlow = lvgl.FLOW_ROW, w = w, flexPad = pad, visible = o.visible })
+    for _, i in ipairs(r) do box[items[i][1]](box, items[i][2]) end
+  end
+end
+
+-- A label and its textEdit te: side by side (240 + 400) when wide, stacked at full width when
+-- narrow. o.w: the width available (W); o.visible.
+local function field(parent, text, te, o)
+  o = o or {}
+  local w = o.w or W
+  if NARROW then
+    local col = parent:box({ flexFlow = lvgl.FLOW_COLUMN, w = w, visible = o.visible })
+    local inner = w - 2 * lvgl.PAD_OUTLINE
+    col:label({ text = text, w = inner })
+    te.w = inner
+    col:textEdit(te)
+  else
+    te.w = 400
+    rows(parent, { { "label", { text = text, w = 240 } }, { "textEdit", te } }, o)
+  end
+end
+
+-- The ports' roles, once the radio's settings were read (by selftest.lua: on the Test or
+-- What-to-check page, or when a request first goes unanswered): S.ports = { gps = "AUX1" | "AUX2" | nil, lua = "AUX1" | "AUX2" | nil }.
+-- port_text("lua") -> "AUX2", or "the LUA port" while unknown.
+local function port_text(role)
+  local p = S.ports
+  return (p and p[role]) or ("the " .. string.upper(role) .. " port")
+end
 
 -- Human text for every ER code (spec §3) and the client's own TIMEOUT/BADREPLY.
 local ERRORS = {
@@ -156,6 +244,7 @@ local function send(cmd, fields, cb)
   local noise0 = client.stats.noise
   local ok, why = client.request(cmd, fields, function(res, req)
     S.noanswer = res.err == "TIMEOUT"
+    if S.noanswer then ensure_ports() end -- the hints name the LUA port
     -- something answers, but not in frames we can read: lines that don't parse, CRC errors
     if res.err == "BADREPLY" or res.err == "CRC" or res.err == "FORMAT" or
         (res.err == "TIMEOUT" and client.stats.noise > noise0) then
@@ -339,7 +428,7 @@ local function build_status()
     title = "TimeSync",
     subtitle = function()
       if S.hello then return "ESP32 firmware " .. S.hello.fw .. " (" .. S.hello.board .. ")" end
-      return "Lua link on AUX2"
+      return S.ports and S.ports.lua and ("Lua link on " .. S.ports.lua) or "Lua link"
     end,
     back = function() S.quit = true end,
     flexFlow = lvgl.FLOW_COLUMN,
@@ -349,22 +438,25 @@ local function build_status()
       "until the portal closes and the ESP32 restarts. Reconnecting by itself." })
   local hints = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return S.noanswer and not S.portal_open end })
-  hints:label({ w = W, color = COLOR_THEME_WARNING, text = "No answer from the ESP32 on AUX2. The tool keeps asking." })
-  hints:label({ w = W, color = COLOR_THEME_WARNING, text = GARBLED, visible = function() return S.garbled end })
+  hints:label({ w = IW, color = COLOR_THEME_WARNING,
+    text = function() return "No answer from the ESP32 on " .. port_text("lua") .. ". The tool keeps asking." end })
+  hints:label({ w = IW, color = COLOR_THEME_WARNING, text = GARBLED, visible = function() return S.garbled end })
   hints:button({ text = "What to check", w = 250, press = function() go("howto") return 0 end })
   local data = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return not S.noanswer and not S.portal_open end })
-  for _, f in ipairs(STATUS_ROWS) do data:label({ text = f, w = W }) end
+  for _, f in ipairs(STATUS_ROWS) do data:label({ text = f, w = IW }) end
   msg_label(pg)
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Test", w = 110, press = function() go("test") return 0 end })
-  row:button({ text = "Sync now", w = 160, press = function() do_sync() return 0 end })
-  row:button({ text = "Networks", w = 160, press = function() go("nets") return 0 end })
-  row:button({ text = "Portal password", w = 200, press = function() go("ppw") return 0 end })
-  local row2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row2:button({ text = "Open setup portal", w = 250, press = function() do_portal() return 0 end })
-  row2:button({ text = "Wipe", w = 170, press = function() do_wipe() return 0 end })
-  row2:button({ text = "Update firmware", w = 240, press = function() go("update") return 0 end })
+  rows(pg, {
+    { "button", { text = "Test", w = 110, press = function() go("test") return 0 end } },
+    { "button", { text = "Sync now", w = 160, press = function() do_sync() return 0 end } },
+    { "button", { text = "Networks", w = 160, press = function() go("nets") return 0 end } },
+    { "button", { text = "Portal password", w = 200, press = function() go("ppw") return 0 end } },
+  })
+  rows(pg, {
+    { "button", { text = "Open setup portal", w = 250, press = function() do_portal() return 0 end } },
+    { "button", { text = "Wipe", w = 170, press = function() do_wipe() return 0 end } },
+    { "button", { text = "Update firmware", w = 240, press = function() go("update") return 0 end } },
+  })
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -447,34 +539,45 @@ local function build_nets()
     return s
   end })
   for _, e in ipairs(S.nets or {}) do
-    local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_SMALL })
     local name = string.format("%d. %s", int(e.i) + 1, shown_ssid(e.ssid))
     local tags = {}
     if e.src == "S" then tags[#tags + 1] = "secrets.h (read-only)" end
     if e.open == "1" then tags[#tags + 1] = "open" end
     if e.used == "0" then tags[#tags + 1] = "duplicate above: never tried" end
     local grey = e.src == "S" or e.used == "0"
-    row:label({ text = name, w = 300, color = grey and COLOR_THEME_DISABLED or nil })
-    row:label({ text = table.concat(tags, ", "), w = (e.src == "P") and 190 or 440,
-      color = grey and COLOR_THEME_DISABLED or nil })
+    local color = grey and COLOR_THEME_DISABLED or nil
+    local items = {}
     if e.src == "P" then
-      row:button({ text = "Up", w = 70, active = idle_list,
-        press = function() change("UP", e, "Moved up.") return 0 end })
-      row:button({ text = "Down", w = 80, active = idle_list,
-        press = function() change("DOWN", e, "Moved down.") return 0 end })
-      row:button({ text = "Forget", w = 90, active = idle_list,
-        press = function() do_forget(e) return 0 end })
+      items = {
+        { "button", { text = "Up", w = 70, active = idle_list,
+          press = function() change("UP", e, "Moved up.") return 0 end } },
+        { "button", { text = "Down", w = 80, active = idle_list,
+          press = function() change("DOWN", e, "Moved down.") return 0 end } },
+        { "button", { text = "Forget", w = 90, active = idle_list,
+          press = function() do_forget(e) return 0 end } },
+      }
+    end
+    if NARROW then -- two lines: the name with its tags, then the buttons
+      local t = #tags > 0 and (name .. ": " .. table.concat(tags, ", ")) or name
+      pg:label({ text = t, w = W, color = color })
+      if #items > 0 then rows(pg, items, { pad = lvgl.PAD_SMALL }) end
+    else
+      table.insert(items, 1, { "label", { text = name, w = 300, color = color } })
+      table.insert(items, 2, { "label", { text = table.concat(tags, ", "), w = (e.src == "P") and 190 or 440,
+        color = color } })
+      rows(pg, items, { pad = lvgl.PAD_SMALL })
     end
   end
   msg_label(pg)
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Add from scan", w = 200, press = function() go("scan") return 0 end })
-  row:button({ text = "Add by name", w = 200, press = function()
-    S.add = { ssid = "", fixed = false, open = false }
-    go("add")
-    return 0
-  end })
-  row:button({ text = "Reload", w = 140, press = function() load_nets() return 0 end })
+  rows(pg, {
+    { "button", { text = "Add from scan", w = 200, press = function() go("scan") return 0 end } },
+    { "button", { text = "Add by name", w = 200, press = function()
+      S.add = { ssid = "", fixed = false, open = false }
+      go("add")
+      return 0
+    end } },
+    { "button", { text = "Reload", w = 140, press = function() load_nets() return 0 end } },
+  })
   pg:label({ w = W, color = COLOR_THEME_DISABLED,
     text = "Networks from secrets.h are compiled into the firmware: change them there." })
 end
@@ -560,7 +663,7 @@ local function build_scan()
   if sc and sc.state == "done" and #sc.list > 0 then
     local values = {}
     for i, e in ipairs(sc.list) do values[i] = scan_label(e) end
-    pg:button({ text = "Choose a network", w = 300, press = function()
+    pg:button({ text = "Choose a network", w = math.min(300, W), press = function()
       lvgl.menu({ title = "Networks in range", values = values,
         get = function() return 1 end,
         set = function(i) local e = S.scan and S.scan.list[i] if e then pick(e) end end })
@@ -569,9 +672,10 @@ local function build_scan()
     for _, v in ipairs(values) do pg:label({ text = v, w = W }) end
   end
   msg_label(pg)
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Scan again", w = 200, press = function() S.msg = "" start_scan() return 0 end })
-  row:button({ text = "Back", w = 140, press = function() go("nets") return 0 end })
+  rows(pg, {
+    { "button", { text = "Scan again", w = 200, press = function() S.msg = "" start_scan() return 0 end } },
+    { "button", { text = "Back", w = 140, press = function() go("nets") return 0 end } },
+  })
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -630,22 +734,19 @@ local function build_add()
   if a.fixed then
     pg:label({ text = "Network: " .. shown_ssid(a.ssid), w = W, font = MIDSIZE })
   else
-    local r = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-    r:label({ text = "Network name (SSID):", w = 240 })
-    r:textEdit({ value = function() return S.add and S.add.ssid or "" end, length = 31, w = 400,
+    field(pg, "Network name (SSID):", { value = function() return S.add and S.add.ssid or "" end, length = 31,
       active = not_saving, set = function(s) if S.add then S.add.ssid = s end end })
     pg:label({ w = W, color = COLOR_THEME_DISABLED, text = "Type it exactly (case matters). A " ..
       "hidden network can be added, but it is never joined: the ESP32 joins only networks its scan hears." })
   end
-  local r1 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  r1:toggle({ get = function() return (S.add and S.add.open) and 1 or 0 end,
-    set = function(v) if S.add then S.add.open = v == 1 end if v == 1 then pw = nil end end })
-  r1:label({ text = "Open network (no password)", w = 400 })
-  local r2 = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM,
-    visible = function() return not (S.add and S.add.open) end })
-  r2:label({ text = "Password:", w = 240 })
-  r2:textEdit({ value = function() return "" end, length = 64, w = 400, active = not_saving,
-    set = function(s) pw = s end })
+  rows(pg, {
+    { "toggle", { get = function() return (S.add and S.add.open) and 1 or 0 end,
+      set = function(v) if S.add then S.add.open = v == 1 end if v == 1 then pw = nil end end }, TOGGLE_ROOM },
+    { "label", { text = "Open network (no password)",
+      w = math.min(400, IW - lvgl.PAD_MEDIUM - TOGGLE_ROOM) } },
+  })
+  field(pg, "Password:", { value = function() return "" end, length = 64, active = not_saving,
+    set = function(s) pw = s end }, { visible = function() return not (S.add and S.add.open) end })
   pg:label({ w = W, text = function()
     if S.add and S.add.open then return "No password: anyone in range can join this network." end
     if not pw or pw == "" then return "No password typed yet." end
@@ -654,9 +755,10 @@ local function build_add()
   pg:label({ text = VISIBLE_WARNING, w = W, color = COLOR_THEME_WARNING,
     visible = function() return not (S.add and S.add.open) end })
   msg_label(pg)
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Save", w = 160, active = not_saving, press = function() do_add() return 0 end })
-  row:button({ text = "Cancel", w = 160, press = function() go("nets") return 0 end })
+  rows(pg, {
+    { "button", { text = "Save", w = 160, active = not_saving, press = function() do_add() return 0 end } },
+    { "button", { text = "Cancel", w = 160, press = function() go("nets") return 0 end } },
+  })
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -710,22 +812,21 @@ local function build_ppw()
   end })
   local edit = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return st("ppw") ~= "COMPILED" end })
-  local r1 = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  r1:label({ text = "New password:", w = 240 })
-  r1:textEdit({ value = function() return "" end, length = 63, w = 400, set = function(s) ppw1 = s end })
-  local r2 = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  r2:label({ text = "Repeat it:", w = 240 })
-  r2:textEdit({ value = function() return "" end, length = 63, w = 400, set = function(s) ppw2 = s end })
-  edit:label({ w = W, text = function()
+  field(edit, "New password:", { value = function() return "" end, length = 63, set = function(s) ppw1 = s end },
+    { w = IW })
+  field(edit, "Repeat it:", { value = function() return "" end, length = 63, set = function(s) ppw2 = s end },
+    { w = IW })
+  edit:label({ w = IW, text = function()
     local a, b = ppw1 and #ppw1 or 0, ppw2 and #ppw2 or 0
     if a == 0 and b == 0 then return "8-63 printable ASCII characters, typed twice." end
     return string.format("Typed: %d and %d characters%s.", a, b,
       (a > 0 and ppw1 == ppw2) and ", they match" or "")
   end })
-  edit:label({ text = VISIBLE_WARNING, w = W, color = COLOR_THEME_WARNING })
-  local row = edit:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Set password", w = 200, press = function() do_ppw_set() return 0 end })
-  row:button({ text = "Clear password", w = 200, press = function() do_ppw_clear() return 0 end })
+  edit:label({ text = VISIBLE_WARNING, w = IW, color = COLOR_THEME_WARNING })
+  rows(edit, {
+    { "button", { text = "Set password", w = 200, press = function() do_ppw_set() return 0 end } },
+    { "button", { text = "Clear password", w = 200, press = function() do_ppw_clear() return 0 end } },
+  }, { w = IW })
   msg_label(pg)
 end
 
@@ -859,9 +960,10 @@ local function build_update()
     end
   end
   msg_label(pg)
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Reload", w = 160, press = function() ask_uinfo() S.dirty = true return 0 end })
-  row:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+  rows(pg, {
+    { "button", { text = "Reload", w = 160, press = function() ask_uinfo() S.dirty = true return 0 end } },
+    { "button", { text = "Back", w = 160, press = function() go("status") return 0 end } },
+  })
 end
 
 local PHASE_TEXT = {
@@ -869,7 +971,6 @@ local PHASE_TEXT = {
   apply = "Activating the new firmware...", reboot = "The ESP32 restarts...",
   info = "Asking the new firmware...", aborting = "Stopping...",
 }
-local BAR = 600
 
 local function can_cancel()
   local x = S.xfer
@@ -918,15 +1019,16 @@ local function build_updating()
     press = function() S.ask_cancel = can_cancel() return 0 end })
   local ask = pg:box({ flexFlow = lvgl.FLOW_COLUMN, w = W,
     visible = function() return S.ask_cancel and can_cancel() end })
-  ask:label({ w = W, color = COLOR_THEME_WARNING,
+  ask:label({ w = IW, color = COLOR_THEME_WARNING,
     text = "Cancel the update? The ESP32 discards what it got and keeps its old firmware." })
-  local r = ask:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  r:button({ text = "Yes, cancel", w = 200, press = function()
-    S.ask_cancel = false
-    if S.xfer then S.xfer.cancel() end
-    return 0
-  end })
-  r:button({ text = "No, go on", w = 200, press = function() S.ask_cancel = false return 0 end })
+  rows(ask, {
+    { "button", { text = "Yes, cancel", w = 200, press = function()
+      S.ask_cancel = false
+      if S.xfer then S.xfer.cancel() end
+      return 0
+    end } },
+    { "button", { text = "No, go on", w = 200, press = function() S.ask_cancel = false return 0 end } },
+  }, { w = IW })
   pg:label({ w = W, font = MIDSIZE, visible = function() return not xfer_active() end, text = function()
     local res = S.xfer and S.xfer.result
     return res and res.text or ""
@@ -952,7 +1054,7 @@ end
 
 -- ---------------------------------------------------------------------------------------------
 -- Test (selftest.lua): a sync on demand followed through DIAG/STATUS, the radio clock against the
--- ESP32's, and whether EdgeTX takes the time from AUX1. What to check: the checklist when the
+-- ESP32's, and whether EdgeTX takes the time from the GPS port. What to check: the checklist when the
 -- ESP32 doesn't answer.
 
 local function load_st()
@@ -966,11 +1068,23 @@ local function radio_clock()
   return stm.radio_local_secs({ rtc = getRtcTime, dt = getDateTime }) -- getRtcTime: nil where RTCLOCK isn't
 end
 
+-- The ports' roles from the settings just read (S.ports, see port_text).
+local function learn_ports(yml)
+  local r = stm.roles(yml, serialGetLuaPort)
+  S.ports = { gps = r.gps, lua = (r.lua == "AUX1" or r.lua == "AUX2") and r.lua or nil }
+end
+
+ensure_ports = function()
+  if not S.ports and load_st() then learn_ports(stm.read_settings(the_fs())) end
+end
+
 local function start_test()
   if not load_st() or xfer_active() then return end
+  local yml = stm.read_settings(the_fs())
+  learn_ports(yml)
   S.test = stm.new_test({
     send = send, idle = client.idle, time = getTime, clock = radio_clock,
-    settings = stm.read_settings(the_fs()), hello = S.hello ~= nil,
+    settings = yml, hello = S.hello ~= nil,
   })
 end
 
@@ -979,8 +1093,11 @@ local function test_text(block)
 end
 local function test_busy() return S.test ~= nil and S.test.busy() end
 
-local WIRES = "The link (AUX2) and the GPS stream (AUX1) are separate wires: the ESP32 keeps sending NMEA " ..
-  "to the radio during this test."
+local function wires_text()
+  local p = S.ports or {}
+  return "The link (" .. (p.lua or "LUA port") .. ") and the GPS stream (" .. (p.gps or "GPS port") ..
+    ") are separate wires: the ESP32 keeps sending NMEA to the radio during this test."
+end
 
 local function build_test()
   local pg = lvgl.page({
@@ -996,19 +1113,22 @@ local function build_test()
   pg:button({ text = "What to check", w = 250, visible = function() return S.noanswer and not test_busy() end,
     press = function() go("howto") return 0 end })
   pg:label({ w = W, text = test_text("clock") })
-  pg:label({ w = W, text = test_text("aux1") })
+  pg:label({ w = W, text = test_text("gps") })
   pg:label({ w = W, color = COLOR_THEME_WARNING, text = test_text("warn") })
-  pg:label({ w = W, color = COLOR_THEME_DISABLED, text = WIRES })
-  local row = pg:box({ flexFlow = lvgl.FLOW_ROW, w = W, flexPad = lvgl.PAD_MEDIUM })
-  row:button({ text = "Run again", w = 200, active = function() return not test_busy() end,
-    press = function() if not test_busy() then start_test() end return 0 end })
-  row:button({ text = "Back", w = 160, press = function() go("status") return 0 end })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED, text = wires_text() })
+  rows(pg, {
+    { "button", { text = "Run again", w = 200, active = function() return not test_busy() end,
+      press = function() if not test_busy() then start_test() end return 0 end } },
+    { "button", { text = "Back", w = 160, press = function() go("status") return 0 end } },
+  })
 end
 
 local function enter_howto()
   S.howto, S.howto_found, S.howto_last = nil, nil, nil
   if not load_st() then return end
-  S.howto = stm.howto({ yml = stm.read_settings(the_fs()), lua_port = serialGetLuaPort, get_power = serialGetPower })
+  local yml = stm.read_settings(the_fs())
+  learn_ports(yml)
+  S.howto = stm.howto({ yml = yml, lua_port = serialGetLuaPort, get_power = serialGetPower })
 end
 
 -- HELLO every ~2 s while the page is shown, until the ESP32 answers.
@@ -1030,7 +1150,7 @@ local function build_howto()
     visible = function() return S.howto_found ~= nil end,
     text = function() return "Found the ESP32 (firmware " .. tostring(S.howto_found) .. ")." end })
   pg:label({ w = W, color = COLOR_THEME_WARNING, visible = function() return S.howto_found == nil end,
-    text = "No answer from the ESP32 on AUX2. Check, top to bottom (asking every 2 s):" })
+    text = "No answer from the ESP32 on " .. port_text("lua") .. ". Check, top to bottom (asking every 2 s):" })
   pg:label({ w = W, color = COLOR_THEME_WARNING, text = GARBLED,
     visible = function() return S.garbled and S.howto_found == nil end })
   if not S.howto then
@@ -1069,10 +1189,12 @@ local function build()
 end
 
 local function init()
+  if not lvgl then return end -- a B&W radio: run() only says so; the serial port is left alone
+  set_layout()
   local chunk, err = loadScript(LINK_PATH)
   if not chunk then fatal = tostring(err) return end
   link = chunk()
-  -- Drain what piled up in the AUX2 RX ring while no script read it (a 512-byte ring, at most 511
+  -- Drain what piled up in the LUA port's RX ring while no script read it (a 512-byte ring, at most 511
   -- unread, no overflow detection): serialRead(n) with n > 0 returns up to n bytes (api_general.cpp:2467-2470).
   for _ = 1, 8 do
     local s = serialRead(256)
@@ -1087,7 +1209,19 @@ local function init()
   send("HELLO", {}, on_hello)
 end
 
+-- B&W radios (no lvgl): a short message instead of "attempt to index a nil value". Lines of at
+-- most 21 characters fit a 128-pixel-wide screen in the standard font (6 pixels a character).
+local BW_LINES = { "TimeSync tool:", "colour screen needed.", "See its README.", "", "RTN/EXIT: leave" }
+
+local function run_bw(event)
+  if event == EVT_VIRTUAL_EXIT then return 1 end
+  lcd.clear()
+  for i, l in ipairs(BW_LINES) do lcd.drawText(0, (i - 1) * 10, l, 0) end
+  return 0
+end
+
 local function run(event, touch)
+  if not lvgl then return run_bw(event) end
   if fatal then
     if not S.shown then
       S.shown = "fatal"
@@ -1112,4 +1246,5 @@ local function run(event, touch)
   return 0
 end
 
-return { init = init, run = run, useLvgl = true }
+-- pack is not for EdgeTX (it reads init, run and useLvgl only): test/lua checks it directly.
+return { init = init, run = run, useLvgl = true, pack = pack }

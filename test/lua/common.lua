@@ -121,7 +121,8 @@ local BASE = { "assert", "collectgarbage", "error", "getmetatable", "ipairs", "n
 --   serialGetPower: on the radio in 2.12.6, nil in the simulator (api_general.cpp:3241)
 --   serialGetLuaPort: EdgeTX 3.0 only
 --   getRtcTime: only where RTCLOCK is defined (it is on the TX16S MK3)
-C.OPTIONAL = { serialGetPower = true, serialGetLuaPort = true, getRtcTime = true }
+--   lvgl: colour radios only (lua/CMakeLists.txt:45-49); nil on a B&W radio
+C.OPTIONAL = { serialGetPower = true, serialGetLuaPort = true, getRtcTime = true, lvgl = true }
 
 -- A fresh global table: standard library + extra, and an error for any other global read or
 -- any global write.

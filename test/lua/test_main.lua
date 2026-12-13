@@ -1,6 +1,7 @@
 -- test/lua/test_main.lua: loads radio/SCRIPTS/TOOLS/TimeSync/main.lua in a mocked EdgeTX 2.12.6
 -- (lvgl widget tree, serial port, clock) and drives its screens against a fake ESP32 that answers
--- like the fixture of test/vectors/lua_link.txt. Run via test/lua/run.sh.
+-- like the fixture of test/vectors/lua_link.txt. Run via test/lua/run.sh, which runs this file once
+-- per colour screen size: TSYNC_LCD=<w>x<h> (logical LCD_W x LCD_H), 800x480 when unset.
 
 local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
 local MAIN = C.main_path
@@ -17,6 +18,32 @@ C.drop_string_metatable()
 local check, eq, count = C.check, C.eq, C.count
 
 local function has(s, needle) return type(s) == "string" and string.find(s, needle, 1, true) ~= nil end
+
+-- ---------------------------------------------------------------------------------------------
+-- the screen, and the layout values EdgeTX derives from it (gui/colorlcd/libui/etx_lv_theme.h:38-91:
+-- LAYOUT_SCALE is x0.8 on 320-wide landscape screens, x1.375 on 800-wide ones, x1 otherwise)
+
+local LCD = { w = 800, h = 480 }
+do
+  local e = os.getenv("TSYNC_LCD")
+  if e then
+    local w, h = string.match(e, "^(%d+)x(%d+)$")
+    assert(w, "TSYNC_LCD must be <w>x<h>, not " .. e)
+    LCD.w, LCD.h = math.tointeger(tonumber(w)), math.tointeger(tonumber(h))
+  end
+end
+local function scale(x)
+  if LCD.w > LCD.h and LCD.w == 320 then return (x * 8 + 5) // 10 end
+  if LCD.w > LCD.h and LCD.w == 800 then return (x * 11 + 4) // 8 end
+  return x
+end
+local PAD = { TINY = scale(2), SMALL = scale(4), MEDIUM = scale(6), LARGE = scale(8), OUTLINE = scale(2), BORDER = 2 }
+local TOGGLE_W = scale(52) -- libui/toggleswitch.h:51, a toggle's width when none is given
+local MAXW = LCD.w - 40 -- no widget wider than the tool's content width W
+local WIDE = LCD.w == 800
+local NARROW = LCD.w - 40 < 600
+print(string.format("  screen %dx%d (PAD_OUTLINE %d, PAD_SMALL %d, PAD_MEDIUM %d)", LCD.w, LCD.h, PAD.OUTLINE,
+  PAD.SMALL, PAD.MEDIUM))
 
 -- ---------------------------------------------------------------------------------------------
 -- header and shape
@@ -249,11 +276,11 @@ local function ring(rx)
 end
 
 -- radio.yml as EdgeTX writes it: Time zone +1:00, Adjust RTC on, AUX1 GPS powered, AUX2 LUA
-local function yml(tz, tzm, adj, aux1, aux1pw, aux2)
+local function yml(tz, tzm, adj, aux1, aux1pw, aux2, aux2pw)
   return "semver: 2.12.6\r\nboard: tx16smk3\r\ntrainer: \r\n   mix: \r\n      0:\r\n         mode: ADD\r\n" ..
     "timezoneMinutes: " .. tzm .. "\r\ntimezone: " .. tz .. "\r\nadjustRTC: " .. adj .. "\r\nserialPort: \r\n" ..
     "   AUX1:\r\n      mode: " .. aux1 .. "\r\n      power: " .. aux1pw .. "\r\n" ..
-    "   AUX2:\r\n      mode: " .. aux2 .. "\r\n      power: 0\r\n"
+    "   AUX2:\r\n      mode: " .. aux2 .. "\r\n      power: " .. (aux2pw or 0) .. "\r\n"
 end
 local DEFAULT_YML = yml(1, 0, 1, "GPS", 1, "LUA")
 
@@ -391,8 +418,9 @@ local function new_world(opts)
     lv[k] = ctor(k)
   end
   lv.FLOW_ROW, lv.FLOW_COLUMN = 0, 1
-  lv.PAD_TINY, lv.PAD_SMALL, lv.PAD_MEDIUM, lv.PAD_LARGE, lv.PAD_OUTLINE, lv.PAD_BORDER = 2, 4, 6, 8, 10, 12
-  lv.PAGE_BODY_HEIGHT, lv.UI_ELEMENT_HEIGHT = 390, 32
+  lv.PAD_TINY, lv.PAD_SMALL, lv.PAD_MEDIUM, lv.PAD_LARGE, lv.PAD_OUTLINE, lv.PAD_BORDER =
+    PAD.TINY, PAD.SMALL, PAD.MEDIUM, PAD.LARGE, PAD.OUTLINE, PAD.BORDER
+  lv.PAGE_BODY_HEIGHT, lv.UI_ELEMENT_HEIGHT = LCD.h - scale(45), scale(32)
   setmetatable(lv, { __index = function(_, k) error("lvgl." .. tostring(k) .. " is not in EdgeTX 2.12.6 (or the mock)", 2) end })
 
   local env = C.sandbox({
@@ -428,11 +456,11 @@ local function new_world(opts)
     STDSIZE = 0, MIDSIZE = 2, DBLSIZE = 3, SMLSIZE = 1, BOLD = 5,
     COLOR_THEME_PRIMARY1 = 1, COLOR_THEME_SECONDARY1 = 4, COLOR_THEME_WARNING = 10,
     COLOR_THEME_DISABLED = 11, COLOR_THEME_ACTIVE = 9,
-    LCD_W = 800, LCD_H = 480,
+    LCD_W = LCD.w, LCD_H = LCD.h,
   })
   W.env = env
 
-  W.tool = load(main_src, "@main.lua", "t", env)()
+  W.tool = load(opts.src or main_src, "@main.lua", "t", env)()
   W.mode = "idle"
 
   -- what EdgeTX does after run() returns 0: re-evaluate function params of visible objects
@@ -466,7 +494,48 @@ local function new_world(opts)
       end
     end
   end
-  W.refresh = function() refresh(W.roots) end
+  -- Every shown object fits (checked after each refresh): no widget wider than MAXW, nor than
+  -- its box's inner width (box w - 2 * PAD_OUTLINE with a flexFlow, lua_lvgl_widget.cpp:1542-1557;
+  -- x + w without one); a FLOW_ROW's widths plus flexPad between them fit its inner width. LVGL's
+  -- flex layout skips hidden objects, so only shown ones count.
+  W.fit_runs, W.fit_bad = 0, {}
+  local function bad(msg)
+    if W.fit_bad[msg] then return end
+    W.fit_bad[msg] = true
+    if W.fit_quiet then return end -- a test that expects misfits counts them itself
+    check(false, "layout " .. LCD.w .. "x" .. LCD.h .. ": " .. msg)
+  end
+  local function fit(list, room, flow, pad, where)
+    local sum, n = 0, 0
+    for _, o in ipairs(list) do
+      if o.alive and o.cur.visible ~= false then
+        local w = o.p.w or (o.kind == "toggle" and TOGGLE_W) or nil
+        local name = where .. " > " .. o.kind .. " '" .. tostring(o.cur.text or o.p.text or "") .. "'"
+        if not w then
+          bad(name .. ": no width")
+        else
+          local x = flow == nil and (o.p.x or 0) or 0
+          if x + w > room then bad(string.format("%s: %d wide at %d, room %d", name, w, x, room)) end
+          if w > MAXW then bad(string.format("%s: %d wide, over W = %d", name, w, MAXW)) end
+          sum, n = sum + w, n + 1
+          if FULL[o.kind] then
+            fit(o.children, o.p.flexFlow and (w - 2 * PAD.OUTLINE) or w, o.p.flexFlow, o.p.flexPad or PAD.OUTLINE, name)
+          end
+        end
+      end
+    end
+    if flow == lv.FLOW_ROW and n > 0 and sum + (n - 1) * pad > room then
+      bad(string.format("%s: a row of %d needs %d, room %d", where, n, sum + (n - 1) * pad, room))
+    end
+  end
+  W.refresh = function()
+    refresh(W.roots)
+    W.fit_runs = W.fit_runs + 1
+    for _, pg in ipairs(W.roots) do
+      if pg.alive then fit(pg.children, LCD.w - 2 * PAD.OUTLINE, pg.p.flexFlow, pg.p.flexPad or PAD.OUTLINE, "page '" ..
+        tostring(pg.cur.subtitle or pg.p.subtitle or "") .. "'") end
+    end
+  end
 
   function W.init()
     W.mode = "run"
@@ -1426,7 +1495,7 @@ do -- success: button -> run -> phases -> clocks -> fine + the AUX1 hint
   check(wait_for(Tw, "Joining \"home\" (#1 in the try order, -58 dBm): network 1 of 2 heard."), "test: joining shown")
   check(wait_for(Tw, "Joined \"home\": waiting for NTP..."), "test: NTP shown")
   check(wait_for(Tw, "Synced: NTP set the ESP32's clock (via \"home\")."), "test: synced shown")
-  check(wait_for(Tw, TX.prove_hint), "test: the AUX1 hint")
+  check(wait_for(Tw, ST.say("prove_hint", "AUX1")), "test: the GPS-port hint names AUX1")
   local s = Tw.screen_text()
   check(has(s, "Radio clock (local): 2025-12-06 06:4"), "test: radio local time")
   check(has(s, "(Time zone +1:00)"), "test: time zone from radio.yml")
@@ -1476,11 +1545,11 @@ do -- the AUX1 watch: the radio 2 min off; EdgeTX corrects it
   local Tw = test_world({ rtc = 1765000000 + 3600 + 125, script = SUCCESS })
   Tw.press("Test")
   check(wait_for(Tw, "Difference: +2 min 05 s"), "watch: the difference")
-  check(has(Tw.screen_text(), TX.corrects), "watch: EdgeTX corrects this")
+  check(has(Tw.screen_text(), ST.say("corrects", "AUX1")), "watch: EdgeTX corrects this")
   check(wait_for(Tw, "Watching for EdgeTX to correct its clock from AUX1"), "watch: watching")
   Tw.tick(2000)
   Tw.rtc_adj = -125
-  check(wait_for(Tw, TX.corrected), "watch: corrected")
+  check(wait_for(Tw, ST.say("corrected", "AUX1")), "watch: corrected")
   check(has(Tw.screen_text(), "Difference: 0 s"), "watch: new difference")
   dump("Test page: AUX1 correction seen", Tw)
   count("ui: test")
@@ -1489,11 +1558,11 @@ end
 do -- no getRtcTime: getDateTime gives the same; radio.yml warnings; old firmware; unknown time zone
   local Tw = test_world({ no_rtc_fn = true, script = SUCCESS, yml = yml(1, 0, 0, "TELEMETRY_IN", 1, "LUA") })
   Tw.press("Test")
-  check(wait_for(Tw, TX.prove_hint), "no getRtcTime: done")
+  check(wait_for(Tw, ST.say("prove_hint", nil)), "no getRtcTime: done (no GPS port: 'the GPS wire')")
   local s = Tw.screen_text()
   check(has(s, "Difference: 0 s"), "no getRtcTime: same difference")
   check(has(s, TX.adjust_off), "yml: Adjust RTC off warned")
-  check(has(s, "AUX1 is set to TELEMETRY_IN, not GPS"), "yml: AUX1 warned")
+  check(has(s, "No port is set to GPS (AUX1: TELEMETRY_IN, AUX2: LUA;"), "yml: no GPS port warned")
   local O = test_world({ esp = { nodiag = true, synced = "0", last = 0 }, script = {
     { 0, function(e) e.state = "CONNECT" end }, { 900, function(e) e.state, e.synced, e.last = "DONE", "1", 9 end } } })
   O.esp.on_sync = (function(f) return function(e) local r = f(e) return r end end)(O.esp.on_sync)
@@ -1542,8 +1611,8 @@ do -- What to check: the marks from radio.yml, serialGetPower, serialGetLuaPort
   Hw.tick(400)
   Hw.press("What to check") Hw.tick(2)
   local s = Hw.screen_text()
-  check(has(s, ST.MARK.bad .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: AUX2 marked bad")
-  check(has(s, "AUX2 is set to GPS"), "howto: why")
+  check(has(s, ST.MARK.bad .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: no LUA port: AUX2 (not GPS) asked, marked bad")
+  check(has(s, "no port is set to LUA (AUX1: GPS, AUX2: GPS)"), "howto: why")
   check(has(s, ST.MARK.ok .. " 2. AUX1 = GPS"), "howto: AUX1 GPS ok")
   check(has(s, ST.MARK.ok .. "    AUX1 Port power ON"), "howto: live power ok (over radio.yml's 0)")
   check(has(s, "EdgeTX 2.12 can't tell a script which port is in LUA mode"), "howto: the 2.12 limit")
@@ -1591,6 +1660,195 @@ do -- no request of the test while a firmware transfer owns the line
   end
   eq(other, 0, "xfer: no DIAG/SYNC/STATUS while the transfer owns the line")
   count("ui: test")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 14. layout at this screen size (the fit check runs after every refresh of every world above)
+
+do -- the packing helper (main.lua's pack): greedy, in order, no row over room
+  local pack = new_world({}).tool.pack
+  local function str(r)
+    local t = {}
+    for i, row in ipairs(r) do t[i] = table.concat(row, ",") end
+    return table.concat(t, "|")
+  end
+  eq(str(pack({ 110, 160, 160, 200 }, 754, 8)), "1,2,3,4", "pack: the 800x480 status row stays one row")
+  eq(str(pack({ 110, 160, 160, 200 }, 436, 6)), "1,2|3,4", "pack: 480 wide: two rows")
+  eq(str(pack({ 100, 100 }, 206, 6)), "1,2", "pack: an exact fit stays on the row")
+  eq(str(pack({ 100, 100 }, 205, 6)), "1|2", "pack: one pixel short wraps")
+  eq(str(pack({ 50, 500, 50 }, 300, 5)), "1|2|3", "pack: a widget wider than the room gets a row of its own")
+  eq(str(pack({}, 300, 5)), "", "pack: nothing to pack")
+  local seed, bad = 12345, 0
+  for _ = 1, 300 do
+    local ws, n = {}, 1 + seed % 9
+    for i = 1, n do seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF ws[i] = 20 + (seed >> 8) % 400 end
+    local room, pad = 200 + seed % 600, 2 + seed % 9
+    local r, k = pack(ws, room, pad), 0
+    for ri, row in ipairs(r) do
+      local sum = 0
+      for j, i in ipairs(row) do
+        k = k + 1
+        if i ~= k then bad = bad + 1 end -- in order, each once
+        sum = sum + math.min(ws[i], room) + (j > 1 and pad or 0)
+      end
+      if sum > room then bad = bad + 1 end
+      local nxt = r[ri + 1]
+      if nxt and sum + pad + math.min(ws[nxt[1]], room) <= room then bad = bad + 1 end -- greedy
+    end
+    if k ~= n then bad = bad + 1 end
+  end
+  eq(bad, 0, "pack: 300 random cases fit, in order, greedy")
+  count("layout: pack")
+end
+
+do -- what the pages look like here
+  local Lw = new_world({})
+  Lw.init() Lw.tick(45)
+  local function row_of(text) local b = Lw.find("button", text) return b and b.parent end
+  check(row_of("Test") ~= nil and row_of("Update firmware") ~= nil, "layout: status buttons shown")
+  if WIDE then
+    check(row_of("Test") == row_of("Portal password") and row_of("Open setup portal") == row_of("Update firmware") and
+      row_of("Test") ~= row_of("Wipe"), "800x480: the status buttons in their two rows, as before")
+  else
+    check(row_of("Test") ~= row_of("Portal password"), "narrow: the status buttons wrap into more rows")
+  end
+  Lw.press("Networks") Lw.tick(15)
+  local up = Lw.find("button", "Up")
+  if WIDE then
+    eq(#up.parent.children, 5, "800x480: a portal entry is one row (name, tags, Up, Down, Forget)")
+  else
+    local l = Lw.find("label", "3. cafe: open")
+    check(l ~= nil and l.parent == Lw.roots[1], "narrow: an entry's name and tags on one line")
+    eq(#up.parent.children, 3, "narrow: Up/Down/Forget on the entry's second line")
+  end
+  Lw.press("Add by name") Lw.tick(2)
+  local tes = Lw.shown("textEdit")
+  eq(#tes, 2, "layout: two fields on the add page")
+  for _, te in ipairs(tes) do
+    if NARROW then
+      check(te.parent.p.flexFlow == 1 and te.p.w == te.parent.p.w - 2 * PAD.OUTLINE,
+        "narrow: the label above its field, the field full width")
+    else
+      check(te.parent.p.flexFlow == 0 and te.p.w == 400, "wide: the field (400) beside its label")
+    end
+  end
+  check(Lw.fit_runs > 0 and next(Lw.fit_bad) == nil, "layout: checked, and everything fits")
+  count("layout: pages")
+end
+
+if not WIDE then -- the fit check has teeth: the old fixed 760-pixel width overflows this screen
+  local src = (string.gsub(main_src, "W = LCD_W %- 40", "W = 760"))
+  check(src ~= main_src, "mutant: W fixed at 760")
+  local M = new_world({ src = src })
+  M.fit_quiet = true
+  M.init() M.tick(45)
+  check(next(M.fit_bad) ~= nil, "the fit check catches a 760-wide layout at " .. LCD.w .. "x" .. LCD.h)
+  count("layout: pages")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 15. a B&W radio (no lvgl): a short message, EXIT/RTN closes, the serial port is left alone
+
+do
+  local drawn, clears, serial = {}, 0, 0
+  local env = C.sandbox({
+    lcd = { clear = function() clears = clears + 1 drawn = {} end,
+      drawText = function(x, y, t, f) drawn[#drawn + 1] = { x = x, y = y, t = t, f = f } end },
+    EVT_VIRTUAL_EXIT = 97, LCD_W = 128, LCD_H = 64,
+    serialRead = function() serial = serial + 1 return "" end, serialWrite = function() serial = serial + 1 end,
+    loadScript = function() error("B&W: loadScript called") end,
+    getTime = function() return 0 end,
+  })
+  local tool = load(main_src, "@main.lua", "t", env)()
+  local ok, err = pcall(tool.init)
+  check(ok, "B&W: init doesn't fail (" .. tostring(err) .. ")")
+  eq(serial, 0, "B&W: the serial port is left alone")
+  local r
+  ok, r = pcall(tool.run, 0)
+  check(ok and r == 0, "B&W: run shows the message (" .. tostring(r) .. ")")
+  local all = {}
+  for _, d in ipairs(drawn) do
+    all[#all + 1] = d.t
+    check(d.x + 6 * #d.t <= 128 and d.y + 8 <= 64, "B&W: the line fits 128x64: " .. d.t)
+  end
+  local txt = table.concat(all, "\n")
+  check(has(txt, "colour screen needed") and has(txt, "README") and has(txt, "EXIT"), "B&W: says why, where to read, how to leave")
+  check(clears >= 1, "B&W: the screen cleared first")
+  eq(tool.run(0), 0, "B&W: stays open without a key")
+  eq(tool.run(97), 1, "B&W: EXIT/RTN closes the tool")
+  count("ui: B&W refusal")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 16. port roles from the settings: swapped ports, GPS only, LUA only, no power switch
+
+local OK, BAD = ST.MARK.ok, ST.MARK.bad
+
+local function howto_text(o)
+  local Hw = test_world(o)
+  Hw.esp.online = false
+  Hw.tick(400)
+  local status = Hw.screen_text()
+  Hw.press("What to check") Hw.tick(2)
+  return Hw.screen_text(), status
+end
+
+do -- GPS on AUX2, LUA on AUX1: no false alarm anywhere, every text names the real port
+  local Tw = test_world({ yml = yml(1, 0, 1, "LUA", 0, "GPS", 1), script = SUCCESS, rtc = 1765000000 + 3600 + 125 })
+  Tw.press("Test")
+  check(wait_for(Tw, "Difference: +2 min 05 s"), "swapped: the difference")
+  local s = Tw.screen_text()
+  check(has(s, ST.say("corrects", "AUX2")), "swapped: 'the GPS stream on AUX2'")
+  check(not has(s, "No port is set to GPS") and not has(s, "not GPS"), "swapped: no GPS warning")
+  check(has(s, "The link (AUX1) and the GPS stream (AUX2) are separate wires"), "swapped: the wires named")
+  check(wait_for(Tw, "Watching for EdgeTX to correct its clock from AUX2"), "swapped: watching AUX2")
+  local asked
+  local h, st = howto_text({ yml = yml(1, 0, 1, "LUA", 0, "GPS", 0), power = function(p) asked = p return true end })
+  check(has(st, "No answer from the ESP32 on AUX1. The tool keeps asking."), "swapped: Status names AUX1")
+  check(has(h, "No answer from the ESP32 on AUX1. Check"), "swapped: What to check names AUX1")
+  check(has(h, OK .. " 1. SYS > Hardware > Serial port: AUX1 = LUA"), "swapped: LUA on AUX1 is fine")
+  check(has(h, OK .. " 2. AUX2 = GPS"), "swapped: GPS on AUX2 is fine")
+  eq(asked, 1, "swapped: serialGetPower(1), the GPS port's")
+  check(has(h, OK .. "    AUX2 Port power ON: the ESP32 takes its power from AUX2."), "swapped: AUX2's power")
+  check(has(h, "-> 1 kOhm -> AUX1 RX") and has(h, "AUX1's 5V (and CS, if any) stay unconnected"), "swapped: wiring names AUX1")
+  check(not has(h, BAD), "swapped: no bad mark")
+  count("ports")
+end
+
+do -- GPS only (no port in LUA mode): the other AUX port is asked for
+  local h = howto_text({ yml = yml(1, 0, 1, "NONE", 0, "GPS", 1) })
+  check(has(h, BAD .. " 1. SYS > Hardware > Serial port: AUX1 = LUA"), "GPS only: AUX1 = LUA asked")
+  check(has(h, "no port is set to LUA (AUX1: NONE, AUX2: GPS)"), "GPS only: why")
+  check(has(h, OK .. " 2. AUX2 = GPS"), "GPS only: GPS fine")
+  check(has(h, OK .. "    AUX2 Port power ON"), "GPS only: radio.yml's power ON (no serialGetPower)")
+  count("ports")
+end
+
+do -- LUA only (no GPS port): said clearly on the Test page and in the checklist
+  local Tw = test_world({ yml = yml(1, 0, 1, "NONE", 0, "LUA"), script = SUCCESS })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.say("prove_hint", nil)), "LUA only: done")
+  local s = Tw.screen_text()
+  check(has(s, "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "LUA only: no GPS port said")
+  check(has(s, "The link (AUX2) and the GPS stream (GPS port)"), "LUA only: the wires")
+  local h = howto_text({ yml = yml(1, 0, 1, "NONE", 0, "LUA") })
+  check(has(h, OK .. " 1. SYS > Hardware > Serial port: AUX2 = LUA"), "LUA only: LUA fine")
+  check(has(h, BAD .. " 2. AUX1 = GPS") and has(h, "no port is set to GPS (AUX1: NONE, AUX2: LUA)"), "LUA only: AUX1 = GPS asked")
+  check(not has(h, "Port power is OFF"), "LUA only: no false power alarm")
+  count("ports")
+end
+
+do -- a radio without a switchable port power (no serialGetPower, or nil for the port)
+  local h = howto_text({ yml = yml(1, 0, 1, "GPS", 0, "LUA") })
+  check(has(h, "?    AUX1 Port power ON") and has(h, "not switchable on this radio (or the simulator): check your wiring"),
+    "no serialGetPower: not switchable, check the wiring")
+  check(not has(h, "Port power is OFF"), "no serialGetPower: radio.yml's power 0 is no alarm")
+  h = howto_text({ yml = yml(1, 0, 1, "GPS", 1, "LUA"), power = function() return nil end })
+  check(has(h, "?    AUX1 Port power ON") and has(h, "AUX1 has no switchable power here: check your wiring"),
+    "serialGetPower nil for the port: no switch there")
+  h = howto_text({ yml = yml(1, 0, 1, "GPS", 1, "LUA"), power = function() return false end })
+  check(has(h, BAD .. "    AUX1 Port power ON") and has(h, "AUX1's Port power is OFF"), "serialGetPower false: OFF")
+  count("ports")
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (harness included)", C.mem_peak_kb // 1))

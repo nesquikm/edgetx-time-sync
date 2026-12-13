@@ -1,6 +1,7 @@
 -- test/lua/test_selftest.lua: radio/SCRIPTS/TOOLS/TimeSync/selftest.lua (the Test and What-to-check
 -- pages' logic) on a host Lua 5.3 with LUA_32BITS: radio.yml parsing, the clock maths, the phase of
--- a sync from DIAG/STATUS, the Test run against a scripted ESP32, the AUX1 watch, the checklist.
+-- a sync from DIAG/STATUS, the Test run against a scripted ESP32, the GPS-port watch, the port
+-- roles and the checklist.
 -- Run via test/lua/run.sh.
 
 local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
@@ -228,12 +229,19 @@ do -- warnings for the Test page
   w = ST.settings_warnings(read(yml({ tz = 1, adj = 0, ports = STD_PORTS })))
   eq(w[1], T.adjust_off, "warnings: Adjust RTC off")
   w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "TELEMETRY_IN", 1 } } })))
-  eq(w[1], "AUX1 is set to TELEMETRY_IN, not GPS (SYS > Hardware > Serial port): EdgeTX doesn't read the ESP32.",
-    "warnings: AUX1 not GPS")
+  eq(w[1], "No port is set to GPS (AUX1: TELEMETRY_IN, AUX2: NONE; SYS > Hardware > Serial port): EdgeTX doesn't " ..
+    "read the ESP32's time.", "warnings: no GPS port, the modes said")
   w = ST.settings_warnings(read(yml({ tz = 1 })))
-  eq(w[1], "AUX1 is set to NONE, not GPS (SYS > Hardware > Serial port): EdgeTX doesn't read the ESP32.",
-    "warnings: AUX1 not set")
+  eq(w[1], "No port is set to GPS (AUX1: NONE, AUX2: NONE; SYS > Hardware > Serial port): EdgeTX doesn't " ..
+    "read the ESP32's time.", "warnings: no port set")
   eq(#w, 1, "warnings: adjustRTC absent is no warning")
+  -- the GPS port is whichever port is GPS: no false alarm when it is AUX2 and LUA is on AUX1
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "LUA", 0 }, { "AUX2", "GPS", 1 } } })))
+  eq(#w, 0, "warnings: GPS on AUX2, LUA on AUX1: none")
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX2", "GPS", 0 } } })))
+  eq(#w, 0, "warnings: GPS only, on AUX2: none")
+  w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "NONE", 0 }, { "AUX2", "LUA", 0 } } })))
+  check(#w == 1 and has(w[1], "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "warnings: LUA only: no GPS port")
   w = ST.settings_warnings({ ok = false, why = "gone" })
   check(has(w[1], "Can't read /RADIO/radio.yml (gone)"), "warnings: unreadable")
   w = ST.settings_warnings(nil)
@@ -316,7 +324,12 @@ do -- formatting, verdict
   eq(lines[4], "Difference: +3 s (radio minus ESP32, +/-2 s)", "block: delta with its error")
   eq(lines[5], T.fine, "block: verdict fine")
   lines = ST.delta_lines(ST.compare(1765003600 - 125, 3600, 1765000000), { ok = true, tz = 3600, tz_default = false })
-  eq(lines[5], T.corrects, "block: verdict corrects")
+  eq(lines[5], ST.say("corrects", nil), "block: verdict corrects (no ports known: 'the GPS port')")
+  eq(lines[5], "EdgeTX corrects this at its next once-a-minute check once the GPS stream on the GPS port sends a " ..
+    "valid time (Adjust RTC on).", "block: verdict corrects, spelled out")
+  lines = ST.delta_lines(ST.compare(1765003600 - 125, 3600, 1765000000), read(yml({ tz = 1, ports = { { "AUX2", "GPS", 1 } } })))
+  eq(lines[5], ST.say("corrects", "AUX2"), "block: verdict corrects names the GPS port")
+  check(has(lines[5], "the GPS stream on AUX2"), "block: ... AUX2")
   lines = ST.delta_lines(ST.compare(1765000000, 0, 1765000000), { ok = true, tz = 0, tz_default = true })
   eq(lines[2], "Radio clock in UTC: 2025-12-06 05:46:40 (Time zone +0:00, EdgeTX's default)", "block: default tz said")
   lines = ST.delta_lines(ST.compare(1765003600, nil, 1765000000), { ok = false })
@@ -598,7 +611,8 @@ do -- success: phases in order, the clock block, |delta| <= 20: fine and the hin
   local clock = t.text("clock")
   check(has(clock, "Difference: 0 s (radio minus ESP32, +/-2 s)"), "success: delta 0 (" .. clock .. ")")
   check(has(clock, T.fine), "success: verdict fine")
-  eq(t.text("aux1"), T.prove_hint, "success: the hint how to prove AUX1")
+  eq(t.text("gps"), ST.say("prove_hint", "AUX1"), "success: the hint how to prove the GPS port")
+  check(has(t.text("gps"), "To prove the AUX1 wire:"), "success: ... names AUX1")
   eq(t.text("warn"), "", "success: no settings warnings")
   check(not has(clock, T.before_sync), "success: the reading is from after the sync")
   count("run: success")
@@ -639,7 +653,7 @@ do -- JOIN/PASS failure on both attempts, with the retry wait between
   eq(t.outcome, "fail", "join/pass: outcome")
   eq(t.text("phase"), "Sync failed: \"home\" refused the login: wrong password? Add it again with the right one (Networks).",
     "join/pass: final text")
-  eq(t.text("aux1"), T.no_esp_time, "join/pass: no ESP32 time to compare")
+  eq(t.text("gps"), T.no_esp_time, "join/pass: no ESP32 time to compare")
   eq(#Wd.errors, 0, "join/pass: one request at a time")
   count("run: join/pass")
 end
@@ -756,15 +770,15 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   local t = Wd.start()
   Wd.run_until(function() return t.state == "watch" end)
   check(has(t.text("clock"), "Difference: +2 min 05 s"), "watch: delta before (" .. t.text("clock") .. ")")
-  check(has(t.text("clock"), T.corrects), "watch: verdict corrects")
-  check(has(t.text("aux1"), "Watching for EdgeTX to correct its clock from AUX1..."), "watch: watching")
+  check(has(t.text("clock"), ST.say("corrects", "AUX1")), "watch: verdict corrects")
+  check(has(t.text("gps"), "Watching for EdgeTX to correct its clock from AUX1..."), "watch: watching")
   local w0 = Wd.now
   Wd.run_until(function() return Wd.now - w0 >= 7000 end)
-  local secs_shown = tonumber(string.match(t.text("aux1"), "%((%d+) s%)$") or "0")
-  check(t.busy() and secs_shown >= 66 and secs_shown <= 70, "watch: still watching, seconds counted (" .. t.text("aux1") .. ")")
+  local secs_shown = tonumber(string.match(t.text("gps"), "%((%d+) s%)$") or "0")
+  check(t.busy() and secs_shown >= 66 and secs_shown <= 70, "watch: still watching, seconds counted (" .. t.text("gps") .. ")")
   Wd.adj = -125 -- rtcAdjust()
   Wd.run_until(function() return not t.busy() end)
-  eq(t.text("aux1"), T.corrected .. "\n(It was +2 min 05 s off before.)", "watch: correction seen")
+  eq(t.text("gps"), ST.say("corrected", "AUX1") .. "\n(It was +2 min 05 s off before.)", "watch: correction seen")
   check(has(t.text("clock"), "Difference: 0 s"), "watch: the new delta shown")
   check(Wd.now - w0 < 7300, "watch: seen within a poll or two")
   -- never corrected
@@ -774,7 +788,8 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   W2.run_until(function() return t2.state == "watch" end)
   local w1 = W2.now
   W2.run_until(function() return not t2.busy() end)
-  eq(t2.text("aux1"), T.not_corrected, "watch: not corrected")
+  eq(t2.text("gps"), ST.say("not_corrected", "AUX1"), "watch: not corrected")
+  check(has(t2.text("gps"), "check AUX1 = GPS,") and has(t2.text("gps"), "-> AUX1 RX wire."), "watch: not corrected names AUX1")
   check(W2.now - w1 >= 13000 and W2.now - w1 <= 13300, "watch: for about 130 s (" .. (W2.now - w1) .. ")")
   check(has(T.not_corrected, "GPIO21, XIAO D6") and has(T.not_corrected, "Adjust RTC ON"), "watch: what to check")
   -- a step that doesn't land near the ESP32 time (the user set the clock by hand) is no correction
@@ -792,7 +807,7 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   W4.run_until(function() return t4.state == "watch" end)
   W4.adj = -23
   W4.tick(500)
-  check(not t4.busy() and has(t4.text("aux1"), T.corrected), "watch: +25 -> +2 (a jump of 23 s, landing within 3 s) counts")
+  check(not t4.busy() and has(t4.text("gps"), ST.say("corrected", "AUX1")), "watch: +25 -> +2 (a jump of 23 s, landing within 3 s) counts")
   -- a drift by a second or two doesn't
   local W4b = world({ radio0 = 1765000000 + 3600 + 22 })
   success_script(W4b.E)
@@ -818,7 +833,7 @@ do -- the AUX1 watch: |delta| > 20, EdgeTX corrects after ~70 s
   W5.run_until(function() return t5.state == "watch" end)
   W5.E.online = false
   W5.run_until(function() return not t5.busy() end)
-  eq(t5.text("aux1"), T.stopped, "watch: the ESP32 stopped answering")
+  eq(t5.text("gps"), T.stopped, "watch: the ESP32 stopped answering")
   count("run: AUX1 watch")
 end
 
@@ -830,7 +845,7 @@ do -- unknown time zone: both clocks, no delta, no watch
   local c = t.text("clock")
   check(has(c, "should be your Time zone setting") and not has(c, "Difference"), "unknown tz: no delta")
   check(has(t.text("warn"), "Can't read /RADIO/radio.yml (no file)"), "unknown tz: warning")
-  eq(t.text("aux1"), "", "unknown tz: no watch")
+  eq(t.text("gps"), "", "unknown tz: no watch")
   count("run: unknown tz")
 end
 
@@ -838,7 +853,7 @@ do -- the settings warnings reach the page
   local Wd = world()
   local t = Wd.start({ ok = true, tz = 0, adjust_rtc = 0, ports = { AUX1 = { mode = "NONE", power = 0 }, AUX2 = { mode = "LUA", power = 0 } } })
   local w = t.text("warn")
-  check(has(w, T.adjust_off) and has(w, "AUX1 is set to NONE"), "warnings on the page")
+  check(has(w, T.adjust_off) and has(w, "No port is set to GPS (AUX1: NONE, AUX2: LUA;"), "warnings on the page")
   count("run: warnings")
 end
 
@@ -869,7 +884,37 @@ do -- text() is cached per change
 end
 
 -- ---------------------------------------------------------------------------------------------
--- 5. what to check
+-- 5. port roles and what to check
+
+do -- port roles and the plan (what to recommend from them)
+  local function roles(ports, lua_port)
+    local r = ST.roles(read(yml({ tz = 1, ports = ports })), lua_port)
+    return tostring(r.gps) .. "/" .. tostring(r.lua)
+  end
+  eq(roles(STD_PORTS), "AUX1/AUX2", "roles: GPS AUX1, LUA AUX2")
+  eq(roles({ { "AUX1", "LUA", 0 }, { "AUX2", "GPS", 1 } }), "AUX2/AUX1", "roles: swapped")
+  eq(roles({ { "AUX2", "GPS", 1 } }), "AUX2/nil", "roles: GPS only")
+  eq(roles({ { "AUX1", "LUA", 0 } }), "nil/AUX1", "roles: LUA only")
+  eq(roles({ { "AUX1", "GPS", 1 }, { "VCP", "LUA", 0 } }), "AUX1/USB-VCP", "roles: LUA on the USB-VCP")
+  eq(roles(STD_PORTS, function() return 0, "AUX1" end), "AUX1/AUX1", "roles: serialGetLuaPort wins over the file")
+  eq(roles(STD_PORTS, function() return nil end), "AUX1/nil", "roles: serialGetLuaPort nil: no LUA port")
+  eq(roles(STD_PORTS, function() return 2 end), "AUX1/USB-VCP", "roles: serialGetLuaPort 2 without a name")
+  local r = ST.roles(nil)
+  check(r.gps == nil and r.lua == nil and r.known == false, "roles: no settings")
+  r = ST.roles({ ok = true, tz = 0 }) -- settings without ports
+  check(r.gps == nil and r.lua == nil, "roles: settings without ports")
+  local function plan(g, l)
+    local p = ST.plan(g, l)
+    return string.format("%s/%s %s %s %s", tostring(p.gps), tostring(p.lua), tostring(p.gps_ok), tostring(p.lua_ok), p.clock)
+  end
+  eq(plan("AUX1", "AUX2"), "AUX1/AUX2 true true gps", "plan: standard")
+  eq(plan("AUX2", "AUX1"), "AUX2/AUX1 true true gps", "plan: swapped")
+  eq(plan("AUX2", nil), "AUX2/AUX1 true false gps", "plan: GPS only: LUA wanted on the other port")
+  eq(plan("AUX1", "USB-VCP"), "AUX1/AUX2 true false gps", "plan: LUA on the VCP: an AUX port wanted")
+  eq(plan(nil, "AUX1"), "AUX2/AUX1 false true none", "plan: LUA only: nothing sets the clock, GPS wanted on AUX2")
+  eq(plan(nil, nil), "nil/nil false false none", "plan: nothing known")
+  count("roles")
+end
 
 local function marks(list)
   local m, all = {}, {}
@@ -880,6 +925,12 @@ local function marks(list)
   return m, table.concat(all, "\n")
 end
 
+local function short_lines(list, what)
+  for _, l in ipairs(list) do
+    check(#l.text <= 74, "howto " .. what .. ": short line (" .. #l.text .. "): " .. l.text)
+  end
+end
+
 do
   local good = read(yml({ tz = 1, adj = 1, ports = STD_PORTS }))
   -- 2.12: no serialGetLuaPort, no serialGetPower (the simulator): all from radio.yml
@@ -887,44 +938,74 @@ do
   eq(table.concat(m, ","), "ok,ok,ok", "howto: all good from radio.yml")
   check(has(s, "EdgeTX 2.12 can't tell a script which port is in LUA mode"), "howto: the limit said")
   check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto: step 1")
+  check(has(s, "2. AUX1 = GPS: the ESP32 sends the time there."), "howto: step 2")
   check(has(s, "ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> AUX2 RX"), "howto: wiring TX")
-  check(has(s, "-> ESP32 RX (GPIO20, XIAO D7)") and has(s, "band towards the radio"), "howto: wiring RX")
-  check(has(s, "AUX2's 5V and CS stay unconnected"), "howto: 5V/CS")
+  check(has(s, "AUX2 TX -> 1 kOhm -> small Schottky (band towards the radio)"), "howto: wiring RX")
+  check(has(s, "-> ESP32 RX (GPIO20, XIAO D7)"), "howto: wiring RX pin")
+  check(has(s, "AUX2's 5V (and CS, if any) stay unconnected"), "howto: 5V/CS")
   check(has(s, "NOLINK") and has(s, "LED blips every 3 s"), "howto: firmware")
   check(has(s, "115200 baud 8N1"), "howto: baud")
   check(has(s, "tools/lua_link.py hello"), "howto: bench test")
   check(has(s, "AUX2's Port power doesn't matter"), "howto: AUX2 power")
-  for _, l in ipairs(ST.howto({ yml = good })) do
-    check(#l.text <= 74, "howto: short line (" .. #l.text .. "): " .. l.text)
-  end
-  -- radio.yml says otherwise
+  check(has(s, "AUX1 Port power ON: the ESP32 takes its power from AUX1."), "howto: AUX1 power (radio.yml: 1)")
+  short_lines(ST.howto({ yml = good }), "good")
+  -- radio.yml says otherwise: GPS on AUX2 and nothing on LUA: LUA is asked on AUX1
   local bad = read(yml({ ports = { { "AUX1", "TELEMETRY_IN", 0 }, { "AUX2", "GPS", 0 } } }))
   m, s = marks(ST.howto({ yml = bad }))
-  eq(table.concat(m, ","), "bad,bad,bad", "howto: all bad from radio.yml")
-  check(has(s, "AUX2 is set to GPS") and has(s, "AUX1 is set to TELEMETRY_IN") and has(s, "AUX1's Port power is OFF"),
-    "howto: what is wrong")
-  -- serialGetPower present: live, wins over the file
-  m = marks(ST.howto({ yml = bad, get_power = function(p) return p == 0 end }))
-  eq(m[3], "ok", "howto: live port power on")
-  m = marks(ST.howto({ yml = good, get_power = function() return false end }))
-  eq(m[3], "bad", "howto: live port power off")
+  eq(table.concat(m, ","), "bad,ok,unknown", "howto: no LUA port, GPS on AUX2, its power unknown")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and
+    has(s, "no port is set to LUA (AUX1: TELEMETRY_IN, AUX2: GPS)"), "howto: what is wrong")
+  check(has(s, "not switchable on this radio (or the simulator): check your wiring") and
+    not has(s, "Port power is OFF"), "howto: no serialGetPower, radio.yml power 0: no OFF alarm")
+  short_lines(ST.howto({ yml = bad }), "bad")
+  -- nothing in GPS or LUA mode
+  local none_set = read(yml({ ports = { { "AUX1", "TELEMETRY_IN", 0 }, { "AUX2", "SBUS_TRAINER", 0 } } }))
+  m, s = marks(ST.howto({ yml = none_set }))
+  eq(table.concat(m, ","), "bad,bad,unknown", "howto: neither port set")
+  check(has(s, "1. SYS > Hardware > Serial port: the link's AUX port = LUA") and
+    has(s, "2. The NMEA wire's AUX port = GPS") and has(s, "Port power ON on the GPS port") and
+    has(s, "the LUA port's 5V"), "howto: neither port set: the roles said, not guessed")
+  short_lines(ST.howto({ yml = none_set }), "none set")
+  -- serialGetPower present: live, of the GPS port, over the file
   local asked
-  ST.howto({ yml = good, get_power = function(p) asked = p return true end })
-  eq(asked, 0, "howto: serialGetPower(0) = AUX1")
-  m = marks(ST.howto({ yml = good, get_power = function() return nil end }))
-  eq(m[3], "ok", "howto: serialGetPower nil: the file")
+  m = marks(ST.howto({ yml = good, get_power = function(p) asked = p return true end }))
+  eq(asked, 0, "howto: serialGetPower(0) for GPS on AUX1")
+  eq(m[3], "ok", "howto: live port power on")
+  m = marks(ST.howto({ yml = bad, get_power = function(p) asked = p return p == 1 end }))
+  eq(asked, 1, "howto: serialGetPower(1) for GPS on AUX2")
+  eq(m[3], "ok", "howto: live port power on, AUX2")
+  m, s = marks(ST.howto({ yml = good, get_power = function() return false end }))
+  check(m[3] == "bad" and has(s, "AUX1's Port power is OFF"), "howto: live port power off")
+  m, s = marks(ST.howto({ yml = good, get_power = function() return nil end }))
+  check(m[3] == "unknown" and has(s, "AUX1 has no switchable power here: check your wiring"),
+    "howto: serialGetPower nil: this port has no switch")
+  -- swapped: LUA on AUX1, GPS on AUX2: all good
+  local swapped = read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "LUA", 0 }, { "AUX2", "GPS", 1 } } }))
+  m, s = marks(ST.howto({ yml = swapped }))
+  eq(table.concat(m, ","), "ok,ok,ok", "howto swapped: all good")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX1 = LUA") and has(s, "2. AUX2 = GPS") and
+    has(s, "AUX2 Port power ON: the ESP32 takes its power from AUX2.") and has(s, "-> 1 kOhm -> AUX1 RX") and
+    has(s, "AUX1's Port power doesn't matter"), "howto swapped: every line names the real port")
+  check(not has(s, "AUX2 = LUA") and not has(s, "AUX1 = GPS"), "howto swapped: no fixed AUX1/AUX2 roles")
+  short_lines(ST.howto({ yml = swapped }), "swapped")
+  -- LUA only: GPS asked on the other port
+  local lua_only = read(yml({ ports = { { "AUX2", "LUA", 0 } } }))
+  m, s = marks(ST.howto({ yml = lua_only }))
+  eq(table.concat(m, ","), "ok,bad,unknown", "howto LUA only")
+  check(has(s, "2. AUX1 = GPS") and has(s, "no port is set to GPS (AUX1: NONE, AUX2: LUA)"), "howto LUA only: said")
   -- 3.0: serialGetLuaPort
-  m, s = marks(ST.howto({ yml = bad, lua_port = function() return 1, "AUX2" end }))
-  eq(m[1], "ok", "howto 3.0: LUA on AUX2 (live, over the file)")
+  m, s = marks(ST.howto({ yml = bad, lua_port = function() return 0, "AUX1" end }))
+  eq(m[1], "ok", "howto 3.0: LUA on AUX1 (live, over the file)")
   check(has(s, "The LUA mark is live from EdgeTX"), "howto 3.0: says it is live")
   check(not has(s, "can't tell a script"), "howto 3.0: no 2.12 limit")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return nil end }))
   eq(m[1], "bad", "howto 3.0: no LUA port")
   check(has(s, "no port is in LUA mode"), "howto 3.0: no LUA port said")
-  m, s = marks(ST.howto({ yml = good, lua_port = function() return 0, "AUX1" end }))
-  check(m[1] == "bad" and has(s, "LUA is on AUX1, not AUX2"), "howto 3.0: LUA on AUX1")
+  m, s = marks(ST.howto({ yml = good, lua_port = function() return 1, "AUX2" end }))
+  eq(m[1], "ok", "howto 3.0: LUA on AUX2")
   m, s = marks(ST.howto({ yml = good, lua_port = function() return 2 end }))
-  check(has(s, "LUA is on USB-VCP, not AUX2"), "howto 3.0: LUA on USB-VCP (no name)")
+  check(m[1] == "bad" and has(s, "LUA is on USB-VCP: the ESP32's link needs an AUX port"), "howto 3.0: LUA on USB-VCP (no name)")
+  check(has(s, "1. SYS > Hardware > Serial port: AUX2 = LUA"), "howto 3.0: LUA on the VCP: the free AUX port asked")
   -- radio.yml missing
   local none = read("x", "/RADIO/nope.yml")
   m, s = marks(ST.howto({ yml = none }))
@@ -932,12 +1013,30 @@ do
   check(has(s, "can't check from here"), "howto: can't check said")
   check(has(s, "Can't read /RADIO/radio.yml"), "howto: why")
   m = marks(ST.howto({ yml = none, get_power = function() return true end, lua_port = function() return 1 end }))
-  eq(table.concat(m, ","), "ok,unknown,ok", "howto: no radio.yml, live APIs")
+  eq(table.concat(m, ","), "ok,unknown,ok", "howto: no radio.yml, live APIs (power of the GPS port the plan asks for)")
   m = marks(ST.howto({}))
   eq(table.concat(m, ","), "unknown,unknown,unknown", "howto: nothing known")
   eq(ST.MARK.ok, "\xEF\x80\x8C", "mark ok = LV_SYMBOL_OK")
   eq(ST.MARK.bad, "\xEF\x80\x8D", "mark bad = LV_SYMBOL_CLOSE")
   count("howto")
+end
+
+do -- M.say: the texts that name the GPS port
+  eq(ST.say("watching", "AUX2", 12), "Watching for EdgeTX to correct its clock from AUX2... (12 s)", "say: watching")
+  eq(ST.say("watching", nil, 3), "Watching for EdgeTX to correct its clock from the GPS port... (3 s)", "say: watching, unknown")
+  check(has(ST.say("not_corrected", "AUX2"), "check AUX2 = GPS,") and has(ST.say("not_corrected", "AUX2"), "-> AUX2 RX wire"),
+    "say: not corrected, AUX2")
+  check(has(ST.say("not_corrected", nil), "check that a port is GPS,") and has(ST.say("not_corrected", nil), "-> GPS port RX wire"),
+    "say: not corrected, no GPS port")
+  check(has(ST.say("prove_hint", nil), "To prove the GPS wire:"), "say: prove hint, unknown")
+  for _, k in ipairs({ "corrects", "watching", "corrected", "not_corrected", "prove_hint" }) do
+    for _, g in ipairs({ "AUX1", "AUX2", false }) do
+      local t = ST.say(k, g or nil, 5)
+      check(not has(t, "%"), "say " .. k .. ": every %s filled")
+      if g then check(has(t, g) and not has(t, g == "AUX1" and "AUX2" or "AUX1"), "say " .. k .. ": names " .. g .. " only") end
+    end
+  end
+  count("roles")
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (test included)", C.mem_peak_kb // 1))
