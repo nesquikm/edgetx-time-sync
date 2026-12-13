@@ -1,8 +1,14 @@
 -- TimeSync self-test (docs/lua-link.md §6, the Test and What-to-check pages): the radio's saved
 -- settings from /RADIO/radio.yml, the radio clock against the ESP32's, a Test run that follows a
--- sync window with SYNC/DIAG/STATUS, the AUX1 proof, and the what-to-check list. Pure Lua 5.3: no
--- EdgeTX call is made here; the file system, the request sender, the clock and the EdgeTX APIs
+-- sync window with SYNC/DIAG/STATUS, the GPS-port proof, and the what-to-check list. Pure Lua 5.3:
+-- no EdgeTX call is made here; the file system, the request sender, the clock and the EdgeTX APIs
 -- are injected, so test/lua can run it on a host Lua.
+--
+-- Port roles come from the radio's settings, never from a fixed AUX1/AUX2: the GPS port is the one
+-- whose radio.yml mode is GPS, the LUA port the one in LUA mode (live from serialGetLuaPort() on
+-- EdgeTX 3.0+). EdgeTX allows one port per mode (serial.cpp:422-428 serialGetModePort,
+-- gui/gui_common.cpp:569-571), GPS never on USB-VCP (gui_common.cpp:529-532). M.plan decides what
+-- to recommend from the two roles.
 --
 -- Written for EdgeTX 2.12.6's Lua: 5.3.6 with LUA_32BITS (32-bit integers), integer maths only,
 -- no string metatable (string.sub(s, ...), never s:sub()). The screen font (Roboto + a few
@@ -87,24 +93,34 @@ local T = {
   tz_default = ", EdgeTX's default",
   tz_unknown = "Time zone unknown (%s): the difference between them should be your Time zone setting.",
   fine = "Fine: EdgeTX leaves it alone (it only corrects more than 20 s).",
-  corrects = "EdgeTX corrects this at its next once-a-minute check once the GPS on AUX1 sends a valid " ..
-    "time (Adjust RTC on).",
+  -- texts with a %s for the GPS port: shown through M.say
+  corrects = "EdgeTX corrects this at its next once-a-minute check once the GPS stream on %s sends a " ..
+    "valid time (Adjust RTC on).",
   before_sync = "(read before this sync)",
   no_esp_time = "The ESP32 has no time yet: nothing to compare.",
-  -- the AUX1 proof
-  watching = "Watching for EdgeTX to correct its clock from AUX1... (%d s)",
-  corrected = "EdgeTX just corrected its clock from the GPS on AUX1: that wire works.",
+  -- the GPS-port proof
+  watching = "Watching for EdgeTX to correct its clock from %s... (%d s)",
+  corrected = "EdgeTX just corrected its clock from the GPS stream on %s: that wire works.",
   was = "(It was %s off before.)",
-  not_corrected = "EdgeTX didn't correct its clock: check AUX1 = GPS, Adjust RTC ON (SYS > Radio " ..
-    "Settings > GPS), and the ESP32 TX (GPIO21, XIAO D6) -> 1 kOhm -> AUX1 RX wire.",
-  prove_hint = "To prove the AUX1 wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
+  not_corrected = "EdgeTX didn't correct its clock: check %s, Adjust RTC ON (SYS > Radio " ..
+    "Settings > GPS), and the ESP32 TX (GPIO21, XIAO D6) -> 1 kOhm -> %s RX wire.",
+  prove_hint = "To prove the %s wire: set the radio's Time a minute or more wrong (SYS > Radio " ..
     "Settings: Date / Time), then run the test again: it watches EdgeTX correct it.",
   -- the saved settings
   adjust_off = "Adjust RTC is OFF (SYS > Radio Settings > GPS): EdgeTX never takes the time from the GPS.",
-  aux1_not_gps = "AUX1 is set to %s, not GPS (SYS > Hardware > Serial port): EdgeTX doesn't read the ESP32.",
+  no_gps = "No port is set to GPS (%s; SYS > Hardware > Serial port): EdgeTX doesn't read the ESP32's time.",
   no_yml = "Can't read %s (%s): Time zone, Adjust RTC and the ports are unknown.",
 }
 M.TEXT = T
+
+-- A text of T that names the GPS port (gps: "AUX1", "AUX2" or nil when no port is GPS).
+function M.say(key, gps, n)
+  local s = T[key]
+  if key == "not_corrected" then return format(s, gps and (gps .. " = GPS") or "that a port is GPS", gps or "GPS port") end
+  if key == "prove_hint" then return format(s, gps or "GPS") end
+  if key == "watching" then return format(s, gps or "the GPS port", n or 0) end
+  return format(s, gps or "the GPS port")
+end
 
 -- SSIDs may hold any byte: printable ASCII, '?' for the rest.
 function M.shown(s)
@@ -176,7 +192,8 @@ end
 
 -- fs = { open, read, close } with EdgeTX's semantics (io.read(f, n): up to n bytes, "" at EOF).
 -- -> { ok = true, tz, tz_text, tz_default, adjust_rtc, ports = { AUX1 = { mode, power }, ... },
---      truncated } or { ok = false, why }
+--      truncated } or { ok = false, why }. ports has AUX1, AUX2 and VCP: enum_SerialPort is exactly
+-- these on every target (yaml_datastructs_funcs.cpp:2571-2576).
 function M.read_settings(fs, path)
   path = path or M.YML
   local f, err = fs.open(path, "r")
@@ -206,7 +223,7 @@ function M.read_settings(fs, path)
   fs.close(f)
   if eof and not skipping and buf ~= "" then p.line(buf) end -- buf is never over MAX_LINE
   local r = { ok = true, truncated = not eof, ports = {} }
-  for _, name in ipairs({ "AUX1", "AUX2" }) do
+  for _, name in ipairs({ "AUX1", "AUX2", "VCP" }) do
     r.ports[name] = p.ports[name] or { mode = "NONE", power = 0 }
   end
   if p.adj == "0" or p.adj == "1" then r.adjust_rtc = tonumber(p.adj) end
@@ -221,6 +238,67 @@ function M.read_settings(fs, path)
   return r
 end
 
+-- ---------------------------------------------------------------------------------------------
+-- Port roles. serialGetLuaPort() (3.0+) returns 0 AUX1 / 1 AUX2 / 2 USB-VCP and a name, or nil
+-- (main lua/api_general.cpp:2574-2600); serialGetPower(nr) takes the same 0/1.
+
+local PORT_NAMES = { [0] = "AUX1", [1] = "AUX2", [2] = "USB-VCP" }
+local PORT_NR = { AUX1 = 0, AUX2 = 1 }
+local OTHER = { AUX1 = "AUX2", AUX2 = "AUX1" }
+
+-- "AUX1: TELEMETRY_IN, AUX2: LUA" (the AUX ports' saved modes)
+local function mode_of(yml, k)
+  local pt = yml and yml.ok and yml.ports and yml.ports[k]
+  return pt and pt.mode or "NONE"
+end
+
+local function modes(yml)
+  return "AUX1: " .. mode_of(yml, "AUX1") .. ", AUX2: " .. mode_of(yml, "AUX2")
+end
+
+-- yml: read_settings() result or nil; lua_port: serialGetLuaPort or nil.
+-- -> { gps = "AUX1" | "AUX2" | nil, lua = "AUX1" | "AUX2" | "USB-VCP" | nil,
+--      live = true when lua came from serialGetLuaPort, known = radio.yml was read,
+--      stale = radio.yml still has the live LUA port in GPS mode }
+function M.roles(yml, lua_port)
+  local r = { known = (yml and yml.ok) and true or false }
+  for _, k in ipairs({ "AUX1", "AUX2" }) do
+    if not r.gps and mode_of(yml, k) == "GPS" then r.gps = k end
+  end
+  for _, k in ipairs({ "AUX1", "AUX2", "VCP" }) do
+    if not r.lua and mode_of(yml, k) == "LUA" then r.lua = PORT_NAMES[PORT_NR[k] or 2] end
+  end
+  if lua_port then
+    local nr, name = lua_port()
+    r.live = true
+    r.lua = nil
+    if nr ~= nil then r.lua = PORT_NAMES[nr] or tostring(name or nr) end
+    -- The live LUA port can't be the GPS port too (one mode per port): radio.yml lags a change
+    -- just made (written up to 15 s later, storage/storage.h:28-29 WRITE_DELAY_10MS). Then only
+    -- the other AUX port can be GPS.
+    if r.gps and r.gps == r.lua then
+      local o = OTHER[r.gps]
+      r.gps, r.stale = (mode_of(yml, o) == "GPS") and o or nil, true
+    end
+  end
+  return r
+end
+
+-- What to recommend from the port roles (gps, lua: port names or nil). The one place that decides
+-- it: the Test page's warnings and the checklist both ask here.
+-- -> { gps = the port to have in GPS mode or nil, lua = the port to have in LUA mode or nil,
+--      gps_ok, lua_ok = that role is set to an AUX port,
+--      clock = "gps" (EdgeTX takes the time from the GPS port) | "none" (nothing sets it) }
+-- A later mode with no GPS port, where the Lua link itself sets the clock, extends this with
+-- clock = "link"; its callers then stop asking for a GPS port.
+function M.plan(gps, lua)
+  local p = { gps_ok = gps ~= nil, lua_ok = OTHER[lua or ""] ~= nil }
+  p.gps = gps or (p.lua_ok and OTHER[lua]) or nil
+  p.lua = (p.lua_ok and lua) or (gps and OTHER[gps]) or nil
+  p.clock = gps and "gps" or "none"
+  return p
+end
+
 -- Warnings from the saved settings, for the Test page.
 function M.settings_warnings(yml, path)
   local w = {}
@@ -229,8 +307,8 @@ function M.settings_warnings(yml, path)
     return w
   end
   if yml.adjust_rtc == 0 then w[#w + 1] = T.adjust_off end
-  local m = yml.ports.AUX1.mode
-  if m ~= "GPS" then w[#w + 1] = format(T.aux1_not_gps, m) end
+  local r = M.roles(yml)
+  if M.plan(r.gps, r.lua).clock == "none" then w[#w + 1] = format(T.no_gps, modes(yml)) end
   return w
 end
 
@@ -300,7 +378,7 @@ function M.delta_lines(c, yml)
   t[#t + 1] = format(T.esp_utc, L.fmt_utc(c.esp_utc))
   if c.delta then
     t[#t + 1] = format(T.delta, M.fmt_delta(c.delta), M.ERROR_S)
-    t[#t + 1] = T[M.verdict(c.delta)]
+    t[#t + 1] = M.say(M.verdict(c.delta), M.roles(yml).gps)
   else
     local why = "radio.yml unreadable"
     if yml and yml.ok then why = "radio.yml's value is out of range" end
@@ -400,6 +478,7 @@ function M.new_test(o)
     phase = { key = "hello", lines = { o.hello and T.diag0 or T.hello } },
     warnings = M.settings_warnings(o.settings), cache = {},
   }
+  local gps = M.roles(o.settings).gps -- names the port in the watch's texts (nil: none is GPS)
 
   local function changed() t.rev = t.rev + 1 end
 
@@ -418,7 +497,7 @@ function M.new_test(o)
     changed()
   end
 
-  -- after the sync (whatever its outcome): the clocks, then maybe the AUX1 watch
+  -- after the sync (whatever its outcome): the clocks, then maybe the GPS-port watch
   local function to_delta()
     t.state, t.next_at = "delta", 0
     changed()
@@ -438,7 +517,7 @@ function M.new_test(o)
       if t.state == "hello" then
         fail_now({ t.garbled and T.garbled or T.noanswer })
       elseif t.state == "watch" or t.state == "delta" then
-        t.aux1 = { T.stopped }
+        t.gps = { T.stopped }
         finish()
       else
         fail_now({ T.stopped })
@@ -473,32 +552,32 @@ function M.new_test(o)
 
   local function watch_reply(res, now)
     local c = reading(res)
-    if not c then t.aux1 = { T.no_esp_time } finish() return end
+    if not c then t.gps = { T.no_esp_time } finish() return end
     t.clock = c
     if not c.delta then finish() return end
     if t.state == "delta" then
       if M.verdict(c.delta) == "fine" then
-        t.aux1 = { T.prove_hint }
+        t.gps = { M.say("prove_hint", gps) }
         finish()
         return
       end
       t.state, t.watch_t0, t.prev = "watch", now, c.delta
-      t.aux1 = { format(T.watching, 0) }
+      t.gps = { M.say("watching", gps, 0) }
     else
       local prev = t.prev
       if abs(prev) > M.FINE and abs(c.delta) <= M.LANDED and abs(c.delta - prev) > M.JUMP then
-        t.aux1 = { T.corrected, format(T.was, M.fmt_delta(prev)) }
+        t.gps = { M.say("corrected", gps), format(T.was, M.fmt_delta(prev)) }
         t.corrected = true
         finish()
         return
       end
       t.prev = c.delta
       if now - t.watch_t0 >= M.WATCH_FOR then
-        t.aux1 = { T.not_corrected }
+        t.gps = { M.say("not_corrected", gps) }
         finish()
         return
       end
-      t.aux1 = { format(T.watching, (now - t.watch_t0) // 100) }
+      t.gps = { M.say("watching", gps, (now - t.watch_t0) // 100) }
     end
     t.next_at = now + M.WATCH_POLL
     changed()
@@ -556,7 +635,7 @@ function M.new_test(o)
       end
       poll_reply(cmd, res, now)
     elseif s == "delta" or s == "watch" then
-      if res.ok ~= "1" then t.aux1 = { er_text(res) } finish() return end
+      if res.ok ~= "1" then t.gps = { er_text(res) } finish() return end
       t.clock_pre = false
       watch_reply(res, now)
     end
@@ -599,8 +678,8 @@ function M.new_test(o)
         add(M.delta_lines(t.clock, t.yml))
         if t.clock_pre then out[#out + 1] = T.before_sync end
       end
-    elseif block == "aux1" then
-      add(t.aux1)
+    elseif block == "gps" then
+      add(t.gps)
     elseif block == "warn" then
       add(t.warnings)
     end
@@ -621,10 +700,12 @@ end
 -- ---------------------------------------------------------------------------------------------
 -- What to check when the ESP32 doesn't answer: the checklist with marks where EdgeTX lets a
 -- script look. info = { yml = read_settings() result, lua_port = serialGetLuaPort or nil (3.0+),
--- get_power = serialGetPower or nil (absent in the simulator) }.
+-- get_power = serialGetPower or nil }. serialGetPower is registered only where a port has a
+-- switchable 5 V (SWSERIALPOWER: hal/serial_port.h:26-28) and never in the simulator
+-- (api_general.cpp:3241-3244); it returns nothing for a port without one (api_general.cpp:2480-2505).
+-- The ESP32 is assumed to take its power from the GPS port.
 -- -> list of { mark = "ok" | "bad" | "unknown" | nil, text = ... }
 
-local PORT_NAMES = { [0] = "AUX1", [1] = "AUX2", [2] = "USB-VCP" }
 local CANT = "can't check from here"
 
 function M.howto(info)
@@ -633,59 +714,66 @@ function M.howto(info)
   local function detail(text) out[#out + 1] = { text = "      " .. text } end
   local yml = info.yml
   local have = yml and yml.ok
-  -- 1. AUX2 = LUA
+  local r = M.roles(yml, info.lua_port)
+  local p = M.plan(r.gps, r.lua)
+  local lua = p.lua or "the LUA port"
+  local Lua = p.lua or "The LUA port" -- at the start of a line
+  -- 1. the LUA port
   local mark, why
-  if info.lua_port then
-    local nr, name = info.lua_port()
-    if nr == nil then mark, why = "bad", "no port is in LUA mode"
-    elseif nr == 1 then mark = "ok"
-    else mark, why = "bad", "LUA is on " .. tostring(name or PORT_NAMES[nr] or nr) .. ", not AUX2" end
-  elseif have then
-    local m = yml.ports.AUX2.mode
-    if m == "LUA" then mark = "ok" else mark, why = "bad", "AUX2 is set to " .. m end
-  else
-    mark, why = "unknown", CANT
-  end
-  line("1. SYS > Hardware > Serial port: AUX2 = LUA", mark)
+  if p.lua_ok then mark = "ok"
+  elseif r.lua then mark, why = "bad", "LUA is on " .. r.lua .. ": the ESP32's link needs an AUX port"
+  elseif r.live then mark, why = "bad", "no port is in LUA mode"
+  elseif have then mark, why = "bad", "no port is set to LUA (" .. modes(yml) .. ")"
+  else mark, why = "unknown", CANT end
+  line("1. SYS > Hardware > Serial port: " .. (p.lua or "the link's AUX port") .. " = LUA", mark)
   if why then detail(why) end
   line("   Only one port can be LUA; the change applies at once.")
-  -- 2. AUX1 = GPS, Port power ON
+  -- 2. the GPS port, its power
   why = nil
-  if have then
-    local m = yml.ports.AUX1.mode
-    if m == "GPS" then mark = "ok" else mark, why = "bad", "AUX1 is set to " .. m end
-  else
-    mark, why = "unknown", CANT
-  end
-  line("2. AUX1 = GPS: the ESP32 sends the time there.", mark)
+  if p.gps_ok then mark = "ok"
+  elseif r.stale then mark, why = "unknown", "not saved yet (still " .. modes(yml) .. "): reopen soon"
+  elseif have then mark, why = "bad", "no port is set to GPS (" .. modes(yml) .. ")"
+  else mark, why = "unknown", CANT end
+  line("2. " .. (p.gps or "The NMEA wire's AUX port") .. " = GPS: the ESP32 sends the time there.", mark)
   if why then detail(why) end
   why = nil
   local pw
-  if info.get_power then pw = info.get_power(0) end
-  if pw == nil and have then pw = yml.ports.AUX1.power == 1 end
-  if pw == nil then mark, why = "unknown", CANT
-  elseif pw then mark = "ok"
-  else mark, why = "bad", "AUX1's Port power is OFF" end
-  line("   AUX1 Port power ON: the ESP32 takes its power from AUX1.", mark)
+  if p.gps and info.get_power then
+    pw = info.get_power(PORT_NR[p.gps])
+    if pw == nil then mark, why = "unknown", p.gps .. " has no switchable power here: check your wiring" end
+  elseif p.gps and have and yml.ports and (yml.ports[p.gps] or {}).power == 1 then
+    pw = true -- saved ON; without serialGetPower that is all a script can see
+  elseif p.gps then
+    mark, why = "unknown", "not switchable on this radio (or the simulator): check your wiring"
+  else
+    mark, why = "unknown", CANT
+  end
+  if pw == true then mark = "ok" elseif pw == false then mark, why = "bad", p.gps .. "'s Port power is OFF" end
+  if p.gps then
+    line("   " .. p.gps .. " Port power ON: the ESP32 takes its power from " .. p.gps .. ".", mark)
+  else
+    line("   Port power ON on the GPS port: the ESP32 takes its power there.", mark)
+  end
   if why then detail(why) end
-  line("   AUX2's Port power doesn't matter: its 5V pin isn't wired.")
+  line("   " .. Lua .. "'s Port power doesn't matter: its 5V pin isn't wired.")
   -- 3.-6. what no script can see
   line("3. Wiring, at the ESP32 end:")
-  line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> AUX2 RX")
-  line("   AUX2 TX -> 1 kOhm -> small-signal Schottky (band towards the radio)")
+  line("   ESP32 TX (GPIO6, XIAO D4) -> 1 kOhm -> " .. lua .. " RX")
+  line("   " .. Lua .. " TX -> 1 kOhm -> small Schottky (band towards the radio)")
   line("      -> ESP32 RX (GPIO20, XIAO D7)")
-  line("   GND to GND; AUX2's 5V and CS stay unconnected.")
+  line("   GND to GND; " .. lua .. "'s 5V (and CS, if any) stay unconnected.")
   line("4. Firmware: an NMEA build (the *_crsf and NOLINK builds have no link);")
   line("   the board runs (the SuperMini's LED blips every 3 s).")
   line("5. 115200 baud 8N1: EdgeTX's default for a LUA port (nothing to set).")
   line("6. Still nothing? README \"Bench test before installing\" checks the")
   line("   link from a computer: tools/lua_link.py hello")
-  if info.lua_port then
+  if r.live then
     line("The LUA mark is live from EdgeTX; the others come from the saved settings.")
   else
     line("EdgeTX 2.12 can't tell a script which port is in LUA mode; these marks")
     line("come from the saved settings (" .. M.YML .. ").")
   end
+  line("EdgeTX saves a changed setting up to 15 s later: then reopen this page.")
   if not have then line("Can't read " .. M.YML .. ": " .. tostring(yml and yml.why or "not read") .. ".") end
   return out
 end

@@ -347,8 +347,13 @@ replay cache.
 ## 6. The radio tool
 
 `radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* as
-**TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), colour screen. Set **AUX2 = LUA** in *SYS →
-Hardware* first (only one port can be in LUA mode). Screens:
+**TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), any colour screen: the layout follows
+`LCD_W` (800×480, 480×272, 480×320, 320×480 and 320×240 are tested; narrow screens wrap rows and stack fields). On a
+B&W radio it only says that it needs a colour screen, if the radio has the memory to compile the tool at all (not
+tried on one: compiling `main.lua` takes about 200 KB on a host Lua, so EdgeTX may report "not enough memory"
+instead). In *SYS → Hardware*, set the AUX port wired to the link to **LUA** and the one wired to the NMEA output to
+**GPS** (only one port per mode). The tool reads which port has which role from the radio's settings (below) and
+names the real ports; it assumes neither AUX1 nor AUX2. Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
@@ -356,20 +361,25 @@ Hardware* first (only one port can be in LUA mode). Screens:
 - **Test**: runs a sync now (`SYNC`, then `DIAG` and `STATUS` about once a second) and shows each phase: scanning,
   joining a network (its place in the try order, its signal), waiting for NTP, an attempt that failed and why, then
   *synced* or *failed* with a reason and what to do. It then compares the clocks: the radio's clock is local time,
-  so the tool reads the radio's *Time zone* (and *Adjust RTC*, and the AUX1/AUX2 port modes) from the saved settings
+  so the tool reads the radio's *Time zone* (and *Adjust RTC*, and the serial ports' modes) from the saved settings
   file `/RADIO/radio.yml` (EdgeTX 2.12 has no Lua call for the time zone), converts, and shows the difference Δ in
   seconds (±2 s): **|Δ| ≤ 20 s** is fine, EdgeTX leaves its clock alone; **more than 20 s** and EdgeTX corrects it
-  at its next once-a-minute check, from the GPS on AUX1. In that case the tool keeps watching for about two minutes
-  and reports when EdgeTX corrected its clock: that proves the AUX1 wire, which nothing else can (EdgeTX's
+  at its next once-a-minute check, from the GPS port. In that case the tool keeps watching for about two minutes
+  and reports when EdgeTX corrected its clock: that proves the GPS wire, which nothing else can (EdgeTX's
   `getTxGPS()` takes the fix and satellite count from GGA, and this firmware's GGA always says "no fix", so it reads
-  the same with or without a GPS stream). Without the time zone it shows both clocks. The link on AUX2 and the NMEA
-  stream on AUX1 are separate wires: the ESP32 keeps sending NMEA during the test. With a firmware that predates
+  the same with or without a GPS stream). Without the time zone it shows both clocks. The link on the LUA port and
+  the NMEA stream on the GPS port are separate wires: the ESP32 keeps sending NMEA during the test. It warns when no
+  port is in GPS mode (whichever port that is). With a firmware that predates
   `DIAG` the test still runs, with the phases `STATUS` can tell.
 - **What to check** (opens by itself the first time `HELLO` gets no answer, and from the Status page while the ESP32
-  doesn't answer): a short checklist (AUX2 = LUA, AUX1 = GPS with *Port power* ON, the wiring, an NMEA firmware
-  build, the bench test). What a script can find out is marked: the port modes and AUX1's power from
-  `/RADIO/radio.yml` (and, live, `serialGetPower`), and on EdgeTX 3.0 which port is in LUA mode
-  (`serialGetLuaPort()`). EdgeTX 2.12 can't tell a script that, so the marks come from the saved settings.
+  doesn't answer): a short checklist (an AUX port = LUA, the other = GPS with *Port power* ON, the wiring, an NMEA
+  firmware build, the bench test), naming the ports as set; when a role is missing it asks for it on the other AUX
+  port. What a script can find out is marked: the port modes from `/RADIO/radio.yml`, on EdgeTX 3.0 which port is
+  in LUA mode (`serialGetLuaPort()`; EdgeTX 2.12 can't tell a script that), and the GPS port's power (the ESP32 is
+  assumed to take its power there) live from `serialGetPower` where it exists. Radios without a switchable AUX 5 V,
+  and the simulator, have no `serialGetPower`: the mark then says "not switchable: check your wiring" (unless the
+  saved setting says ON), never "OFF". EdgeTX writes a changed setting to `radio.yml` up to 15 s later, so after
+  changing a port, reopen the page; where the live LUA port clashes with the file, the GPS mark says so.
 - **Networks**: the priority list; `secrets.h` entries greyed (read-only); portal entries with *Up*, *Down*,
   *Forget* (confirmation). *Add from scan* (scan, pick an SSID, type its password) and *Add by name* (type an SSID,
   e.g. one out of range now; a hidden network is never joined).
@@ -385,9 +395,9 @@ Hardware* first (only one port can be in LUA mode). Screens:
   with a progress bar and *Cancel*, and the result (§7).
 - **Wipe**: with a confirmation.
 
-The tool drains the AUX2 receive buffer when it starts (bytes that arrived while no script read them), polls
+The tool drains the LUA port's receive buffer when it starts (bytes that arrived while no script read them), polls
 without blocking (each `run()` reads what has arrived and returns), and never calls `serialSetPower` (absent in the
-simulator; the ESP32 is powered from AUX1 anyway).
+simulator; the ESP32 is powered from the GPS port anyway).
 
 ## 7. Firmware update over the link
 
