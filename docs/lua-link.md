@@ -1,7 +1,7 @@
 # Lua link: managing the ESP32 from the radio (protocol v1)
 
 The **Lua link** is an optional second serial connection between the ESP32 and the radio's spare **AUX2** header
-(`USART3`). With it, an EdgeTX tool script on the radio (*SYS → Tools → TimeSync*) shows the sync status and edits
+(`USART3`). With it, an EdgeTX tool script on the radio (*SYS → Apps → TimeSync*) shows the sync status and edits
 the saved Wi-Fi networks, without opening the radio and without the Wi-Fi setup portal. The portal stays available;
 both edit the same list. Wiring: [electrical.md §3](electrical.md#3-optional-lua-link-on-aux2). Bench testing
 without a radio: [README](../README.md#bench-test-before-installing-flipper-zero).
@@ -51,9 +51,10 @@ Why these choices:
 - **LF only.** EdgeTX's `serialRead()` returns at the first `\n` *or* `\r` (`lua/api_general.cpp`); a CR would split
   a line in two. Receivers treat a CR like an LF (an empty line is ignored), senders never send one.
 - **Replies ≤ 200 bytes, one request at a time.** The AUX2 receive buffer on the radio is a 512-byte ring with no
-  overflow detection (filled by circular DMA: more than 512 unread bytes are silently overwritten,
-  [electrical.md §3.1](electrical.md#31-what-the-radio-offers)), and it fills even while no script reads it. The ESP32 never sends anything unasked, so at most
-  one reply is ever in flight; lists are read one entry per request.
+  overflow detection (filled by circular DMA; it is empty when its read and write positions meet, so it holds at most
+  511 unread bytes: more than 511 are silently overwritten, `stm32_serial_driver.cpp`,
+  [electrical.md §3.1](electrical.md#31-what-the-radio-offers)), and it fills even while no script reads it. The ESP32
+  never sends anything unasked, so at most one reply is ever in flight; lists are read one entry per request.
 - **CRC-16, not CRC-32.** EdgeTX 2.12 runs Lua 5.3 with 32-bit integers and single-precision floats
   (`LUA_32BITS`); a 16-bit CRC needs no sign or precision tricks there.
 
@@ -345,7 +346,7 @@ replay cache.
 
 ## 6. The radio tool
 
-`radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Tools* as
+`radio/SCRIPTS/TOOLS/TimeSync/` goes to the SD card as `/SCRIPTS/TOOLS/TimeSync/`; it shows up in *SYS → Apps* as
 **TimeSync**. EdgeTX 2.12.6 or later (LVGL tool API, `useLvgl = true`), colour screen. Set **AUX2 = LUA** in *SYS →
 Hardware* first (only one port can be in LUA mode). Screens:
 
