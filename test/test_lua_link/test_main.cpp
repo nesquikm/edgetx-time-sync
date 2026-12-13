@@ -1269,6 +1269,96 @@ static void test_stall_resent_sync_answered_once() {
   TEST_ASSERT_EQUAL_STRING("TS1 0103 ", r2[2].c_str());
 }
 
+// Feeds a backlog after resumed(); returns every reply.
+static std::vector<std::string> feedBacklog(Rig& rig, const std::string& q, size_t queued) {
+  rig.h.resumed(7000, queued);
+  std::vector<std::string> out;
+  for (unsigned char c : q) {
+    const size_t n = rig.h.feed(c);
+    if (n > 0) out.push_back(std::string(rig.h.reply(), n));
+  }
+  return out;
+}
+
+// A copy is the same id AND the same CRC: two different requests that share
+// an id (a client that reuses ids, or a damaged-then-fixed line) both get
+// their reply. And each stall starts afresh: the request answered last in
+// one backlog doesn't silence its copy at the head of the next one, even if
+// the first backlog wasn't used up (the poll's budget, or bytes the UART
+// dropped).
+static void test_stall_copies_are_same_id_and_crc() {
+  Rig rig;
+  rig.host.now += 1000;
+  const std::string hello = withCrc("TS1 0103 HELLO"), time = withCrc("TS1 0103 TIME");
+  std::vector<std::string> r = feedBacklog(rig, hello + time, hello.size() + time.size());
+  TEST_ASSERT_EQUAL_UINT(2, r.size());
+  const std::string helloOk = withCrc("TS1 0103 OK 1 1.0.0 XIAO 5");
+  TEST_ASSERT_EQUAL_STRING(helloOk.c_str(), r[0].c_str());
+  TEST_ASSERT_EQUAL_STRING(timeReply(rig, 0x0103).c_str(), r[1].c_str());
+  // A backlog larger than what was read before the next stall.
+  rig.host.now += 1000;
+  r = feedBacklog(rig, hello, hello.size() * 3);
+  TEST_ASSERT_EQUAL_UINT(1, r.size());
+  rig.host.now += 1000;
+  r = feedBacklog(rig, hello, hello.size());
+  TEST_ASSERT_EQUAL_UINT(1, r.size());
+  TEST_ASSERT_EQUAL_STRING(helloOk.c_str(), r[0].c_str());
+}
+
+// Noise half a second before the stall (no LF: e.g. a GPS-mode port's bytes)
+// is not kept across it: the request the client sent meanwhile is answered,
+// not glued onto the noise. Also a too-long line being dropped. A head that
+// starts "TS" is kept (test_stall_splits_a_line).
+static void test_stall_drops_a_noise_head() {
+  const std::string req = withCrc("TS1 0102 STATUS");
+  for (const std::string& noise : {std::string("$GPGGA,1234"), std::string("T"), std::string("TX1 0102 STA"),
+                                   std::string(kMaxRequestLine + 10, 'x')}) {
+    Rig rig;
+    rig.host.now += 1000;
+    TEST_ASSERT_EQUAL_STRING("", rig.send(noise).c_str());
+    rig.host.now += 500;
+    rig.h.idle();
+    rig.host.now += 7000;
+    rig.h.resumed(7000, req.size());
+    const std::string got = rig.send(req);
+    if (noise == "T") {
+      TEST_ASSERT_EQUAL_STRING("", got.c_str());  // "T" may be a frame's start: kept, the line is spoilt
+    } else {
+      TEST_ASSERT_EQUAL_STRING_MESSAGE(statusReply().c_str(), got.c_str(), noise.substr(0, 12).c_str());
+    }
+  }
+}
+
+// The whole-reply rule's edge on a reply that is not exempt anyway (TIME and
+// RXWIN are): HELLO with a firmware version that makes it 30 bytes goes out
+// whole at w = 16, 31 bytes is paced.
+static void test_whole_max_edge_on_a_paced_command() {
+  for (const char* fw : {"1.0", "1.00"}) {
+    const LinkInfo info = {fw, "XIAO", "NMEA"};
+    FakeHost host;
+    MemStore store;
+    NetworkManager nets(store, nullptr);
+    nets.load();
+    Handler h(host, nets, nullptr, 0, info);
+    auto send = [&](const std::string& l) {
+      std::string out;
+      for (unsigned char c : l) {
+        const size_t k = h.feed(c);
+        if (k) out.assign(h.reply(), k);
+      }
+      return out;
+    };
+    host.now += 1000;
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0100 OK 16").c_str(), send(withCrc("TS1 0100 RXWIN 16")).c_str());
+    const std::string got = send(withCrc("TS1 0101 HELLO"));
+    const std::string full = std::string("TS1 0101 OK 1 ") + fw + " XIAO 5";
+    const bool whole = withCrc(full).size() <= kWholeMax;
+    TEST_ASSERT_EQUAL_UINT(fw[3] == 0 ? 30 : 31, withCrc(full).size());
+    TEST_ASSERT_EQUAL_STRING(whole ? withCrc(full).c_str() : withCrc(full).substr(0, 16).c_str(), got.c_str());
+    TEST_ASSERT_EQUAL(!whole, h.piecePending());
+  }
+}
+
 // A request half read when the loop stalls: the rest, read after the stall,
 // completes it (the 1 s line gap counts only time the link could run).
 static void test_stall_splits_a_line() {
@@ -2957,6 +3047,9 @@ int main(int, char**) {
   RUN_TEST(test_stall_keeps_a_paced_reply);
   RUN_TEST(test_stall_sync_at_w24_one_plus);
   RUN_TEST(test_stall_resent_sync_answered_once);
+  RUN_TEST(test_stall_copies_are_same_id_and_crc);
+  RUN_TEST(test_whole_max_edge_on_a_paced_command);
+  RUN_TEST(test_stall_drops_a_noise_head);
   RUN_TEST(test_stall_splits_a_line);
   RUN_TEST(test_stall_add_to_empty_list_resent);
   RUN_TEST(test_stall_watch);

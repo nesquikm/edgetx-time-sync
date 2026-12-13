@@ -216,6 +216,14 @@ void Handler::resumed(uint32_t gapMs, size_t queued) {
   // Each of these stamps was taken before the stall (during an earlier
   // poll), so moving it on by the gap never puts it after now.
   lastByteMs_ += gapMs;
+  // A partial line is kept across the stall only if it can still become a
+  // frame (its bytes so far start "TS"). Noise, or a too-long line being
+  // dropped, would have gone after 1 s; kept, it would swallow the first
+  // request queued behind it (parseLine() ignores a line that doesn't start
+  // "TS<digit> "). Such a head spoils its line anyway, so nothing is lost.
+  const char* part = reader_.line();
+  const size_t partLen = reader_.length();
+  if (reader_.partial() && (partLen == 0 || part[0] != 'T' || (partLen > 1 && part[1] != 'S'))) reader_.wipe();
   if (pendLen_ > 0) pendMs_ += gapMs;
   if (cached_) cacheMs_ += gapMs;
   backlog_ = queued;

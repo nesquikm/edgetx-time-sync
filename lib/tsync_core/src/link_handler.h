@@ -210,10 +210,11 @@ class Handler {
   // before feeding any of them. The time-outs that wait for the radio (a
   // half-received line, a paced reply's pieces, the replay cache of a
   // changing request) are moved on by gapMs, so the stall doesn't use them
-  // up; and among the next `queued` bytes, a request that repeats the
-  // request answered just before it among them (same id and CRC: a client's
-  // re-sends while it got no answer) gets no reply: the first copy's reply
-  // answers them all.
+  // up (a partial line only if it starts "TS": noise before the stall would
+  // spoil the first request behind it); and among the next `queued` bytes, a
+  // request that repeats the request answered just before it among them
+  // (same id and CRC: a client's re-sends while it got no answer) gets no
+  // reply: the first copy's reply answers them all.
   void resumed(uint32_t gapMs, size_t queued);
   // The pin went back to NMEA (link_pin.h, the hold time ran out): the next
   // client may want whole replies. Back to the power-up state: window 0,
