@@ -599,20 +599,92 @@ static void test_vectors_exchange_replies_fit() {
   }
 }
 
+static std::string withCrc(const std::string& body) {
+  char tail[8];
+  snprintf(tail, sizeof tail, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+  return body + tail;
+}
+
+// Whether the handler sends exactly `answer` ("ER CODE [detail]") to the
+// request "TS1 0100 <request>" in some state a client can meet: each setup
+// starts from a fresh fixture (the vectors' header) and provokes one kind of
+// ER reply; the command's own ER replies (ARGS, NOSESS, ...) come from the
+// fixture as it is or from an update session.
+static bool handlerMaySend(const std::string& request, const std::string& answer) {
+  const std::string want = withCrc("TS1 0100 " + answer);
+  for (int setup = 0; setup <= 9; ++setup) {
+    Rig rig;
+    std::string line = withCrc("TS1 0100 " + request);
+    switch (setup) {
+      case 0:  // the fixture as it is
+        break;
+      case 1:  // the line damaged on the way: a wrong CRC
+        line[line.size() - 2] = line[line.size() - 2] == '0' ? '1' : '0';
+        break;
+      case 2:  // another protocol version
+        line = withCrc("TS2 0100 " + request);
+        break;
+      case 3:  // malformed (an empty field)
+        line = withCrc("TS1 0100 " + request + " ");
+        break;
+      case 4:  // the 11th request within 1 s
+        for (const char i : std::string("123456789A")) rig.send(withCrc(std::string("TS1 000") + i + " HELLO"));
+        break;
+      case 5:  // the setup portal runs
+        rig.host.portal = true;
+        break;
+      case 6:  // right after a flash write
+        rig.send(withCrc("TS1 0001 PPWCLR"));
+        break;
+      case 7:  // an update session is open
+        TEST_ASSERT_TRUE(rig.send(withCrc("TS1 0001 UBEGIN 1000 " + std::string(64, 'A'))).find(" OK 156 7*") == 8);
+        break;
+      case 8:  // a sync attempt runs (Wi-Fi in use)
+        rig.host.syncRunning = true;
+        break;
+      default:  // a scan runs
+        rig.host.scan = ScanState::Running;
+        rig.host.scanPollsLeft = 100;
+        break;
+    }
+    if (rig.send(line) == want) return true;
+  }
+  return false;
+}
+
+static void test_handler_may_send_sanity() {
+  // each setup does provoke what it is meant to (else the check below proves nothing)
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "OK 1 1.0.0 XIAO 5"));
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "ER CRC"));
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "ER VERSION 1"));
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "ER FORMAT"));
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "ER RATE"));
+  TEST_ASSERT_TRUE(handlerMaySend("HELLO", "ER PORTAL"));
+  TEST_ASSERT_TRUE(handlerMaySend("PPWCLR", "ER WAIT"));
+  TEST_ASSERT_TRUE(handlerMaySend("SYNC", "ER BUSY"));      // in an update session, or while a scan runs
+  TEST_ASSERT_TRUE(handlerMaySend("PORTAL OPEN", "ER BUSY"));
+  TEST_ASSERT_TRUE(handlerMaySend("SCAN", "ER BUSY"));
+  TEST_ASSERT_TRUE(handlerMaySend("UAPPLY", "ER STATE"));
+  TEST_ASSERT_TRUE(handlerMaySend("UAPPLY", "ER NOSESS"));
+  // ... and not what a command can't get
+  TEST_ASSERT_FALSE(handlerMaySend("HELLO", "ER WAIT"));    // not a changing command
+  TEST_ASSERT_FALSE(handlerMaySend("HELLO", "ER BUSY"));    // not blocked by Wi-Fi or an update
+  TEST_ASSERT_FALSE(handlerMaySend("PORTAL OPEN", "ER WAIT"));
+  TEST_ASSERT_FALSE(handlerMaySend("UAPPLY", "ER WAIT"));
+  TEST_ASSERT_FALSE(handlerMaySend("UDATA 0 AAAA", "ER RATE"));  // UDATA is exempt
+  TEST_ASSERT_FALSE(handlerMaySend("STATUS", "ER NOSESS"));
+}
+
 // The resend records are client behaviour (§3); the ESP32's side: each
-// request is one it parses, and every reply listed is one it may send for
-// that command (and fits a client's shape for it).
+// request is one it parses, every ER reply listed is one the handler sends
+// that command in some state, and every reply fits a client's shape for it.
 static void test_vectors_resend_replies_fit() {
   int n = 0;
   for (const auto& r : records("resend")) {
-    char head[16];
-    snprintf(head, sizeof head, "TS1 %04X ", 0x0100);
-    const std::string body = head + r[1];
-    char tail[8];
-    snprintf(tail, sizeof tail, "*%04X", crc16(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
-    const std::string req = body + tail;
+    const std::string head = "TS1 0100 ";
+    const std::string req = withCrc(head + r[1]);
     Frame f;
-    TEST_ASSERT_TRUE_MESSAGE(parseLine(req.data(), req.size(), kMaxRequestLine, kMaxRequestFields, f) == Parse::Ok,
+    TEST_ASSERT_TRUE_MESSAGE(parseLine(req.data(), req.size() - 1, kMaxRequestLine, kMaxRequestFields, f) == Parse::Ok,
                              req.c_str());
     const std::string cmd(f.word, f.wordLen);
     size_t start = 0;
@@ -620,10 +692,12 @@ static void test_vectors_resend_replies_fit() {
       const size_t bar = r[2].find('|', start);
       const std::string a = r[2].substr(start, bar == std::string::npos ? std::string::npos : bar - start);
       if (a != "-") {
-        const std::string rb = head + a;
-        char rt[8];
-        snprintf(rt, sizeof rt, "*%04X\n", crc16(reinterpret_cast<const uint8_t*>(rb.data()), rb.size()));
-        TEST_ASSERT_TRUE_MESSAGE(replyFits(cmd, rb + rt), (rb + rt).c_str());
+        const std::string reply = withCrc(head + a);
+        TEST_ASSERT_TRUE_MESSAGE(replyFits(cmd, reply), reply.c_str());
+        if (a.compare(0, 3, "ER ") == 0) {
+          const std::string what = r[1] + " -> " + a + ": the ESP32 never sends that";
+          TEST_ASSERT_TRUE_MESSAGE(handlerMaySend(r[1], a), what.c_str());
+        }
       }
       if (bar == std::string::npos) break;
       start = bar + 1;
@@ -2170,6 +2244,7 @@ int main(int, char**) {
   RUN_TEST(test_vectors_exchanges);
   RUN_TEST(test_vectors_decode_shapes);
   RUN_TEST(test_vectors_exchange_replies_fit);
+  RUN_TEST(test_handler_may_send_sanity);
   RUN_TEST(test_vectors_resend_replies_fit);
   RUN_TEST(test_vectors_every_kind_used);
   RUN_TEST(test_line_reader);

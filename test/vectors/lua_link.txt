@@ -27,7 +27,9 @@
 #                                 only). RESULT: what the client reports, as in decode; ok=0;err=TIMEOUT after 3 tries
 #                                 without a reply; ok=1;already=1 for ER PORTAL to a re-sent PORTAL OPEN and ER NOSESS
 #                                 to a re-sent UAPPLY (the first send worked). The ESP32 tests check that every reply
-#                                 here is one it may send for that command.
+#                                 here fits the command's reply shape, and provoke every ER reply from the handler for
+#                                 that command (ER WAIT only for a changing command, ER BUSY only where Wi-Fi or an
+#                                 update blocks it, ...): no record describes a reply that can't happen.
 #
 # The fixture for the "x" records (test/test_lua_link builds it):
 #   firmware "1.0.0", board XIAO, 5 portal slots
@@ -348,11 +350,11 @@ resend	HELLO	-|ER FORMAT|-	1 0	ok=0;err=TIMEOUT
 resend	HELLO	-|-|ER FORMAT	1 1	ok=0;err=FORMAT
 resend	FORGET 1 63616665	ER WAIT|ER RATE|OK	0.5 1	ok=1
 resend	HELLO	ER RATE|ER RATE|ER RATE|ER RATE|ER RATE|ER RATE	1 1 1 1 1	ok=0;err=RATE
-resend	HELLO	ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT	0.5 0.5 0.5 0.5 0.5	ok=0;err=WAIT
+resend	FORGET 1 63616665	ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT|ER WAIT	0.5 0.5 0.5 0.5 0.5	ok=0;err=WAIT
 resend	PPWCLR	-|ER WAIT|-|-	1 0.5 1	ok=0;err=TIMEOUT
 resend	HELLO	ER RATE|ER CRC|ER CRC|ER CRC	1 0 0	ok=0;err=CRC
 resend	HELLO	ER RATE|-|-|OK 1 1.0.0 XIAO 5	1 1 1	ok=1;proto=1;fw=1.0.0;board=XIAO;maxnets=5
-resend	HELLO	ER BUSY	-	ok=0;err=BUSY
+resend	SYNC	ER BUSY	-	ok=0;err=BUSY
 resend	HELLO	ER VERSION 1	-	ok=0;err=VERSION;detail=1
 resend	PORTAL OPEN	OK	-	ok=1
 resend	PORTAL OPEN	ER PORTAL	-	ok=0;err=PORTAL
@@ -361,7 +363,6 @@ resend	PORTAL OPEN	ER CRC|ER PORTAL	0	ok=1;already=1
 resend	PORTAL OPEN	ER FORMAT|ER PORTAL	0	ok=1;already=1
 resend	PORTAL OPEN	ER FORMAT|ER FORMAT|ER PORTAL	0 0	ok=1;already=1
 resend	PORTAL OPEN	ER RATE|ER PORTAL	1	ok=0;err=PORTAL
-resend	PORTAL OPEN	ER WAIT|ER PORTAL	0.5	ok=0;err=PORTAL
 resend	PORTAL OPEN	-|ER RATE|ER PORTAL	1 1	ok=1;already=1
 resend	PORTAL OPEN	-|ER BUSY	1	ok=0;err=BUSY
 resend	UAPPLY	OK	-	ok=1
@@ -370,7 +371,6 @@ resend	UAPPLY	-|ER NOSESS	1	ok=1;already=1
 resend	UAPPLY	ER CRC|ER NOSESS	0	ok=1;already=1
 resend	UAPPLY	ER FORMAT|ER NOSESS	0	ok=1;already=1
 resend	UAPPLY	ER RATE|ER NOSESS	1	ok=0;err=NOSESS
-resend	UAPPLY	ER WAIT|ER NOSESS	0.5	ok=0;err=NOSESS
 resend	UAPPLY	-|ER PORTAL	1	ok=0;err=PORTAL
 resend	UAPPLY	-|ER STATE	1	ok=0;err=STATE
 resend	STATUS	-|ER PORTAL	1	ok=0;err=PORTAL
