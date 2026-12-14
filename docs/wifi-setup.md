@@ -36,8 +36,8 @@ forget a network with the TimeSync tool, or use the BOOT reset).
 *Forget all*. It shows
 names (SSIDs) only, never passwords. On an open first-setup access point it shows only how many there are, and
 changes nothing. Every page you reach from the menu (Configure WiFi, Saved networks, the pages after a save or a
-change) ends with a **Back** button to the menu: the sign-in window that iPhones and iPads open for the portal has no
-browser Back button.
+change) has a **Back** button to the menu; only *Exit* has none, because it closes the portal. The sign-in window
+that iPhones and iPads open for the portal has no browser Back button.
 
 **Which network is used.** All known networks form one priority list: **the `secrets.h` networks first**, in file
 order, **then the portal's networks** in their portal order. So a network that someone else saved on your portal is only used when none of yours

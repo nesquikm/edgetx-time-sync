@@ -9,9 +9,9 @@ Changes since v0.2.1: one fix in the setup portal, found on an iPad. The radio s
 
 ### Firmware
 
-- Every setup-portal page you reach from the menu ends with a **Back** button to the menu: *Saved networks* (both
-  with and without a setup password), *Configure WiFi* and the *Trying to join* page had none. The sign-in window
-  that iPhones and iPads open for the portal has no browser Back button, so they were dead ends there.
+- Every setup-portal page you reach from the menu, except *Exit*, has a **Back** button to the menu: *Saved
+  networks* (both with and without a setup password), *Configure WiFi* and the *Trying to join* page had none. The
+  sign-in window that iPhones and iPads open for the portal has no browser Back button, so they were dead ends there.
 
 ### Documentation
 
