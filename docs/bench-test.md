@@ -107,7 +107,7 @@ the tools changed on 2026-12-13 (🟡 simulated only, `test/lua/test_color.lua` 
   later.
 - A minute on the Networks page without touching anything, then *Up* or *Add from scan* while the window's next
   attempt starts (a failing window: every network out of range, an attempt every 30 s): *No reply yet* (for *Up*:
-  *... may still do it*), never *No answer* at once (review, 2026-12-13).
+  *... may still do it*), never *No answer* at once (2026-12-13).
 - Monochrome: 90 s or more in the menu, then *Networks*: the USB log shows `RXWIN 24` before the first `NET`, and
   the list reads without a garbled reply (the window went back to 0 with the pin's return to NMEA).
 
@@ -175,7 +175,7 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   tool's note is logged (`note: ...`, counted in `notes`): the first `BUSY` retry, a `UBEGIN` that got no reply. A
   run of `BUSY` retries keeps the same note, so it logs once; `ubegins` counts every `UBEGIN` sent (1 when the first
   was answered; *sent N times* / *UBEGIN sent N* in the bridges' output). `run --emu --busy-s 8` has the emulator
-  answer `ER BUSY` for its first 8 s, to see that path without a real sync (review 2, 2026-12-13: before, the
+  answer `ER BUSY` for its first 8 s, to see that path without a real sync (2026-12-13: before, the
   bench said each retry showed up as a `note:` line; it showed one).
 - **The tool's screens** (`tools/lua_bench.py screens`, `test/hw/screen_mock.lua`): the REAL tool, `main.lua`
   loading `color.lua` (with an `lvgl` mock: the page tree, its function params re-read after every `run()`, a

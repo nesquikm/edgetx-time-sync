@@ -113,7 +113,7 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   a reply into the next radio frame.
 - The bay's power follows the external module (🟡; on the MK3 it is switched by PD4), so selecting the "Clock sync"
   model and leaving it again quickly powers the ESP32 up and down. **Three quick model switches in a row open the setup portal**, as three quick power
-  cycles do on a switched AUX port: a Wi-Fi access point for 5 minutes, protected by the portal password (open only for
+  cycles do on a switched AUX port: a Wi-Fi access point until 5 minutes after the last page load (10 minutes at most), protected by the portal password (open only for
   the very first setup; see [wifi-setup.md](wifi-setup.md)). Stay on the model for more
   than a few seconds each time (🟡 that a model switch cycles the bay power this way is inferred, not
   measured).

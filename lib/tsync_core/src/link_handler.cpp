@@ -198,6 +198,9 @@ Handler::Handler(LinkHost& host, NetworkManager& nets, const NetworkRef* builtIn
       dupValid_(false),
       dupId_(0),
       dupCrc_(0),
+      lastReqId_(0),
+      lastReqCrc_(0),
+      dupCarry_(false),
       timeOk_(false),
       timeId_(0) {
   cacheReply_[0] = 0;
@@ -227,7 +230,13 @@ void Handler::resumed(uint32_t gapMs, size_t queued) {
   if (pendLen_ > 0) pendMs_ += gapMs;
   if (cached_) cacheMs_ += gapMs;
   backlog_ = queued;
-  dupValid_ = false;
+  // A held reply (replyHeld()) answered its request before the backlog:
+  // copies of that request in it get none (until 0.2.0 a STATUS re-sent
+  // during a hold ran again, and two builds of its reply went out).
+  dupValid_ = dupCarry_;
+  dupId_ = lastReqId_;
+  dupCrc_ = lastReqCrc_;
+  dupCarry_ = false;
 }
 
 size_t Handler::feed(uint8_t byte) {
@@ -235,6 +244,7 @@ size_t Handler::feed(uint8_t byte) {
   lastByteMs_ = host_.nowMs();
   const bool queued = backlog_ > 0;
   if (queued) --backlog_;
+  else dupCarry_ = false;  // read as it came: a held reply's copies can't be behind it
   if (!reader_.push(byte)) return 0;
   lineQueued_ = queued;
   const size_t n = handleLine(reader_.line(), reader_.length());
@@ -373,6 +383,8 @@ size_t Handler::answer(const char* line, size_t len, bool* exempt) {
   // get ER RATE.
   // A re-send that queued up during a stall behind its first copy: that
   // copy's reply (just sent) answers it. No reply, nothing counted or done.
+  lastReqId_ = f.id;
+  lastReqCrc_ = f.crc;
   if (lineQueued_ && dupValid_ && f.id == dupId_ && f.crc == dupCrc_) return 0;
   if (lineQueued_) {
     dupValid_ = true;

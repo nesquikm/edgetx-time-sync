@@ -76,8 +76,8 @@ the radio's: the ESP32's TX goes to the header's RX.
   radio's 5 V rail, and its TX would drive the radio's RX while the radio is off
   ([electrical.md §1.6](electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 - **Never join the 5V pins of the two headers.** Take 5 V from UART5 only. They are switched separately (PB7 and
-  PC13), and PC13 is also the Bluetooth power switch.
-- **Use UART5, not USART3.** AUX2 disappears in Bluetooth and `KCX_BTAUDIO` firmware builds, and UART5's 4 pins are
+  PC13; in a Bluetooth build PC13 is the Bluetooth module's power switch instead, `targets/tx16smk3/hal.h:581-587`).
+- **Use UART5, not USART3.** AUX2 disappears in Bluetooth builds (and, from EdgeTX 3.0, `KCX_BTAUDIO` builds), and UART5's 4 pins are
   exactly the 4 wires needed.
 
 ## Step by step
@@ -158,7 +158,7 @@ tool then run at the same time, with nothing to switch. It costs a second pigtai
 ```
  UART5 header (AUX1, mode GPS)              ESP32-C3
    GND  ──────────────────────────────────  GND
-   5V   ──────►|───────────────────────────  5V     (power Schottky optional, for USB; see below)
+   5V   ──────────────────────────────────  5V
    RX   ◄──────────────────────[ 1 kΩ ]───  GPIO21  (XIAO D6)
    TX       NOT CONNECTED
 
@@ -182,10 +182,8 @@ tool then run at the same time, with nothing to switch. It costs a second pigtai
   ([electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed)).
 - **AUX1's TX stays unconnected:** GPS mode needs no return wire, and its idle-high TX would back-power the ESP32
   whenever AUX1's power is off.
-- **Optional power Schottky** (1N5817 / SS14) in the 5V wire, band towards the ESP32: lets you plug USB into the
-  ESP32 without back-feeding the radio's 5 V
-  ([electrical.md §1.6](electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)). With it, the ESP32's
-  5V should stay at **≥ ~4.2 V** during Wi-Fi (one diode drop below the header). Unplugging is still simpler.
+- **Never plug USB into the ESP32 while it is wired** (unplug the pigtails first,
+  [electrical.md §1.6](electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)).
 - **Map the USART3 header** with a 5-pin pigtail, AUX2 = **LUA**, its *Port power* ON only while you find its 5V
   wire. CS looks like a floating RX on the meter: use the silkscreen, or wire one as RX and swap if the tool gets no
   answer (the 1 kΩ makes a wrong guess harmless).

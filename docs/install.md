@@ -12,7 +12,7 @@ offers: [radios.md](radios.md). Why the wiring is what it is: [electrical.md](el
 ## 1. Choose the route and the port
 
 Look up your radio in [radios.md](radios.md):
-- **GPS mode offered** (11 radios): use an AUX port in **GPS** mode. Recommended: nothing to set up per model.
+- **A free GPS port** (11 radios): use an AUX port in **GPS** mode. Recommended: nothing to set up per model.
 - **AUX port, no GPS mode:** the [LUA-only route](lua-only-route.md).
 - **No usable AUX port:** the [CRSF bay route](crsf-bay.md) (EdgeTX 2.12.1 or later).
 
@@ -29,7 +29,7 @@ much there is to set up and keep working.
 | Radio setup | The port = `GPS`, *Adjust RTC* on | The port = `LUA`, *Adjust RTC* on, a Global Function running `tsync`, **and a *Date* sensor in every model** |
 | New models | Nothing to do | Each one needs the sensor (*Discover new sensors*, by hand, or one button in the tool on EdgeTX 3.0) |
 | While a tool is open | Keeps working: it is part of EdgeTX | Paused: EdgeTX stops Global Function scripts while a tool runs |
-| Radios | The 11 with GPS mode ([radios.md](radios.md)) | Any EdgeTX radio with an AUX port, monochrome ones included |
+| Radios | The 11 with a free GPS port ([radios.md](radios.md)) | Any EdgeTX radio with an AUX port, monochrome ones included |
 | The radio tool (Wi-Fi networks, updates) | Set the port to `LUA` for the visit, then back to `GPS` | Always there |
 
 **Accuracy and EdgeTX 3.0 drift learning: no difference.** Both routes end in the same EdgeTX function,
@@ -127,7 +127,7 @@ Anything odd: power off and investigate.
 ## 8. Radio settings
 
 **Both AUX routes:** **SYS → Radio Settings → GPS** on colour radios; on monochrome radios, the GPS section of the
-radio setup page (`gui/128x64/radio_setup.cpp:689-705`, `gui/212x64/radio_setup.cpp:672-673` @v2.12.6 ✅):
+radio setup page (`gui/128x64/radio_setup.cpp:689-705`, `gui/212x64/radio_setup.cpp:652-679` @v2.12.6 ✅):
 - **Time zone**: your offset from UTC. The ESP32 always sends UTC. EdgeTX has no automatic daylight-saving
   switching, so change it yourself twice a year if your region uses DST.
 - **Adjust RTC: ON**. It is off by default (`edgetx.cpp:330` @v2.12.6 ✅).

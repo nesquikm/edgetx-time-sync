@@ -555,9 +555,12 @@ tsync::ntp::Session g_ntp;
 int g_ntpSock = -1;
 
 // A lookup's tag: (lookup number << 2) | server. Results of an earlier
-// attempt's lookups (number below g_ntpDnsFirst) are dropped.
+// attempt's lookups (number below g_ntpDnsFirst) are dropped, and so is a
+// result older than the one its slot holds (a late answer to a lookup that
+// was already asked again): in lwIP's thread, so a stale result can't
+// overwrite a fresh one before loop() reads it.
 uint32_t g_ntpDnsNext = 1;
-uint32_t g_ntpDnsFirst = 1;
+uint32_t g_ntpDnsFirst = 1;  // written by loop() and read in lwIP's thread, under g_ntpDnsMux
 struct NtpDnsResult {
   uintptr_t tag;  // 0 = none yet
   bool ok;
@@ -571,9 +574,11 @@ void ntpDnsPublish(uintptr_t tag, const ip_addr_t* a) {
   const bool ok = a != nullptr && IP_IS_V4(a) && !ip_addr_isany(a);
   NtpDnsResult& r = g_ntpDns[tag & 3];
   portENTER_CRITICAL(&g_ntpDnsMux);
-  r.tag = tag;
-  r.ok = ok;
-  r.addr = ok ? ip_2_ip4(a)->addr : 0;
+  if ((tag >> 2) >= g_ntpDnsFirst && (tag >> 2) > (r.tag >> 2)) {
+    r.tag = tag;
+    r.ok = ok;
+    r.addr = ok ? ip_2_ip4(a)->addr : 0;
+  }
   portEXIT_CRITICAL(&g_ntpDnsMux);
 }
 
@@ -606,7 +611,9 @@ bool ntpOpenSocket() {
 
 void ntpStart() {
   ntpCloseSocket();  // a stop that didn't run
+  portENTER_CRITICAL(&g_ntpDnsMux);
   g_ntpDnsFirst = g_ntpDnsNext;
+  portEXIT_CRITICAL(&g_ntpDnsMux);
   g_ntp.start(millis());
   if (!ntpOpenSocket()) LOG("[ntp] no UDP socket yet (trying again)\n");
 }
@@ -649,7 +656,9 @@ void ntpPoll() {
     g_ntpDnsSeen[i] = r.tag;
     if ((r.tag >> 2) >= g_ntpDnsFirst) g_ntp.onDns(i, r.ok, r.addr, now);
   }
-  if (!ntpOpenSocket()) return;
+  // No socket (yet): the lookups still start; a request due meanwhile
+  // counts as a failed send (until 0.2.0 the lookups waited for the socket).
+  const bool sock = ntpOpenSocket();
   for (int guard = 0; guard < 8; ++guard) {
     const tsync::ntp::Session::Action a = g_ntp.poll(now);
     if (a.kind == tsync::ntp::Session::Action::Kind::None) break;
@@ -658,6 +667,10 @@ void ntpPoll() {
       if (tcpip_callback(ntpDnsStartInLwip, reinterpret_cast<void*>(tag)) != ERR_OK) {
         g_ntp.onDns(a.server, false, 0, now);
       }
+      continue;
+    }
+    if (!sock) {
+      g_ntp.onSent(a.server, 0, static_cast<uint64_t>(esp_timer_get_time()), false);
       continue;
     }
     uint8_t pkt[tsync::ntp::kPacketLen];
@@ -674,6 +687,7 @@ void ntpPoll() {
                       static_cast<int>(sizeof pkt);
     g_ntp.onSent(a.server, cookie, static_cast<uint64_t>(t1), sent);
   }
+  if (!sock) return;
   for (int guard = 0; guard < 8 && g_ntp.running(); ++guard) {
     uint8_t buf[96];  // a header, room for a MAC; longer is cut (and still checked)
     struct sockaddr_in from;
@@ -1267,6 +1281,42 @@ bool g_confirmWifiOff = false;    // ... and Wi-Fi was off (driver stopped) whil
 bool g_bootRolledBack = false;    // an earlier update was rolled back (UINFO boot RB)
 volatile bool g_restartAfterReply = false;  // UAPPLY succeeded: restart once the OK is out
 
+// The trial's deadline is kept by loop() (trialPoll()). A new image whose
+// loop() hangs without crashing would never get there, and the loop task
+// isn't on the task watchdog: this one-shot timer (esp_timer task) restarts
+// the ESP32 kTrialBackstopMarginMs after the deadline if the trial is still
+// on. A restart alone is the rollback: the bootloader marks an image still
+// PENDING_VERIFY at boot ABORTED and boots the previous one (ESP-IDF v4.4.7
+// bootloader_utility.c, bootloader_utility_get_selected_boot_partition()),
+// so no flash work runs in the timer task. Stopped by the confirmation, by a
+// rollback that failed (loop() runs: it handles that), and by the portal
+// (it has its own watchdog, and its end is a restart).
+constexpr uint32_t kTrialBackstopMarginMs = 30000;
+esp_timer_handle_t g_trialBackstop = nullptr;
+
+void trialBackstopFired(void*) { esp_restart(); }
+
+void armTrialBackstop() {
+  esp_timer_create_args_t args;
+  memset(&args, 0, sizeof args);
+  args.callback = trialBackstopFired;
+  args.dispatch_method = ESP_TIMER_TASK;
+  args.name = "trial_wd";
+  if (esp_timer_create(&args, &g_trialBackstop) != ESP_OK) {
+    g_trialBackstop = nullptr;
+    LOG("[ota] no backstop timer for the trial: only loop() keeps its deadline\n");
+    return;
+  }
+  const uint64_t us = (TSYNC_UPDATE_TRIAL_S * 1000ULL + kTrialBackstopMarginMs) * 1000ULL;
+  if (esp_timer_start_once(g_trialBackstop, us) != ESP_OK) {
+    LOG("[ota] the trial's backstop timer didn't start: only loop() keeps its deadline\n");
+  }
+}
+
+void stopTrialBackstop() {
+  if (g_trialBackstop != nullptr) esp_timer_stop(g_trialBackstop);
+}
+
 // Marks the running image valid (an otadata write). False: it stays on trial.
 bool confirmImage() {
   waitForNmeaPair();
@@ -1275,6 +1325,7 @@ bool confirmImage() {
     LOG("[ota] could not confirm this firmware: %s\n", esp_err_to_name(e));
     return false;
   }
+  stopTrialBackstop();
   g_trial = false;
   return true;
 }
@@ -1285,6 +1336,7 @@ void trialBegin() {
   if (running != nullptr && esp_ota_get_state_partition(running, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
     g_trial = true;
     g_trialStartMs = millis();
+    armTrialBackstop();
     LOG("[ota] new firmware on trial: the first link request confirms it, else it rolls back in %u s; the "
         "boot's sync attempt waits for it (%u ms at most)\n",
         static_cast<unsigned>(TSYNC_UPDATE_TRIAL_S), static_cast<unsigned>(tsync::kTrialSyncHoldMs));
@@ -1304,15 +1356,25 @@ void trialPoll() {
     flushUsbLog();  // the restart would lose the line (bench, 2026-12-13: it never came out)
     // Marks this slot invalid and restarts; returns only if that failed.
     const esp_err_t e = esp_ota_mark_app_invalid_rollback_and_reboot();
+    stopTrialBackstop();
     LOG("[ota] rollback failed (%s): the previous firmware comes back at the next reset; a link request "
         "before that still confirms this one\n",
         esp_err_to_name(e));
     return;
   }
-  // Nothing valid to go back to: rolling back (or leaving it pending for the
-  // bootloader) could leave no firmware to boot. Keep this one.
-  LOG("[ota] no previous firmware to roll back to: keeping this one\n");
-  if (confirmImage()) LOG("[ota] this firmware is confirmed\n");
+  // The IDF sees no previous firmware: the other slot has no valid otadata
+  // entry (a board whose otadata was erased and only firmware.bin flashed,
+  // without boot_app0.bin) or no valid image. Until 0.2.0 this branch
+  // confirmed the image, so a new firmware with a dead link stayed for good.
+  // Now it restarts unconfirmed, as a reset would: the bootloader marks this
+  // image ABORTED and boots the first valid image it finds (ESP-IDF v4.4.7
+  // bootloader_utility.c: no valid otadata and no factory app -> ota_0, then
+  // every slot in turn), which is the previous firmware in ota_0 after such
+  // an install, or this one again, no longer on trial. Never no firmware.
+  LOG("[ota] no rollback target marked in otadata: restarting unconfirmed (the bootloader boots the first valid "
+      "image)\n");
+  flushUsbLog();
+  esp_restart();
 }
 
 // Applies a changed portal list to the priority list, once no attempt (and
@@ -1718,6 +1780,7 @@ void linkSend(size_t n) {
     while (!g_autoPin.linkReady() && millis() - t0 < tsync::link::kLinkPinWaitMs) delay(1);
     if (!g_autoPin.linkReady()) {
       g_heldOut.hold(n, millis());
+      g_link->replyHeld();  // its request's re-sends, queued meanwhile, get no reply of their own
       LOG("[link] GPIO%d not handed over by the NMEA task within %u ms: reply held until it is\n",
           TSYNC_LINK_TX_PIN, static_cast<unsigned>(tsync::link::kLinkPinWaitMs));
       return;
@@ -1735,6 +1798,8 @@ void linkSend(size_t n) {
 // handler is told before it reads what queued up meanwhile, so a paced
 // reply's next piece, a half-read line and the replay cache survive the
 // stall, and a client's re-sends queued behind one request get one answer.
+// The first poll counts from millis() 0: setup() is the first stall (the
+// UART receives from linkBegin() on).
 tsync::link::StallWatch g_linkStall;
 
 void linkPoll() {
@@ -2280,6 +2345,9 @@ void runPortal() {
     g_portalRunning = false;
     return;
   }
+#if TSYNC_LUA_LINK
+  stopTrialBackstop();  // the portal's own watchdog and its restart (which ends a trial) take over
+#endif
   wm.startConfigPortal(TSYNC_PORTAL_SSID, g_nets.apPassword());  // nullptr = open (first setup only)
   // Non-blocking, startConfigPortal() returns false even on success.
   if (!wm.getConfigPortalActive()) LOG("[portal] could not start the access point\n");

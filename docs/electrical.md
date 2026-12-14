@@ -130,7 +130,7 @@ to the ESP32's **3V3** pin, never to the radio's side or to 5 V: a stronger pull
 Parts: **BAT43**, BAT85, 1N5711 (DO-35, easy to solder), or a **plain BAT54** (SOT-23: pin 1 anode, pin 3 cathode,
 pin 2 not connected; not the BAT54A, BAT54C or BAT54S, which hold two diodes). Any small-signal Schottky with
 C<sub>D</sub> ≤ 10 pF and V<sub>F</sub> ≤ ~0.45 V at 1 mA will do (above ~0.4 V the low level gets close to its
-limit, as with the 1N5711); a power Schottky (1N5817, SS14, the optional 5V diode of §1.6) will not.
+limit, as with the 1N5711); a power Schottky (1N5817, SS14) will not.
 
 ### 1.4 Where the ESP32 gets its power
 
@@ -195,7 +195,8 @@ The firmware keeps the power demand low on purpose:
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
   power-up, so with the defaults **all Wi-Fi activity ends within about 3 minutes of the ESP32 powering up**
-  (3 s + 150 s, plus up to ~8 s for a blocking scan to return: 6.8–7.8 s measured on the bench, 2026-12-13). The setup portal, which only opens on request, is
+  (3 s + 150 s, plus up to ~10 s for a blocking scan to return: 6.8–7.8 s measured on the bench, 2026-12-13; the
+  Arduino core waits 10 s at most). The setup portal, which only opens on request, is
   separate.
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
@@ -236,18 +237,13 @@ e.g. capacitor inrush on a weak rail) does count as a power-up, like a power-on 
   [Vendor page](https://www.nologo.tech/en/product/esp32/esp32c3SuperMini/esp32C3SuperMini.html).
 
 So if you plug a USB cable into the ESP32 while it is wired to the radio, your computer's 5 V and the radio's 5 V are
-shorted together through the cable, and the ESP32's TX drives the radio's RX pin while the radio may be off. Either:
-1. **Unplug the ESP32 from the radio before connecting USB** (simplest and recommended; do this on the bench), or
-2. Fit a **Schottky diode** (e.g. 1N5817 or SS14) in the 5V wire, **anode at the radio, cathode at the ESP32**.
-   After this diode and the board's own (XIAO: polyfuse + MSK4005; SuperMini: BAT60J) the LDO input is roughly
-   3.9–4.3 V at Wi-Fi peak current if the connector gives a full 5.0 V: 5 V minus two diode drops of about 0.3–0.5 V
-   each at a few hundred mA, minus ~0.1 V across the XIAO's polyfuse (🟡 the connector voltage and the drops at the
-   actual current are not measured; even ~3.8 V would still clear the TLV757P's ≤ 475 mV dropout at 1 A, while the
-   ME6211 has about 260 mV typical at 200 mA, roughly 0.45 V by extrapolation at the 335 mA peak, so a SuperMini at
-   ~3.8 V would be right at the edge, with about 50 mV of headroom: 3.8 − 0.45 = 3.35 V against its 3.3 V output).
-   It works, but don't add anything else in series. The diode stops USB from feeding the radio's 5 V rail. It does
-   **not** stop the radio from feeding the computer's VBUS. In practice the radio side sits a diode drop *below* the
-   USB's 5 V, so the computer supplies the board, but this is 🟡 not a guarantee. Prefer option 1 whenever you can.
+shorted together through the cable, and the ESP32's TX drives the radio's RX pin while the radio may be off. The rule
+is simply: **unplug the ESP32 from the radio before connecting USB** (do USB work on the bench).
+
+A power Schottky (1N5817, SS14) in the 5V wire doesn't make USB-while-wired safe: it stops USB from feeding the
+radio's 5 V rail, but not the signal back-feed (the USB-powered ESP32's TX still drives the radio's RX pin while the
+radio is off), nor the radio feeding the computer's VBUS. Before 0.2.0 this section and the BOM offered it as an
+option; it is gone.
 
 ### 1.7 Ground
 
@@ -267,7 +263,8 @@ engineering precautions (🟡), not measured results:
   Keep the antenna (the PCB antenna end of a SuperMini, or the XIAO's flexible U.FL antenna) **clear of metal gimbal
   frames and of the battery**.
 - To be extra safe, **power the radio on and wait about 3 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
-  to 1, which limits Wi-Fi to roughly the first minute (≤ ~71 s: the ~3 s start delay, a scan of up to ~8 s,
+  to 1, which limits Wi-Fi to roughly the first minute (≤ ~75 s: the ~3 s start delay, Wi-Fi's start (≤ 1 s), a
+  scan of up to ~10 s (6.8–7.8 s measured),
   at most 30 s of joins however many networks are known, and the 30 s NTP timeout).
 
 ### 1.9 Pins on the ESP32
@@ -421,7 +418,7 @@ The detailed, sourced facts for the TX16S MK3. The install itself: [install-tx16
 | Fact | Status | Source |
 |---|---|---|
 | AUX1 is `UART5`: TX = PB6, RX = PB5. Its power switch is GPIO PB7, driven by the port's *Port power* setting (that it switches the header's 5V pin: 🟡 measure) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) lines 555–566 (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
-| AUX2 is `USART3`: TX = PB10, RX = PB11. Its power switch is GPIO PC13 (that it switches the header's 5V pin: 🟡 measure). It exists because `BLUETOOTH` is off by default, and the release builds keep the default: they pass only `-DPCB=TX16SMK3` | ✅ | same file, lines 571–580; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) lines 37–41; [`tools/build-common.sh`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/tools/build-common.sh) lines 143–144, [`build_fw.yml`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/.github/workflows/build_fw.yml) lines 106 and 139 (tag builds, no extra options) |
+| AUX2 is `USART3`: TX = PB10, RX = PB11. Its power switch is GPIO PC13 (that it switches the header's 5V pin: 🟡 measure). It exists because `BLUETOOTH` is off by default, and the release builds keep the default: they pass only `-DPCB=TX16SMK3` | ✅ | same file, lines 568–580; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) lines 37–41; [`tools/build-common.sh`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/tools/build-common.sh) lines 143–144, [`build_fw.yml`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/.github/workflows/build_fw.yml) lines 106 and 139 (tag builds, no extra options) |
 | On main (3.0), the new `KCX_BTAUDIO` option also removes AUX2 | ✅ | main `targets/tx16smk3/CMakeLists.txt` lines 38–44 |
 | PC13 is also the Bluetooth module's power switch in `BLUETOOTH` builds | ✅ | `hal.h` lines 582–587 |
 | Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer (a member of the EdgeTX GitHub organisation) says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
@@ -474,8 +471,9 @@ If you switch AUX1's *Port power* off with the radio on, the radio's TX back-fee
 the 1 kΩ (§1.2). That is limited, but it may stop the ESP32 from resetting cleanly: switch it back on, or fit the
 diode if you want the power-toggle trick.
 
-UART5 is chosen over USART3 because AUX2 vanishes in Bluetooth and `KCX_BTAUDIO` builds, PC13 doubles as the
-Bluetooth power switch, and UART5's 4-pin header carries exactly the four signals needed.
+UART5 is chosen over USART3 because AUX2 vanishes in Bluetooth builds (and, from EdgeTX 3.0, `KCX_BTAUDIO` builds;
+in a Bluetooth build PC13 powers the Bluetooth module instead), and UART5's 4-pin header carries exactly the four
+signals needed.
 
 <a id="3-optional-lua-link-on-aux2"></a>
 

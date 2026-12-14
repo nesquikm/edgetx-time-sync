@@ -217,6 +217,10 @@ local function world(o)
   end
   esp_line = function(line, queued)
     if not E.online then return end
+    -- E.deaf_on_sync: the hold-up starts as SYNC arrives, so SYNC itself waits in the backlog
+    if not queued and E.deaf_on_sync and string.find(line, " SYNC*", 1, true) then
+      E.deaf_until, E.deaf_on_sync = W.t + E.deaf_on_sync, nil
+    end
     if not queued and deaf() then
       E.unheard = (E.unheard or 0) + 1
       if E.lose_held then return end -- (the old fake: lines sent during a hold-up are lost)
@@ -758,6 +762,20 @@ do -- the silence right after SYNC's reply (the attempt's start), with requests 
   eq(statuses, 2, "sync stall: one STATUS and one copy of it during the silence")
   eq(rx, 0, "sync stall: no RXWIN during the silence")
   eq(W.E.dups, 1, "sync stall: the copy got no reply of its own (firmware dedupe)")
+  count("sync")
+end
+
+do -- SYNC itself goes into the silence (the ESP32 was already held up): never a copy of SYNC (spec §6.2,
+  -- mono.lua's header), only the one SYNC, answered once the ESP32 reads its backlog
+  local W = world({ yml = yml() })
+  W.E.deaf_on_sync = 500 -- 5 s
+  W.start() W.open(3)
+  check(W.wait("Synced.", 1500), "sync into a silence: synced: " .. W.text())
+  check((W.E.unheard or 0) >= 1, "sync into a silence: SYNC really waited in the backlog")
+  local syncs = 0
+  for _, wr in ipairs(W.writes) do if has(wr.s, " SYNC*") then syncs = syncs + 1 end end
+  eq(syncs, 1, "sync into a silence: SYNC sent once, no copy")
+  check(not has(W.text(), "No answer"), "sync into a silence: not given up")
   count("sync")
 end
 

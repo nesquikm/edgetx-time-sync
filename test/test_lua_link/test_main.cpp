@@ -1473,6 +1473,7 @@ struct HeldPollModel {
     if (rig.host.now < readyAt) {
       held = true;
       heldN = n;
+      if (fixed) rig.h.replyHeld();
       return;
     }
     sent.push_back(std::string(rig.h.reply(), n));
@@ -1536,9 +1537,15 @@ static void test_held_reply_is_one_stall() {
       m.runUntil(14000);
       char what[64];
       snprintf(what, sizeof what, "fixed %d, hold %u ms", fixed ? 1 : 0, static_cast<unsigned>(hold));
-      // Three tries, or two when both re-sends queued behind the hold (they
-      // reach the handler as one stall's backlog: one answer).
-      TEST_ASSERT_TRUE_MESSAGE(m.sent.size() == 3 || (hold > 1000 && m.sent.size() == 2), what);
+      // Three tries, or fewer when re-sends queued behind the hold: they reach
+      // the handler as one stall's backlog, and the held reply answers them
+      // (replyHeld(), since 0.2.0: one reply in all when both queued; the
+      // control answers one of them).
+      if (fixed && hold > 1000) {
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1, m.sent.size(), what);
+      } else {
+        TEST_ASSERT_TRUE_MESSAGE(m.sent.size() == 3 || (hold > 1000 && m.sent.size() == 2), what);
+      }
       const std::string ok = withCrc("TS1 0101 OK ADDED 3");
       bool allCached = true;
       for (size_t i = 0; i < m.sent.size(); ++i) allCached = allCached && m.sent[i] == ok;
@@ -1573,11 +1580,88 @@ static void test_held_reply_is_one_stall() {
   }
 }
 
-// StallWatch: the first poll is never a stall; > kStallMs since the end of
-// the previous poll is; wrap-safe.
+// A monochrome tool opened while the ESP32 boots (3+ s at power-up): its
+// RXWIN 24, its HELLO and the HELLO's one re-send queue up during setup().
+// The first poll counts setup() as a stall, so the copy gets no reply of its
+// own: RXWIN's OK and HELLO's first piece go out (2 replies), not a third
+// 24-byte piece behind them. Until 0.2.0 the first poll was never a stall
+// and all three were answered (68+ bytes back to back for a 31-byte ring).
+static void test_boot_backlog_deduped() {
+  for (uint32_t bootMs : {3400u, 600u}) {  // power-up, a software restart
+    Rig rig;
+    rig.host.now = bootMs;  // millis() at the first poll
+    const std::string hello = withCrc("TS1 0102 HELLO");
+    const std::string queued = withCrc("TS1 0101 RXWIN 24") + hello + hello;
+    StallWatch w;  // the firmware's g_linkStall: fresh at every boot
+    const uint32_t gap = w.begin(rig.host.now);
+    TEST_ASSERT_EQUAL_UINT32(bootMs, gap);
+    rig.h.resumed(gap, queued.size());
+    std::vector<std::string> replies;
+    size_t bytes = 0;
+    for (unsigned char c : queued) {
+      const size_t n = rig.h.feed(c);
+      if (n > 0) {
+        replies.push_back(std::string(rig.h.reply(), n));
+        bytes += n;
+      }
+    }
+    TEST_ASSERT_EQUAL_UINT(2, replies.size());
+    TEST_ASSERT_EQUAL_STRING(withCrc("TS1 0101 OK 24").c_str(), replies[0].c_str());
+    TEST_ASSERT_EQUAL_UINT(24, replies[1].size());
+    TEST_ASSERT_TRUE(bytes < 2 * 24 + 30);
+    // The rest of HELLO's reply is still there for the tool's "+24".
+    rig.host.now += 50;
+    TEST_ASSERT_TRUE(rig.send("+24\n").size() > 0);
+  }
+}
+
+// A reply held for the pin (HeldOutput) and the client's re-sends of its
+// request queued behind the hold: the held reply answers them. STATUS has no
+// replay cache, so until 0.2.0 each copy ran again: at RXWIN 24 a second
+// first piece went out right behind the held one (2 x 24 bytes), and the next
+// "+" could stitch two builds of the reply together. A different request
+// behind the hold is still answered, and so is a copy read as it came.
+static void test_held_status_copies_deduped() {
+  for (uint32_t hold : {1200u, 2200u}) {
+    HeldPollModel p(true);
+    p.rig.host.now = 10000;
+    p.rig.send(withCrc("TS1 0100 RXWIN 24"));
+    p.watch.end(p.rig.host.now);
+    const std::string status = withCrc("TS1 0102 STATUS");
+    p.rx.push_back(std::make_pair(10020u, status));
+    p.rx.push_back(std::make_pair(11020u, status));  // the re-sends, 1 s apart
+    p.rx.push_back(std::make_pair(12020u, status));
+    p.readyAt = 10020 + hold;
+    p.runUntil(12500);
+    char what[48];
+    snprintf(what, sizeof what, "hold %u ms", static_cast<unsigned>(hold));
+    const std::string first = statusReply().substr(0, 24);
+    TEST_ASSERT_EQUAL_STRING(first.c_str(), p.sent[0].c_str());
+    // The copies that queued behind the hold get nothing; one sent after the
+    // hold (hold 1200: the 12020 copy) is a fresh re-send and is answered.
+    const size_t expect = hold > 2000 ? 1 : 2;
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(expect, p.sent.size(), what);
+    // A different request queued behind a hold is answered.
+    HeldPollModel q(true);
+    q.rig.host.now = 10000;
+    q.rig.send(withCrc("TS1 0100 RXWIN 24"));
+    q.watch.end(q.rig.host.now);
+    q.rx.push_back(std::make_pair(10020u, status));
+    q.rx.push_back(std::make_pair(11020u, withCrc("TS1 0103 TIME")));
+    q.readyAt = 10020 + hold;
+    q.runUntil(q.readyAt + 100);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2, q.sent.size(), what);
+  }
+}
+
+// StallWatch: > kStallMs since the end of the previous poll is a stall, and
+// the first poll counts from the boot (setup() is one); wrap-safe.
 static void test_stall_watch() {
   StallWatch w;
-  TEST_ASSERT_EQUAL_UINT32(0, w.begin(123456));
+  TEST_ASSERT_EQUAL_UINT32(123456, w.begin(123456));  // until 0.2.0: 0, the first poll was never a stall
+  TEST_ASSERT_EQUAL_UINT32(0, w.begin(kStallMs));      // a quick boot is no stall
+  TEST_ASSERT_EQUAL_UINT32(0, StallWatch(5000).begin(5000 + kStallMs));
+  TEST_ASSERT_EQUAL_UINT32(kStallMs + 1, StallWatch(5000).begin(5000 + kStallMs + 1));
   w.end(1000);
   TEST_ASSERT_EQUAL_UINT32(0, w.begin(1000 + kStallMs));
   TEST_ASSERT_EQUAL_UINT32(kStallMs + 1, w.begin(1000 + kStallMs + 1));
@@ -3197,6 +3281,8 @@ int main(int, char**) {
   RUN_TEST(test_stall_drops_a_noise_head);
   RUN_TEST(test_stall_splits_a_line);
   RUN_TEST(test_stall_add_to_empty_list_resent);
+  RUN_TEST(test_boot_backlog_deduped);
+  RUN_TEST(test_held_status_copies_deduped);
   RUN_TEST(test_stall_watch);
   RUN_TEST(test_held_reply_is_one_stall);
   RUN_TEST(test_reset_window);

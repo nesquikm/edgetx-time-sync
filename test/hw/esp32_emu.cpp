@@ -394,7 +394,9 @@ static void boot(int slot, const char* why) {
   }
   g_hold.begin(false, nowMs());  // set at link up (trialBegin() in setup())
   g_holdLogged = !(g_trial && O.trialHold);
-  g_stallWatch = StallWatch();
+  // The firmware's first poll counts from the reset (setup() is a stall); the emulator drops what comes
+  // while it boots, so its first poll counts from the link's start (no backlog to tell).
+  g_stallWatch = StallWatch(g_bootDone);
   logf("[boot] %s: firmware %s (slot ota_%d)%s; link up in %u ms\n", why, g_fwField.c_str(), slot,
        g_trial ? ", ON TRIAL" : "", O.bootMs);
 }

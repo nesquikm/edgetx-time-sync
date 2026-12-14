@@ -19,7 +19,8 @@ Citations like `targets/horus/hal.h:713-715` are files in EdgeTX's `radio/src/` 
   mode only on targets that compile `INTERNAL_GPS` (`gui/gui_common.cpp:526-528`, `serial.cpp:248-252`), and only
   5 target CMake files do (`targets/horus/CMakeLists.txt:169-172`, `targets/tx16smk3/CMakeLists.txt:11`,
   `targets/tx15/CMakeLists.txt:12`, `targets/gx15/CMakeLists.txt:10`, `targets/h17/CMakeLists.txt:11`). That gives
-  **11 radios** on stock firmware ✅. It works in every model.
+  12 targets; on the X12S the GPS port is its built-in GPS (`storage/storage_common.cpp:103-106` sets AUX2 to GPS),
+  so **11 radios** have a free GPS port on stock firmware ✅. It works in every model.
 - **LUA-only route.** A small background Lua script asks the ESP32 for the time over a port set to **LUA** and feeds
   it to the radio's clock. It needs an AUX port, Lua and a real-time clock, all of which stock firmware has on many
   more radios. It needs a *Date* sensor in each model. See [lua-only-route.md](lua-only-route.md).
@@ -41,8 +42,9 @@ Some facts hold for every radio:
 - **Monochrome radios read their AUX port through a 32-byte buffer**, colour radios through 512 bytes
   (`boards/generic_stm32/aux_ports.cpp:32-37` ✅; no taranis target defines `SDRAM`). The ESP32 keeps its replies
   short for them ([electrical.md §1.10](electrical.md#110-monochrome-radios-the-32-byte-receive-buffer)).
-- **Release builds have Bluetooth off.** `tools/build-common.sh` never passes `BLUETOOTH` ✅. A Bluetooth build
-  takes an AUX port away on most radios (noted per radio below).
+- **Release builds have Bluetooth off**, except where the target forces it on: X10/X10S, X10 Express and X12S
+  (`targets/horus/CMakeLists.txt:55,145,153` ✅). `tools/build-common.sh` never passes `BLUETOOTH` ✅. A Bluetooth
+  build takes an AUX port away on most radios (noted per radio below).
 - **The clock is corrected only when it is more than 20 s off, at most once a minute, never in the first 60 s after
   power-on** (`rtc.cpp:450-494` ✅). That holds for all three routes.
 - **Without a backup cell the clock is lost at every power-off.** EdgeTX reads the cell as *RTC Batt* in the
@@ -103,7 +105,7 @@ does not cover that.
 | [NV14, EL18, PL18, PL18EV, PL18U, NB4+, ST16, PA01](#flysky) | — | — | ✅ in principle | bay | medium-low |
 
 The **LUA-only** route is proven in EdgeTX 2.12.6's own test build for the X10 and the Boxer (simulated, not on
-hardware; `test/edgetx/run.sh`). Its code path is the same on every target (`lua/api_general.cpp:2071-2105` →
+hardware; `test/edgetx/run.sh`). Its code path is the same on every target (`lua/api_general.cpp:2071-2109` →
 `telemetry/telemetry_sensors.cpp:139-158` → `rtc.cpp:458-492` ✅). So "✅ fw" means: the firmware can do it, and
 what is left is the wiring.
 
@@ -355,7 +357,7 @@ No AUX port in the firmware ✅:
 ### Senduwing H17
 
 - **Firmware:** pin-identical to the MK3: AUX1 = UART5 PB6/PB5, power PB7; AUX2 = USART3 PB10/PB11, power PC13
-  (`targets/h17/hal.h:435-457` ✅). AUX2 is always compiled in (`targets/h17/CMakeLists.txt:70` ✅). GPS mode.
+  (`targets/h17/hal.h:432-457` ✅). AUX2 is always compiled in (`targets/h17/CMakeLists.txt:70` ✅). GPS mode.
 - **Hardware: ❓** nothing public found (no manual, no product page, 2026-12-13).
 
 ### iFlight Commando 14
@@ -450,15 +452,17 @@ On stock firmware, none of the three routes works on these:
 - **No AUX port and no external bay:** RadioMaster **T8 / T8 Pro / T8 Lite** (also stuck at 2.11).
 - **Not EdgeTX:** RadioMaster **T8L**.
 - **No AUX port and no EdgeTX 2.12.1+** (STM32F2 radios, 2.11 is the last release ✅): FrSky **QX7 / QX7S**,
-  **X9 Lite / Lite S**, **X-Lite / S / Pro**; Jumper **T12 / T12 Plus / T12 Pro Hall**, **T-Lite v1 / v2**,
-  **T-Pro v1**; BetaFPV **LiteRadio 3 Pro**.
+  **X9 Lite / Lite S**, **X-Lite / S / Pro**; Jumper **T12 / T12 Plus / T12 Pro Hall**, **T-Lite v1**,
+  **T-Pro v1**; BetaFPV **LiteRadio 3 Pro**. The **T-Lite v2** is an STM32F407 (`TLITEF4`,
+  `targets/taranis/CMakeLists.txt:225-230`), but with no AUX port either and no 2.12 release build (not in
+  `.github/workflows/build_fw.yml` @v2.12.6 ✅): the same verdict.
 - **No official 2.12 build:** RadioMaster **TX12 MK1** (a self-built 2.12 might do the CRSF route ❓).
 - **Only through a 2.11-era port with RS-232 polarity:** FrSky **X9D / X9D+ (2014)** (❓ above).
 
 ## What changes in EdgeTX 3.0
 
 From the main branch at `aeed03f` (2026-12-11):
-- **GPS mode** still exists only on the same 11 targets (main `targets/*/CMakeLists.txt`).
+- **GPS mode** still exists only on the same 12 targets, 11 with a free GPS port (main `targets/*/CMakeLists.txt`).
 - **New radio:** BetaFPV NexRadio 14 (CRSF route only). **Dropped builds:** X9E Hall, T-Lite F4.
 - **TX16S MK3:** the new `KCX_BTAUDIO` option removes AUX2, like Bluetooth (main
   `targets/tx16smk3/CMakeLists.txt:38-44`). Release builds keep AUX2.

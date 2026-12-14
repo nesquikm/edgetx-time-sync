@@ -280,7 +280,7 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 | Field | Value |
 |---|---|
 | `proto` | `1` |
-| `fw` | firmware version (`TSYNC_FW_VERSION`), a field of `0x21`–`0x7E` |
+| `fw` | firmware version with its build, from the image descriptor (`TSYNC_FW_VERSION_FULL`, e.g. `0.2.0+1a2b3c4`), a field of `0x21`–`0x7E` |
 | `board` | `XIAO`, `SUPERMINI` or `OTHER` (no other word) |
 | `maxnets` | `5`, the portal list's size |
 
@@ -364,12 +364,14 @@ scans (26–51 networks); link scans took 6.2–7.2 s and 7.0–7.4 s; bench, 20
 firmware ends a link scan after **12 s** at most)
 → `OK RUN`, also when one already runs. The `OK` comes once Wi-Fi has started, up to ~1 s after the request (a
 client's re-send then also gets `OK RUN`); the scan itself runs in the background, so `SCANR` is answered meanwhile.
-`ER BUSY` while a sync is due or running (`state` `IDLE`, `CONNECT` or `NTP`).
+`ER BUSY` while a sync is due or running (`state` `IDLE`, `CONNECT` or `NTP`). `ER SCAN` if the scan couldn't start
+(Wi-Fi didn't start, the TX power cap failed, or the driver refused the scan); Wi-Fi is off again.
 
 `SCANR <i>` reads it:
 - `OK RUN` while the scan runs;
 - `OK <n> <i> <rssi> <open> <ssid>` for entry `i < n`: unique SSIDs (the strongest access point of each), strongest
-  first, at most 16, hidden networks left out;
+  first, at most 16, hidden networks left out, and so are 32-byte SSIDs (the list holds 31 bytes at most, so they
+  couldn't be added);
 - `OK <n>` for `i ≥ n`;
 - `ER NOSCAN` before any scan, `ER SCAN` if it failed (no result within the 12 s, the TX power cap broke, or the
   Wi-Fi driver dropped it). The USB log says which, and how long it took (`[link] scan done after N ms ...` /
@@ -560,7 +562,9 @@ The link is answered from `loop()`, so whatever blocks `loop()` delays every rep
 isn't lost: it waits in the link's 2048-byte receive buffer and is answered, in order, when `loop()` runs again. A
 client that re-sent the same line during the hold-up gets one reply for the copies that queued back to back (the
 firmware skips a request identical to the one it just answered from the same backlog), and one reply per different
-line. Before 0.2.0 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
+line. The boot counts as such a hold-up (the link's UART receives from early in `setup()`), and so does a reply held
+for the pin (below): there the held reply is the answer, and copies of its request that queued behind it get none.
+Before 0.2.0 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
 (bench, 2026-12-13). Measured on the bench (2026-12-13, XIAO ESP32-C3, 26–51 networks in range) where
 marked, else from the code:
 
@@ -647,7 +651,7 @@ Screens:
   EdgeTX's once-a-minute window meanwhile, and EdgeTX's own rules still decide; a push that lands while the window is
   closed is ignored and the page says to try again in a minute. The warnings: *Adjust RTC* off; no Global Function
   running `tsync` (from `radio.yml`'s `customFn`: `func: PLAY_SCRIPT`, `def: "tsync,<enabled>,<repeat>"`, switch
-  `ON`; or `radioGFDisabled: 1`); no *Date* sensor in the current model (`model.getSensor`, slots 0-59).
+  `ON`; or `radioGFDisabled: 1`); no *Date* sensor in the current model (`model.getSensor`, every slot: 60 on most colour radios, 75 on the STM32H7 ones such as the TX16S MK3).
 - **What to check** (opens by itself the first time `HELLO` gets no answer for 15 s, and from the Status page while the
   ESP32 doesn't answer): a short checklist (the ESP32's port = LUA, its *Port power* ON, the wiring, an NMEA firmware
   build, the bench test), naming the ports as set. With a GPS port and no AUX port in LUA mode it takes the install
@@ -698,7 +702,7 @@ follows §5 (*When the ESP32 can't answer*), since 0.2.0:
   `NET`, `SCAN`, `SCANR`, `SYNC`, `UINFO`) are sent again with a new id, and the pages show *No reply yet: the ESP32
   may be busy*; a changing command (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`, `PORTAL`) is not
   sent again and says *No reply yet: the ESP32 is busy ... and may still do it*. Only then does the tool say *No
-  answer from the ESP32* (and open *What to check* once, if `HELLO` was the request). (Review, 2026-12-13: before,
+  answer from the ESP32* (and open *What to check* once, if `HELLO` was the request). (2026-12-13: before,
   the count started at the last reply, so the first silence after a minute on a page that sends nothing, e.g. the
   window's next attempt meeting *Add from scan* or *Up*, said *No answer* at once; and a changing command said *No
   answer* after its 3 tries whatever the silence.) After `SYNC`'s `OK`, and after a list change while `STATUS` said `NONETS` or `GAVEUP` (or the
@@ -742,10 +746,10 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
     `SYNC` reply from a firmware that still paced short replies counts as started. A piece still missing **12 s**
     after its `+` (longer than any hold-up, so it won't come: the `+` was damaged on the wire, or the piece expired
     on a firmware before the stall-safe timers) is treated like bytes without a reply: `RXWIN 24` and the request
-    again (review, 2026-12-13: before, it waited for the 15 s and said *No answer*).
+    again (2026-12-13: before, it waited for the 15 s and said *No answer*).
   - **80 s without a request** (the menu, a page that asks nothing): `RXWIN 24` again before the next one, because in
     auto mode the ESP32 hands its pin back to NMEA after 90 s and resets the window to 0 (§3.1 step 1); without it
-    the next long reply came whole and overflowed the 31-byte buffer (review, 2026-12-13).
+    the next long reply came whole and overflowed the 31-byte buffer (2026-12-13).
 
   Before, it sent `RXWIN 24` and the request again on every timeout and asked for a piece again after 0.2 s without
   bytes: after a stall the firmware answered every one of those lines, and the replies overflowed the 31-byte
@@ -774,7 +778,7 @@ ignores clock updates then), then about every 65 s until the radio's clock is co
 re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
 more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
 is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
-subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It sends nothing in the minutes EdgeTX
+subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It pushes nothing in the minutes EdgeTX
 skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0 with `age` 0 (the ESP32 still tries): asks again in 20 s; with `age` 1 (it gave up for this
 power-up, §4): in an hour. `ER`: 65 s. No answer: it
 backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits.
@@ -931,6 +935,17 @@ after the restart). Not confirmed within **5 minutes** (`TSYNC_UPDATE_TRIAL_S`):
 **keep the tool open after an update until it shows the new version**; switching the radio off before that brings
 back the old firmware (harmless: update again).
 
+`loop()` keeps that deadline. In case a new firmware's `loop()` hangs without crashing (the loop task isn't on the
+task watchdog), a one-shot timer outside it restarts the ESP32 30 s after the deadline if the trial is still on
+(since 0.2.0); the restart is the rollback, as above. When the IDF sees nothing to roll back to
+(`esp_ota_check_rollback_is_possible()`: the other slot has no valid otadata entry, as on a board whose otadata was
+erased and that got only `firmware.bin`, without `boot_app0.bin`), the firmware restarts unconfirmed too (until
+0.2.0 it confirmed itself then, so a new firmware with a dead link stayed): the bootloader marks the image aborted
+and boots the first valid image it finds (no valid otadata and no factory app: `ota_0` first, then every slot in
+turn; ESP-IDF v4.4.7 `bootloader_utility.c`), which after such an install is the previous firmware in `ota_0`, or
+else this one again, no longer on trial. There is always a firmware to boot. The normal installs (`pio run -t
+upload`, `merged-<env>.bin`, `update-<env>.bin`) write `boot_app0`.
+
 The confirmation is a flash write (the otadata). So that it never lands in a Wi-Fi join (bench, 2026-12-13, 3 of 4
 updates: the confirming reply came after the boot's 7 s scan, the write happened as the join started, the first NTP
 after it was slow or failed, and once the reply was dropped), a trial boot holds its first sync attempt until the
@@ -955,7 +970,8 @@ request confirms it anyway).
 - **A damaged file**: `ER HASH` at `UEND`. **The wrong board or variant**: `ER IMAGE BOARD`/`VARIANT` after the
   first three chunks.
 - **A new firmware that boots but whose link doesn't work** (e.g. a build with different link pins): it is never
-  confirmed and rolls back after 5 minutes, or at the next power cycle.
+  confirmed and rolls back after 5 minutes (5.5 minutes at most if its `loop()` hangs: the backstop timer, §7.4), or
+  at the next power cycle.
 - **A new firmware whose link works but that is broken otherwise**: confirmed, so it stays. Recovery: flash over USB
   (the radio open, as for the first install).
 - **NMEA during the update**: the NMEA task keeps sending. Each 4 KB sector write (~229 for a 900 KB image) starts

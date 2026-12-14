@@ -51,7 +51,7 @@ The short answer, on stock EdgeTX 2.12. The full table, with where the port is a
 | **GPS port** (simplest) | RadioMaster TX16S MK3, TX16S MK1/MK2, TX15, GX15; Jumper T16, T18, T15 (F429); FrSky X10/X10S; HelloRadioSky V16; Fatfish F16; Senduwing H17 |
 | **LUA-only** | all of the above, plus RadioMaster Boxer, Pocket, Zorro, GX12, TX12 MK2, GX10; Jumper T15 H7, Bumblebee; HelloRadioSky V12, V14; FrSky X9E, X12S (its built-in GPS takes the GPS port). ❓ MT12, V15 |
 | **CRSF bay** (experimental, EdgeTX ≥ 2.12.1) | almost every radio with an external module bay that runs 2.12.1 or later; the only option on radios without a usable AUX port (e.g. Jumper T14, T20, FrSky X10 Express, iFlight Commando 14) |
-| **None** | iFlight Commando 8 (no clock in EdgeTX); RadioMaster T8 family, T8L, and TX12 MK1 (stock builds); the STM32F2 radios whose last EdgeTX is 2.11 (QX7, X9 Lite, X-Lite, Jumper T12, T-Lite, T-Pro v1, BetaFPV LiteRadio 3 Pro) |
+| **None** | iFlight Commando 8 (no clock in EdgeTX); RadioMaster T8 family, T8L, and TX12 MK1 (stock builds); the STM32F2 radios whose last EdgeTX is 2.11 (QX7, X9 Lite, X-Lite, Jumper T12, T-Lite v1, T-Pro v1, BetaFPV LiteRadio 3 Pro), and the T-Lite v2 (STM32F4, no AUX port, no 2.12 build) |
 
 Many entries rest on the EdgeTX source alone: where the port physically is, and what power it offers, is still ❓ for
 several radios. Check your radio's notes.
@@ -61,7 +61,7 @@ several radios. Check your radio's notes.
 | | **GPS port** | **LUA-only** | **CRSF bay** (experimental) |
 |---|---|---|---|
 | How | The ESP32 streams NMEA into an AUX port in **GPS** mode | A background Lua script asks the ESP32 for the time over an AUX port in **LUA** mode | The ESP32 sits in the external module bay and sends a CRSF GPS-time frame |
-| Radio needs | GPS mode (11 radios) | an AUX port and EdgeTX 2.12 | an external bay and EdgeTX **2.12.1** or later |
+| Radio needs | a free GPS port (11 radios) | an AUX port and EdgeTX 2.12 | an external bay and EdgeTX **2.12.1** or later |
 | Wiring | 4 wires: GND, power, RX, TX (2 resistors) | the same 4 wires | bay: VBAT via a 5 V buck, GND, S.Port (1 resistor) |
 | Radio setup | the port = GPS, *Adjust RTC* ON | the port = LUA, *Adjust RTC* ON, a Global Function, and a *Date* sensor **in each model** | a dedicated "Clock sync" model with the internal RF module off, *Adjust RTC* ON, a *Date* sensor |
 | Works in | every model | every model that has the sensor | only the clock-sync model |
@@ -75,8 +75,9 @@ syncs in every model, nothing else to set up) or to **LUA** (the radio tool, set
 route). Radios with two AUX ports can also use [two connectors](docs/install-tx16s-mk3.md#alternative-two-connectors):
 NMEA on one, the Lua link on the other.
 
-**RadioMaster TX16S MK3:** one connector on **UART5 (AUX1)**, no diode (AUX1's *Port power* stays on). Prefer UART5
-over USART3: AUX2 disappears in Bluetooth and `KCX_BTAUDIO` firmware builds. Step by step:
+**RadioMaster TX16S MK3:** one connector on **UART5 (AUX1)**, no diode, as long as you keep AUX1's *Port power* ON
+(it is OFF on a fresh radio setup: switch it on once). Prefer UART5 over USART3: AUX2 disappears in Bluetooth builds
+(and, from EdgeTX 3.0, `KCX_BTAUDIO` builds). Step by step:
 [install-tx16s-mk3.md](docs/install-tx16s-mk3.md).
 
 ## Quick start
@@ -87,8 +88,10 @@ over USART3: AUX2 disappears in Bluetooth and `KCX_BTAUDIO` firmware builds. Ste
    install, from Espressif's [browser flasher](https://espressif.github.io/esptool-js/). `<env>` is `xiao_esp32c3` or
    `supermini_esp32c3` (GPS port and LUA-only routes), or the same with `_crsf` (CRSF bay route). Details, building,
    options: [firmware.md](docs/firmware.md).
-4. **Set up Wi-Fi**: the ESP32 opens the access point **`TimeSync-Setup`**; join it with a phone and add your
-   networks. Add your phone's hotspot too. Details: [wifi-setup.md](docs/wifi-setup.md).
+4. **Set up Wi-Fi**: the setup portal never opens by itself. Unplug and replug the ESP32's USB, then **press BOOT
+   within 3 s** and let go (or, once it is wired with the Lua link, use the radio tool's *Open setup portal*): the
+   ESP32 opens the access point **`TimeSync-Setup`**; join it with a phone and add your networks. Add your phone's
+   hotspot too. Details: [opening the portal](docs/wifi-setup.md#opening-the-portal), [wifi-setup.md](docs/wifi-setup.md).
 5. **Bench test** it on USB with a 3.3 V USB-UART adapter or a Flipper Zero ([below](#bench-test-before-installing-flipper-zero)).
 6. **Wire and install** it: [install.md](docs/install.md) for any radio, [install-tx16s-mk3.md](docs/install-tx16s-mk3.md)
    for the worked example (TX16S MK3: one connector on UART5/AUX1, no diode), [crsf-bay.md](docs/crsf-bay.md) for
@@ -109,7 +112,6 @@ over USART3: AUX2 disappears in Bluetooth and `KCX_BTAUDIO` firmware builds. Ste
 | **Two 1 kΩ resistors** (any small ones: ¼ W through-hole or 0805) | **Required**, one in each signal wire, at the ESP32 end under heat-shrink (one for the CRSF bay route). They current-limit wiring mistakes and power mismatches ([why](docs/electrical.md#12-why-each-signal-wire-has-a-resistor)). |
 | *(only if the ESP32 can be unpowered while the radio is on)* a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35), or a plain BAT54 (SOT-23; not BAT54A/C/S) | In the radio-TX wire, band towards the radio. A power Schottky (1N5817, SS14) is too slow at 115200 baud ([when and why](docs/electrical.md#13-when-the-radio-tx-line-needs-a-schottky-diode)). |
 | *(some radios, and the bay)* **5 V buck converter**, ≥ 0.5 A | For a 3.3 V-only port, a port with no power pin, a pack-voltage pin, or the module bay. Its input rating depends on what feeds it: 24 V or more for the bay ([power options](docs/electrical.md#14-where-the-esp32-gets-its-power), [bay buck](docs/crsf-bay.md#wiring)). |
-| Schottky diode, e.g. 1N5817 / SS14 (optional) | In the 5V wire: lets you plug USB into the ESP32 without back-feeding the radio. Unplugging is simpler ([electrical §1.6](docs/electrical.md#16-back-feeding-never-usb-and-the-radio-at-the-same-time)). |
 | 22–47 µF / ≥ 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Use an **aluminium electrolytic** (or polymer) and **mind its polarity**. **Never a solid tantalum** on a hot-switched rail. A ceramic only with about 1 Ω in series. Keep it small ([electrical §1.5](docs/electrical.md#15-the-esp32-boards-power-path-regulator-current)). |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
 | Multimeter and a 10 kΩ resistor | **Required.** You must identify the pins ([procedure](docs/electrical.md#2-measure-before-you-plug-in)). |
@@ -140,11 +142,11 @@ All at tag v2.12.6:
 
 | Behaviour | Consequence for this design | Source |
 |---|---|---|
-| The GPS port exists only on targets that compile `INTERNAL_GPS`: 11 radios | Radios without it use the LUA-only or the CRSF route | [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp) lines 526–528, [radios.md](docs/radios.md) |
+| The GPS port exists only on targets that compile `INTERNAL_GPS`: 12, of which 11 have it free (the X12S's goes to its built-in GPS) | Radios without one use the LUA-only or the CRSF route | [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp) lines 526–528, [radios.md](docs/radios.md) |
 | The GPS port starts at 9600 baud and auto-detects. It **switches to the next baud rate whenever ~200 ms pass without a byte**, locked or not, and it only locks onto NMEA after 2 s of GGA frames arriving less than 0.5 s apart | We send a **GGA+RMC pair every 100 ms** (10 Hz, 79 bytes ≈ 82 ms of line time) from a dedicated task, so the line is never silent for long. A 1 Hz stream would keep losing the baud rate | [`gps.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gps.cpp) `gpsWakeup`, `autodetectProtocol` |
 | Only **GGA** counts as a valid frame for the lock. **RMC** with status `A` triggers `rtcAdjust()` | Always GGA first, then RMC | [`gps_nmea.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gps_nmea.cpp) |
 | NMEA has a **2-digit year**; EdgeTX adds 2000 | An ESP32 that hasn't synced reads 1970, which would become **2070**. We send status `V` until NTP has synced and the year is 2024–2099 | `gps_nmea.cpp`, `rtc.cpp` |
-| A Lua script can feed a *Date* sensor with `setTelemetryValue(..., UNIT_DATETIME)`, and that sensor calls `rtcAdjust()` too | The LUA-only route, on stock firmware | [`api_general.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/lua/api_general.cpp) lines 2071–2105, [`telemetry_sensors.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/telemetry_sensors.cpp) lines 139–158 |
+| A Lua script can feed a *Date* sensor with `setTelemetryValue(..., UNIT_DATETIME)`, and that sensor calls `rtcAdjust()` too | The LUA-only route, on stock firmware | [`api_general.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/lua/api_general.cpp) lines 2071–2109, [`telemetry_sensors.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/telemetry_sensors.cpp) lines 139–158 |
 | Monochrome radios read an AUX port through a **32-byte** buffer, colour radios 512 | Short replies for monochrome radios ([lua-link.md](docs/lua-link.md)) | [`aux_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/aux_ports.cpp) lines 32–37 |
 | `rtcAdjust()` does nothing in the **first ~60 s** after the radio boots, then checks at most **once per 60 s**, and only corrects errors **> 20 s** | The clock is right (to within 20 s) about 1–2 minutes after power-on | [`rtc.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/rtc.cpp) `rtcAdjust` |
 | It skips the minutes **00:00 and 23:59** (UTC) but still uses up its 60 s window | We send `V` during those two minutes | `rtc.cpp` |
@@ -163,9 +165,10 @@ All at tag v2.12.6:
   up to about 1 s behind. That is irrelevant next to the 20 s threshold.
 - Time zone and DST are the radio's settings, not ours.
 - With the defaults Wi-Fi may be active during the first **~3 minutes** after the ESP32 powers up (two attempts; the
-  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~8 s for a
+  window opens ~3 s after power-up, then the hard limit `TSYNC_WIFI_WINDOW_S` = 150 s, plus up to ~10 s for a
   blocking scan to return). Wait about 3 minutes after power-on before flying, or set `TSYNC_MAX_ATTEMPTS` to 1
-  (about 1 minute worst case, ≤ ~71 s: the ~3 s start delay, a scan of up to ~8 s, at most 30 s of joins
+  (about 1 minute worst case, ≤ ~75 s: the ~3 s start delay, Wi-Fi's start (≤ 1 s), a scan of up to ~10 s (6.8–7.8 s
+  measured; the Arduino core waits 10 s at most), at most 30 s of joins
   however many networks are known, and the 30 s NTP timeout). The setup portal, which only runs when you ask for
   it, is separate.
 - At most **5 networks** in the portal (a full list refuses new ones), and up to 3 of the known networks in range get
@@ -215,7 +218,7 @@ All at tag v2.12.6:
 | Update: "too old to update from the radio" | The ESP32 runs firmware from before link updates: flash it over USB once (`update-<env>.bin` at 0xe000 keeps its settings) |
 | Update: "rolled back" | The new firmware crashed or was reset before the tool confirmed it (or, seen later on the Update page, nothing used the link within 5 min of the restart, or the radio went off first): the old one runs again. Retry with the tool kept open; if it rolls back again, check that firmware on the bench (`lua_link.py update`, USB log) |
 | Update: "No answer after the restart" | Keep the tool open a little longer; otherwise power-cycle the radio: you then get the old firmware back (rollback) or, if it had been confirmed, the new one |
-| Update: ER HASH / VERIFY / FLASH | A damaged copy (copy the file again) or a flash write error; the old firmware stays in any case |
+| Update: *The firmware file is damaged*, *The ESP32's check of the new firmware failed* or *Writing the ESP32's flash failed* (link errors `ER HASH` / `VERIFY` / `FLASH`) | A damaged copy (copy the file again) or a flash write error; the old firmware stays in any case |
 | GPS never locks although the USB log shows NMEA going out | Power-cycle the radio, or set the port (SYS → Hardware) to **OFF** and back to **GPS**, which restarts EdgeTX's protocol detection. Rare: noise on the line at the wrong baud rate (e.g. the ESP32's boot log) can make EdgeTX's auto-detection settle on the u-blox binary protocol, which it keeps until the port is set again or the radio restarts (it falls back on its own only if NMEA had already locked since the radio booted). It never sets a wrong time that way, it just gets none |
 | CRSF bay route: the *Date* sensor stops updating | Reselect the model (or restart the radio): a reply the radio received cut short can leave EdgeTX waiting for the rest of a frame ([docs/crsf-bay.md](docs/crsf-bay.md#limits-that-make-this-the-second-choice)) |
 | Board does nothing after plugging in USB with BOOT pressed | It's in the ROM bootloader (that's how flashing works). Unplug, plug in, *then* press BOOT within 3 s for the portal (and hold it 10 s only for the reset) |

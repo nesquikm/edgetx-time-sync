@@ -297,10 +297,12 @@ M.SENSOR = { id = 0x5453, subId = 0, instance = 1 }
 
 -- get_sensor = model.getSensor -> the sensor's slot or nil, and the first free slot (or nil).
 -- 2.12.6's getSensor gives type, name, id, instance (no subId) for a Custom sensor
--- (lua/api_model.cpp luaModelGetSensor); an unused slot has the name "".
+-- (lua/api_model.cpp luaModelGetSensor); an unused slot has the name "". It returns nil at
+-- MAX_TELEMETRY_SENSORS and past it, which is 60 on most colour radios and 75 on the STM32H7 ones
+-- (radio/src/dataconstants.h: TX16S MK3, TX15, PA01, ...): every slot up to that nil, as tsync.lua.
 function M.find_sensor(get_sensor)
   local free
-  for i = 0, 59 do -- MAX_TELEMETRY_SENSORS is 60 on every colour target
+  for i = 0, 99 do
     local s = get_sensor(i)
     if not s then break end
     if s.type == 0 and s.id == M.SENSOR.id and s.instance == M.SENSOR.instance and (s.subId or 0) == 0 then

@@ -100,13 +100,21 @@ bool Session::flush() {
 Result Session::data(uint32_t seq, const uint8_t* bytes, size_t n, uint32_t now) {
   flushed_ = false;
   if (!active()) return Result::NoSession;
-  lastMs_ = now;
+  // Only a well-formed chunk keeps the session alive (docs/lua-link.md
+  // §7.2): ER ARGS doesn't (until 0.2.0 it did).
   if (seq >= chunks_) return Result::Args;
-  if (seq < next_) return Result::Ok;  // a repeat: already taken
-  if (seq > next_) return Result::Gap;
+  if (seq < next_) {  // a repeat: already taken
+    lastMs_ = now;
+    return Result::Ok;
+  }
+  if (seq > next_) {
+    lastMs_ = now;
+    return Result::Gap;
+  }
   const bool last = seq == chunks_ - 1;
   const size_t want = last ? size_ - kChunk * seq : kChunk;
   if (n != want || bytes == nullptr) return Result::Args;
+  lastMs_ = now;
   // The SHA covers every byte but the appended digest (the last kHashLen).
   const uint32_t hashEnd = size_ - static_cast<uint32_t>(image::kHashLen);
   size_t done = 0;

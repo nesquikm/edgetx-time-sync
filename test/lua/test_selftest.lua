@@ -1211,9 +1211,9 @@ do -- customFn: the Global Function that runs tsync
 end
 
 do -- the Date sensor in the model (model.getSensor, 2.12.6 fields)
-  local function getter(list)
+  local function getter(list, max)
     return function(i)
-      if i >= 60 then return nil end
+      if i >= (max or 60) then return nil end
       return list[i + 1] or { type = 0, name = "", id = 0, instance = 0, unit = 0, prec = 0 }
     end
   end
@@ -1232,6 +1232,19 @@ do -- the Date sensor in the model (model.getSensor, 2.12.6 fields)
   for i = 1, 60 do full[i] = { type = 0, name = "S" .. i, id = i, instance = 0 } end
   slot, free = ST.find_sensor(getter(full))
   check(slot == nil and free == nil, "sensor: full, no free slot")
+  -- STM32H7 colour radios (TX16S MK3 ...) have 75 slots: a sensor in slots 60-74 counts, and so does a free one
+  local h7 = {}
+  for i = 1, 70 do h7[i] = { type = 0, name = "S" .. i, id = i, instance = 0 } end
+  h7[71] = { type = 0, name = "Date", id = 0x5453, instance = 1 }
+  slot = ST.find_sensor(getter(h7, 75))
+  eq(slot, 70, "sensor: slot 70 on a 75-slot radio")
+  h7[71] = nil
+  for i = 61, 65 do h7[i] = { type = 0, name = "S" .. i, id = i, instance = 0 } end
+  slot, free = ST.find_sensor(getter({ table.unpack(h7, 1, 65) }, 75))
+  check(slot == nil and free == 65, "sensor: none, first free 65 on a 75-slot radio")
+  local asked = 0
+  slot = ST.find_sensor(function(i) asked = asked + 1 return getter(full, 75)(i) end)
+  check(slot == nil and asked == 76, "sensor: asks up to the first nil (75 slots)")
   check(ST.SENSOR.id == 0x5453 and ST.SENSOR.subId == 0 and ST.SENSOR.instance == 1, "sensor: tsync's")
   check(has(C.read_file(C.root .. "/radio/SCRIPTS/FUNCTIONS/tsync.lua"), "local ID, INST = 0x5453, 1"),
     "sensor: the same id and instance as tsync.lua")

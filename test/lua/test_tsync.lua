@@ -561,6 +561,32 @@ do -- the first reply after the ESP32's pin switch: LF, LF, reply; NMEA noise be
   R.step(2)
   check_push(R, 1, 1765000000, "noise glued to the reply")
   eq(#E.log, 1, "noise glued to the reply: no retry needed")
+  -- more than 40 bytes without a line end are noise and dropped (the buffer stays small): a reply whose
+  -- start was read with them is lost, and the one retry gets it
+  R = radio({ t0 = 6100 })
+  local reqs, rest = 0, nil
+  R.on_write = function(line)
+    local fr = L.parse(line, "request")
+    reqs = reqs + 1
+    local rep = L.encode_frame(fr.id, { "OK", "1765000000", "0" })
+    if reqs == 1 then
+      R.deliver(string.rep("x", 30) .. string.sub(rep, 1, 12)) -- 42 bytes, no LF
+      rest = string.sub(rep, 13)
+    else
+      R.deliver(rep)
+    end
+  end
+  R.step(1) -- the request
+  R.step(1) -- reads the 42 bytes: dropped
+  R.deliver(rest)
+  R.step(1)
+  eq(#R.pushes, 0, "noise over 40 bytes: the cut reply isn't pushed")
+  for _ = 1, 400 do
+    R.step(1)
+    if #R.pushes > 0 then break end
+  end
+  eq(reqs, 2, "noise over 40 bytes: one retry")
+  check_push(R, 1, 1765000000, "noise over 40 bytes: the retry's reply")
   count("noise")
 end
 

@@ -111,22 +111,24 @@ struct TimeNow {
 
 // Tells linkPoll() when it was stalled: begin() at the start of every poll
 // returns how long it was since the end of the previous poll if that is
-// more than kStallMs (0 otherwise, and at the first poll); end() marks the
-// end of a poll. Wrap-safe (millis()).
+// more than kStallMs (0 otherwise); end() marks the end of a poll. The first
+// poll counts from bootMs, when the board started (the firmware's millis()
+// is 0 then): setup() is a stall too (3+ s at power-up, ~0.6 s after a
+// software restart), and the link's UART has been receiving since its start
+// (docs/lua-link.md §5, "After a restart"). Until 0.2.0 the first poll was
+// never a stall, so copies queued during the boot each got a reply.
+// Wrap-safe (millis()).
 class StallWatch {
  public:
+  explicit StallWatch(uint32_t bootMs = 0) : lastMs_(bootMs) {}
   uint32_t begin(uint32_t now) const {
     const uint32_t gap = now - lastMs_;
-    return seen_ && gap > kStallMs ? gap : 0;
+    return gap > kStallMs ? gap : 0;
   }
-  void end(uint32_t now) {
-    lastMs_ = now;
-    seen_ = true;
-  }
+  void end(uint32_t now) { lastMs_ = now; }
 
  private:
-  uint32_t lastMs_ = 0;
-  bool seen_ = false;
+  uint32_t lastMs_;
 };
 
 struct ScanResult {
@@ -216,6 +218,13 @@ class Handler {
   // (same id and CRC: a client's re-sends while it got no answer) gets no
   // reply: the first copy's reply answers them all.
   void resumed(uint32_t gapMs, size_t queued);
+  // The reply to the line just handled waits (the link pin's hand-over,
+  // link_pin.h HeldOutput) and nothing is read until it is out. If that line
+  // was a request, its copies that queue up meanwhile (a client's re-sends)
+  // get no reply of their own: the next resumed() takes it as the request
+  // answered just before its backlog. Forgotten at the next byte read
+  // outside a backlog.
+  void replyHeld() { dupCarry_ = lastLine_ == LineKind::Request; }
   // The pin went back to NMEA (link_pin.h, the hold time ran out): the next
   // client may want whole replies. Back to the power-up state: window 0,
   // nothing pending.
@@ -355,6 +364,11 @@ class Handler {
   bool dupValid_;
   uint16_t dupId_;
   uint16_t dupCrc_;
+  // The last well-formed request (its id and CRC), and replyHeld() was
+  // called for it: the next resumed() starts its backlog with it.
+  uint16_t lastReqId_;
+  uint16_t lastReqCrc_;
+  bool dupCarry_;
   // The last line was a TIME request answered OK: its id (refreshTime()).
   bool timeOk_;
   uint16_t timeId_;

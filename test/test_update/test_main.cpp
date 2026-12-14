@@ -565,6 +565,22 @@ static void test_idle_timeout() {
   TEST_ASSERT_EQUAL_INT(0, r.flash.activates);
 }
 
+// A UDATA answered ER ARGS (seq >= count, a wrong length) doesn't restart
+// the 15 s clock: only a well-formed chunk does (§7.2; until 0.2.0 any did).
+static void test_bad_udata_does_not_keep_alive() {
+  Rig r;
+  const Bytes img = makeImage(5000);
+  const uint32_t n = Session::chunkCount(5000);
+  TEST_ASSERT_TRUE(r.s.begin(5000, tailOf(img), 1000) == Result::Ok);
+  uint32_t t = 1000 + kIdleMs - 1;
+  TEST_ASSERT_TRUE(r.s.data(n, img.data(), kChunk, t) == Result::Args);  // seq past the end
+  const uint8_t shortChunk[3] = {1, 2, 3};
+  TEST_ASSERT_TRUE(r.s.data(0, shortChunk, sizeof shortChunk, t) == Result::Args);  // wrong length
+  r.s.tick(1000 + kIdleMs);
+  TEST_ASSERT_FALSE(r.s.active());
+  TEST_ASSERT_EQUAL_INT(1, r.flash.aborts);
+}
+
 // A new begin() discards the running session (the slot is dropped first)
 // and starts at chunk 0.
 static void test_begin_restarts() {
@@ -661,6 +677,7 @@ int main(int, char**) {
   RUN_TEST(test_abort_everywhere);
   RUN_TEST(test_power_loss_never_activates);
   RUN_TEST(test_idle_timeout);
+  RUN_TEST(test_bad_udata_does_not_keep_alive);
   RUN_TEST(test_begin_restarts);
   RUN_TEST(test_sector_chunks);
   return UNITY_END();

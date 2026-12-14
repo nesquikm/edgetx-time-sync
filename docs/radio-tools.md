@@ -121,8 +121,8 @@ widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet ru
 
 It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out: `ENABLE_LUA_POPUP_INPUT` is
 never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone [setup portal](wifi-setup.md). It has
-no firmware update either: an update is a 1.2 MB transfer of 192-byte chunks with hex encoding, a lot of code for a
-radio whose Lua heap is tens of KB. On a monochrome radio, update the ESP32 over USB
+no firmware update either: an update is a ~935 KB transfer in 156-byte base64 chunks with a sender that paces itself
+by the radio's FIFO and recovers from gaps (`update.lua`), a lot of code for a radio whose Lua heap is tens of KB. On a monochrome radio, update the ESP32 over USB
 ([firmware.md](firmware.md#download-a-release)), unplugged from the radio first.
 
 **Memory.** A monochrome radio compiles each `.lua` itself into a small Lua heap, so the tool is a core (`mono.lua`:

@@ -263,8 +263,9 @@ static_assert(TSYNC_NTP_TIMEOUT_S >= 10 && TSYNC_NTP_TIMEOUT_S <= 120, "TSYNC_NT
 // Hard limit: Wi-Fi is forced off this many seconds after a sync window opens
 // (start-up, ~3 s after power-up; or a periodic re-sync), whatever it is
 // doing. With the defaults the ESP32 is radio-silent no later than ~3
-// minutes after it powers up (3 s + 150 s, plus up to ~4 s if a blocking
-// scan is still running at the deadline: 13 channels x 300 ms). The setup
+// minutes after it powers up (3 s + 150 s, plus up to ~10 s if a blocking
+// scan is still running at the deadline: 6.8-7.8 s measured on the bench,
+// and the Arduino core waits 10 s for it at most). The setup
 // portal, which only opens on request, is separate (TSYNC_PORTAL_TIMEOUT_S).
 #ifndef TSYNC_WIFI_WINDOW_S
 #define TSYNC_WIFI_WINDOW_S 150

@@ -46,8 +46,21 @@ need this firmware.
   it starts Wi-Fi (2 s at most), with Wi-Fi off, so the confirmation's flash write never meets a join; the tool's
   first `HELLO` after the restart goes 0.2 s after `UAPPLY`'s `OK`. The USB log line says whether Wi-Fi was off.
 - **Link robustness:** a reply whose pin hand-over is slow is held, not dropped; a backlog of identical requests
-  queued during a silence (a sync attempt's scan, ~7 s) gets one reply; link scans may take up to 12 s (the Arduino
-  core's 6 s limit reported every scan on the bench as failed).
+  queued during a silence (a sync attempt's scan, ~7 s; the boot, 3+ s at power-up) gets one reply, and copies of a
+  held reply's request get none of their own; link scans may take up to 12 s (the Arduino core's 6 s limit reported
+  every scan on the bench as failed).
+- **Faster after a software restart:** after `UAPPLY`, a rollback or the portal's end the ESP32 skips the 3 s
+  BOOT-button window (nobody can time a press to those), so the first link reply after an update comes ~3 s sooner.
+  Power-up, the RESET button and crashes still wait for it.
+- **A list change after a give-up syncs at once:** adding or changing a network once the ESP32 has given up for this
+  power-up (`GAVEUP`) opens a new sync window, as it already did for the first network added to an empty list.
+- **Trial boot backstops:** a new firmware whose `loop()` hangs without crashing is still rolled back (a timer
+  restarts the ESP32 30 s after the 5-minute deadline). On a board where the IDF sees nothing to roll back to (its
+  otadata was erased and only `firmware.bin` flashed), the unconfirmed firmware now restarts at the deadline, so the
+  bootloader falls back to the previous image in `ota_0`; v0.1.0 confirmed it, and a firmware with a dead link stayed.
+- A `UDATA` answered `ER ARGS` no longer keeps an update session alive (only a well-formed chunk does, as
+  [lua-link.md](docs/lua-link.md) §7.2 says). The NTP lookups start even while the UDP socket can't be opened yet,
+  and a late DNS answer from an earlier lookup can no longer overwrite a newer one.
 - **DIAG wording:** a join whose handshake timed out (Wi-Fi driver reasons 15 and 204) now reads "didn't finish the
   login in time: weak signal, or a wrong password?" in the tool and "handshake timed out" in the USB log; only a
   refused handshake (14, 23, 202) says "wrong password?" (before, all five did).
@@ -70,7 +83,18 @@ need this firmware.
   re-sends into a silence is not one of its 3 tries; a reply that arrives damaged three times says *Garbled reply*,
   not *No answer*.
 - *Test* and *What to check* cover the LUA-only route (the Global Function, the *Date* sensor, *Adjust RTC*) and say
-  when the firmware is too old for it.
+  when the firmware is too old for it. They look for the *Date* sensor in every slot the radio has (75 on STM32H7
+  radios such as the TX16S MK3, 60 on the other colour radios), not just the first 60.
+
+### Documentation
+
+- The Quick start says how to open the setup portal (it never opens by itself: BOOT within 3 s of plugging in USB,
+  or the tool's *Open setup portal*).
+- The optional power Schottky in the 5V wire "for plugging USB in while wired" is gone from the parts list and the
+  install guides: it doesn't stop the ESP32's TX driving an unpowered radio. The rule is simply never USB while wired.
+- The TX16S MK3 needs AUX1's *Port power* switched ON once (it is off on a fresh radio setup); 12 EdgeTX targets
+  compile GPS mode, 11 of them with a free GPS port (the X12S's goes to its built-in GPS); the Wi-Fi-on worst case
+  with one attempt is ~75 s (a scan can take up to 10 s).
 
 ### Tools and tests
 

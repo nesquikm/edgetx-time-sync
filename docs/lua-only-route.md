@@ -1,6 +1,6 @@
 # The LUA-only route
 
-For radios that have an AUX port but **no GPS mode**: the monochrome radios with an AUX port, and the colour GX10,
+For radios that have an AUX port but **no free GPS port**: the monochrome radios with an AUX port, and the colour GX10,
 T15 H7, V12 and X12S (through AUX1). Still ❓ on the MT12 (one signal pin) and the V15 (its EXT port carries only
 the radio's TX). Which radios: [radios.md](radios.md). It also works on the radios that do
 have GPS mode, but there the [GPS port route](../README.md#the-routes) is simpler.
@@ -23,7 +23,7 @@ It hands the answer to EdgeTX as the value of a *Date* telemetry sensor. When
 *Adjust RTC* is on, EdgeTX sets its clock from that sensor, exactly as it does from a GPS or a CRSF module.
 
 The path in EdgeTX 2.12.6 (✅ source, `radio/src/`):
-- `setTelemetryValue()` from Lua keeps the unit it is given, up to `UNIT_TEXT` (`lua/api_general.cpp:2071-2105`);
+- `setTelemetryValue()` from Lua keeps the unit it is given, up to `UNIT_TEXT` (`lua/api_general.cpp:2071-2109`);
   `UNIT_DATETIME` is below it (`dataconstants.h:339`);
 - a `UNIT_DATETIME` value calls `rtcAdjust()` when the radio has a real-time clock and *Adjust RTC* is on
   (`telemetry/telemetry_sensors.cpp:139-158`);

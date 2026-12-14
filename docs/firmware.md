@@ -50,8 +50,9 @@ run into an open connector).
 
 ```sh
 git clone https://github.com/nesquikm/edgetx-time-sync && cd edgetx-time-sync
-pip install "platformio==6.2.0"  # the version CI uses; or the VS Code PlatformIO extension
-pio test -e native                # unit tests, run on your computer
+pipx install platformio==6.2.0    # the version CI uses (or in a venv: python3 -m venv .venv && .venv/bin/pip install
+                                  # platformio==6.2.0); or the VS Code PlatformIO extension
+pio test -e native                # unit tests, run on your computer (needs clang or gcc with ASan/UBSan; not MSVC)
 pio run -e xiao_esp32c3 -t upload        # Seeed XIAO ESP32C3
 pio run -e supermini_esp32c3 -t upload   # ESP32-C3 SuperMini
 pio device monitor                # USB log at 115200: Wi-Fi, NTP, the UTC time
@@ -92,7 +93,9 @@ local build time. The release procedure, and how to recover from a failed releas
 
 ## Options
 
-All in [`src/config.h`](../src/config.h), overridable with `-D` flags in `platformio.ini`:
+The main ones; all of them are in [`src/config.h`](../src/config.h) (also the NMEA and link baud rates, the NMEA task's
+priority, the CRSF settings, the portal's SSID and the BOOT-button window), overridable with `-D` flags in
+`platformio.ini`:
 
 | Option | Default | Meaning |
 |---|---|---|

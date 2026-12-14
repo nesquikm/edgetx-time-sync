@@ -212,6 +212,29 @@ static void test_schedule() {
   TEST_ASSERT_EQUAL_UINT8(0, d.s.answeredBy());
 }
 
+// After a loop stall frees several addresses at once, the least recently
+// asked server goes first, then the next (ntp_client.cpp poll()). Asked
+// 0 (s0), 1333 (s1), 2000 (s0), 2666 (s2); nothing polled from 3000 until
+// 12500: s1, s0, s2, 0.666 s apart (neither the server order nor the most
+// recent first).
+static void test_least_recently_asked_first() {
+  Driver d;
+  d.s.start(0);
+  d.run(0);
+  d.resolveAll(0);
+  for (uint32_t t = 0; t <= 3000; ++t) d.run(t);
+  TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[1]);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[2]);
+  for (uint32_t t = 12500; t < 14400; ++t) d.run(t);
+  TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[1]);
+  TEST_ASSERT_EQUAL_UINT32(12500, d.sends[1][1]);
+  TEST_ASSERT_EQUAL_UINT8(3, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT32(12500 + 666, d.sends[0][2]);
+  TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[2]);
+  TEST_ASSERT_EQUAL_UINT32(12500 + 2 * 666, d.sends[2][1]);
+}
+
 // The first reply that checks out ends the attempt; it names the server and
 // sets the time corrected for the round trip.
 static void test_first_good_reply_wins() {
@@ -834,6 +857,7 @@ int main(int, char**) {
   RUN_TEST(test_time_at_receive);
   RUN_TEST(test_split);
   RUN_TEST(test_schedule);
+  RUN_TEST(test_least_recently_asked_first);
   RUN_TEST(test_first_good_reply_wins);
   RUN_TEST(test_late_answer_to_an_earlier_request);
   RUN_TEST(test_round_trip_limit);
