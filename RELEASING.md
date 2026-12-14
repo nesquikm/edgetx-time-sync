@@ -65,7 +65,7 @@ checks the set the same way, but refuses its own images because of the local pat
 
   If the cause was outside the repo (a runner or network failure), *Re-run all jobs* is enough.
 - **The release job failed**: `gh release create` makes a draft, uploads the files, then publishes it, so a failed
-  upload leaves a draft or a pre-release with only some of the files. Re-running stops at "a release for vX.Y.Z
+  upload leaves a draft or a release with only some of the files. Re-running stops at "a release for vX.Y.Z
   exists already" until it's gone. Delete it (keep the tag), then *Re-run failed jobs*:
 
   ```sh

@@ -1,6 +1,6 @@
 # Installing it in a RadioMaster TX16S MK3
 
-This is the worked example: the radio this project was designed on. Other radios: [radios.md](radios.md). The
+This is the worked example: the radio this project was designed on, and the first it was tested in. Other radios: [radios.md](radios.md). The
 general steps (bench test, measuring, soldering) are in [install.md](install.md); this page fills in the MK3's
 details. The sourced electrical facts are in [electrical.md §3](electrical.md#3-tx16s-mk3-specifics).
 
@@ -47,15 +47,15 @@ Two alternatives: [two connectors](#alternative-two-connectors) (GPS and the too
 
 ## The headers
 
-The MK3 has two internal JST-GH headers on the mainboard, reported near the SD-card slot. The silkscreen next to them,
-as reported on one board revision (V1.4.4), reads:
+The MK3 has two internal JST-GH headers on the mainboard, right of the SD-card slot ([photo](#step-by-step)). The silkscreen next to them, on board revision V1.4.4, reads:
 
 | Header | EdgeTX port | Silkscreen, in order | Pins (EdgeTX source ✅) |
 |---|---|---|---|
 | `UART5`, 4 pins | AUX1 | **GND, 5V, RX, TX** | TX PB6, RX PB5, 5 V switch PB7 |
 | `USART3`, 5 pins | AUX2 | **5V, RX, TX, GND, CS** (top to bottom) | TX PB10, RX PB11, 5 V switch PC13 |
 
-Other revisions may differ. **Confirm every pin with a meter:** beep each pad to its socket pin (battery out), and
+UART5's order is ✅ confirmed (TX16S MK3, board V1.4.4, 2026-12-14): the install wired to it works, in GPS and in
+LUA mode. USART3's order is still 🟡 one report. Other revisions may differ. **Confirm every pin with a meter:** beep each pad to its socket pin (battery out), and
 find 5V with the port's *Port power* ON ([procedure](electrical.md#2-measure-before-you-plug-in)). RX and TX are
 the radio's: the ESP32's TX goes to the header's RX.
 
@@ -65,7 +65,7 @@ the radio's: the ESP32's TX goes to the header's RX.
 
 ```
  TX16S MK3 UART5 header (AUX1)              ESP32-C3 (XIAO or SuperMini)
- 4-pin JST-GH; silkscreen order on a reported board: MEASURE YOURS
+ 4-pin JST-GH; silkscreen order on a V1.4.4 board: MEASURE YOURS
 
    GND  ──────────────────────────────────  GND
    5V   ──────────────────────────────────  5V

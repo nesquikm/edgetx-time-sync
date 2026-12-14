@@ -116,13 +116,16 @@ port serves the GPS route and, switched to LUA for a while, the radio's tool ([R
 
 ### TX16S MK3
 
-The worked example of this project: [install-tx16s-mk3.md](install-tx16s-mk3.md).
+The worked example of this project: [install-tx16s-mk3.md](install-tx16s-mk3.md). ✅ Tested (2026-12-14, EdgeTX
+2.12.6): a XIAO ESP32-C3 on one connector on UART5; EdgeTX set its clock from it in GPS mode, and the radio tool
+works in LUA mode. The LUA-only route, two connectors and the bay are untested.
 
 - **Ports:** two internal JST-GH headers on the mainboard ([EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586),
-  an EdgeTX developer 🟡). AUX1 = UART5 (TX PB6, RX PB5, power PB7); AUX2 = USART3 (TX PB10, RX PB11, power PC13)
+  an EdgeTX developer 🟡; ✅ seen on a V1.4.4 board, right of the SD-card slot). AUX1 = UART5 (TX PB6, RX PB5, power PB7); AUX2 = USART3 (TX PB10, RX PB11, power PC13)
   (`targets/tx16smk3/hal.h:555-580` ✅). No external serial port (MK3 manual 1.8 drawing,
   [PDF](https://cdn.shopify.com/s/files/1/0701/8066/7584/files/TX16SMK3_manual_1.8.pdf?v=1789608956) 🟡).
-- **Power:** 5 V on both headers, each switched by its *Port power* setting (✅ firmware; 🟡 the pin itself).
+- **Power:** 5 V on both headers, each switched by its *Port power* setting (✅ firmware; ✅ AUX1's pin powers the ESP32 with it ON; 🟡 that the
+  pins switch off with it, and AUX2's pin).
 - **Caveat:** a Bluetooth build removes AUX2 (`targets/tx16smk3/CMakeLists.txt:37-41` ✅), and so does the new
   `KCX_BTAUDIO` option on main (main `targets/tx16smk3/CMakeLists.txt:38-44`). Use AUX1 for a one-connector
   install.

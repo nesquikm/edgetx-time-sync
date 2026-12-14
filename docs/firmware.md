@@ -29,7 +29,10 @@ Over USB:
   password.** It is one image from 0x0 to the end of the app, and its gap after the partition table covers the
   settings area (NVS, 0x9000–0xDFFF) with blank flash: the portal's saved networks, the portal password and the
   Wi-Fi driver's stored credentials are gone. The next portal is an open first setup again (set a new portal
-  password); add your networks again (a release image has no `secrets.h` networks).
+  password); add your networks again (a release image has no `secrets.h` networks). ✅ A release's
+  `merged-xiao_esp32c3.bin` on a new XIAO (2026-12-14): it boots with no networks, BOOT opens the portal, and after
+  a network is saved it syncs. 🟡 That it erases networks saved before, and that the update image keeps them, is
+  checked offline only (`test/python/test_merge_bin.py`).
 - **Update over USB, keeping settings: `update-<env>.bin` at 0xe000.** It holds the boot selection (`boot_app0`, at
   0xe000) and the app (at 0x10000) and starts after the settings area, so the saved networks and the portal password
   stay. It resets the boot selection, so the new firmware boots even after updates over the Lua link have moved the

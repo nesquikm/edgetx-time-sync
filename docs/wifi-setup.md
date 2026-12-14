@@ -13,7 +13,8 @@ your network and enter its password. The portal keeps **up to 5 networks** in th
 closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as after any power-up (the restart
 doesn't count towards the three quick power-ups).
 
-**First setup sets the portal's password** (🟡 untested on hardware). The very first time (and after a
+**First setup sets the portal's password** (✅ on a XIAO ESP32-C3 from an iPhone and an iPad, 2026-12-14; 🟡 Android
+not tried). The very first time (and after a
 [reset](#forgot-the-portal-password)) the access point is **open**, and the Wi-Fi form has two extra fields: a
 password for the access point itself, 8–63 printable ASCII characters, typed twice. Saving a network there requires
 it. From then on the access point always asks for that password (WPA2); it is never open again. Images from the

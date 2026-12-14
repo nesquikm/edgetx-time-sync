@@ -24,7 +24,10 @@ stays in LUA mode. Only one port can be in LUA mode.
 
 ## The colour tool
 
-For colour radios with EdgeTX 2.12.6 or later (it uses the LVGL tool API).
+For colour radios with EdgeTX 2.12.6 or later (it uses the LVGL tool API). ✅ Run on a radio (TX16S MK3, EdgeTX
+2.12.6, 2026-12-14), installed from a release's Lua zip: it connects, and its Test page reads the radio's time zone
+and compares the clocks. 🟡 Not tried there yet: *Set the clock now*, the marks on *What to check*, and the
+firmware update.
 
 It fits every colour screen size (800×480, 480×272, 480×320, 320×480 and 320×240: the Lua tests build every page at
 each size and check that nothing overflows, ✅ simulated), and it reads from the radio's saved settings which port is

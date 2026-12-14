@@ -129,7 +129,8 @@ NMEA on one, the Lua link on the other.
 With the port in **LUA** mode, the **TimeSync** tool (*SYS → Apps*; *Tools* in EdgeTX 3.x and on monochrome radios)
 shows the sync status and the network in use, runs a sync test that compares the radio's clock with the ESP32's,
 syncs now, edits the saved networks, opens the setup portal, and installs a new ESP32 firmware from the SD card. The
-colour tool fits every colour screen (all five sizes are tested in simulation). On the LUA-only route it checks that
+colour tool fits every colour screen (all five sizes are tested in simulation; ✅ on a radio: the 800×480 TX16S MK3,
+2026-12-14). On the LUA-only route it checks that
 route's settings and can set the radio's clock on the spot. A smaller monochrome tool (128×64 and 212×64) shows the
 status, compares the clocks, syncs now, reorders or forgets networks, opens the portal and checks the LUA-only setup;
 it has no text entry and no firmware update (🟡 simulated only). One zip, one folder: the tool picks the colour or the

@@ -1,13 +1,13 @@
 # Electrical design
 
 This page explains why the wiring is what it is. Section 1 holds for every radio. Section 2 is the measuring
-procedure. Section 3 holds the detailed, sourced facts for the TX16S MK3, the radio this project was designed on.
+procedure. Section 3 holds the detailed, sourced facts for the TX16S MK3, the radio this project was designed on and first tested in.
 Other radios: [radios.md](radios.md).
 
 Every claim is labelled:
 
 - ✅ **verified**: checked against a primary source (datasheet, schematic, EdgeTX source at tag `v2.12.6`), which is
-  linked.
+  linked. Or tested in a radio: then the radio and the date are named, e.g. (TX16S MK3, 2026-12-14).
 - 🟡 **inferred**: follows from the sources, or was seen in a photo or a forum post, but has not been measured on a
   radio.
 - ❓ **unknown**: no source found. **Measure it yourself.**
@@ -17,8 +17,9 @@ STM32H750 table numbers refer to datasheet DS12556 **Rev 8** (January 2026), sec
 and 49); the values cited here are identical in both. Table 7 (pin definitions) is common to both. The H750 is the
 MCU of the TX16S MK3; other radios use other STM32 parts, whose figures we have not re-read (🟡 same CMOS class).
 
-> ⚠️ **Nothing in this project has been tested on a radio yet.** Before anything plugs into the radio, check every
-> pin with a multimeter, using [the procedure below](#2-measure-before-you-plug-in).
+> ⚠️ **Tested in one radio so far** (a TX16S MK3, one connector on UART5, GPS mode, 2026-12-14). Your radio or board
+> revision may differ. Before anything plugs into the radio, check every pin with a multimeter, using
+> [the procedure below](#2-measure-before-you-plug-in).
 
 ---
 
@@ -140,7 +141,7 @@ regulate it down (§1.5). What the radio's connector offers decides how you powe
 
 | The connector offers | Radios (see [radios.md](radios.md)) | Power the ESP32 from | Diode (§1.3) |
 |---|---|---|---|
-| **5 V, switched by *Port power*** | TX16S MK3, TX16S MK1/MK2, TX15, V15 (EXT port) (🟡 silkscreen or reports). The firmware also has a *Port power* switch on GX15, H17, F16, V16, GX10 and T15 H7, but what their connector carries is ❓: measure | the connector's 5V pin; keep its *Port power* ON | only if that 5 V can be off while the radio is on |
+| **5 V, switched by *Port power*** | TX16S MK3 (✅ UART5's 5V pin runs a XIAO with *Port power* ON, 2026-12-14; that OFF switches it off: 🟡 measure), TX16S MK1/MK2, TX15, V15 (EXT port) (🟡 silkscreen or reports). The firmware also has a *Port power* switch on GX15, H17, F16, V16, GX10 and T15 H7, but what their connector carries is ❓: measure | the connector's 5V pin; keep its *Port power* ON | only if that 5 V can be off while the radio is on |
 | **5 V, not switchable** (on whenever the radio is on) | Boxer "BLE" header, MT12 "+" (🟡 both) | the connector's 5V pin; check that it is **off with the radio off**, or the ESP32 keeps running and drains the battery | optional |
 | **3.3 V only** | Jumper T16 and T18 AUX1 pads, T15 (F429) header, FrSky X10 P2, maybe Zorro | a **separate supply** (below). Do not run Wi-Fi from the radio's MCU rail: its current budget is unknown | optional if that supply is off whenever the radio is off |
 | **no power pin** | HelloRadioSky V12 | a separate supply | as above |
@@ -443,16 +444,16 @@ The detailed, sourced facts for the TX16S MK3. The install itself: [install-tx16
 
 | Fact | Status | Source |
 |---|---|---|
-| AUX1 is `UART5`: TX = PB6, RX = PB5. Its power switch is GPIO PB7, driven by the port's *Port power* setting (that it switches the header's 5V pin: 🟡 measure) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) lines 555–566 (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
+| AUX1 is `UART5`: TX = PB6, RX = PB5. Its power switch is GPIO PB7, driven by the port's *Port power* setting (with it ON the header's 5V pin powers the ESP32: ✅ TX16S MK3, 2026-12-14; that OFF switches it off: 🟡 measure) | ✅ | [`targets/tx16smk3/hal.h`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/hal.h) lines 555–566 (`AUX_SERIAL_*`, `AUX_SERIAL_PWR_GPIO`) |
 | AUX2 is `USART3`: TX = PB10, RX = PB11. Its power switch is GPIO PC13 (that it switches the header's 5V pin: 🟡 measure). It exists because `BLUETOOTH` is off by default, and the release builds keep the default: they pass only `-DPCB=TX16SMK3` | ✅ | same file, lines 568–580; [`CMakeLists.txt`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/tx16smk3/CMakeLists.txt) lines 37–41; [`tools/build-common.sh`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/tools/build-common.sh) lines 143–144, [`build_fw.yml`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/.github/workflows/build_fw.yml) lines 106 and 139 (tag builds, no extra options) |
 | On main (3.0), the new `KCX_BTAUDIO` option also removes AUX2 | ✅ | main `targets/tx16smk3/CMakeLists.txt` lines 38–44 |
 | PC13 is also the Bluetooth module's power switch in `BLUETOOTH` builds | ✅ | `hal.h` lines 582–587 |
-| Both are on JST-GH headers on the mainboard | 🟡 an EdgeTX developer (a member of the EdgeTX GitHub organisation) says so | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
-| JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered | JST GH series |
-| 4-pin header silkscreened `UART5`: **GND, 5V, RX, TX** | 🟡 silkscreen on one reported board ([install-tx16s-mk3.md](install-tx16s-mk3.md#the-headers)); confirm with a meter | — |
+| Both are on JST-GH headers on the mainboard | ✅ both seen there, right of the SD-card slot (TX16S MK3, board V1.4.4, 2026-12-14); an EdgeTX developer (a member of the EdgeTX GitHub organisation) says so too | [EdgeTX #7090](https://github.com/EdgeTX/edgetx/issues/7090#issuecomment-3890450586): *"USART3 and UART5, both on JST GH headers on the mainboard"* |
+| JST-GH means a 1.25 mm pitch | 🟡 by the GH spec; the header on a radio has not been calipered. A JST-GH 1.25 mm 4-pin pigtail fits UART5 (✅ TX16S MK3, 2026-12-14) | JST GH series |
+| 4-pin header silkscreened `UART5`: **GND, 5V, RX, TX** | ✅ silkscreen on a V1.4.4 board, and the install wired to this order works (TX16S MK3, 2026-12-14; [install-tx16s-mk3.md](install-tx16s-mk3.md#the-headers)). Other revisions may differ: confirm with a meter | — |
 | 5-pin header silkscreened `USART3`: **5V, RX, TX, GND, CS**, top to bottom | 🟡 silkscreen on one reported board; confirm with a meter. [PR #7056](https://github.com/EdgeTX/edgetx/pull/7056) lists the signals as GND, 5V, RX, TX, CS: a signal list, not the physical order | PR #7056 |
 | CS is probably the Bluetooth module's enable line, which `BLUETOOTH` builds put on PE6; this build leaves PE6 unused | 🟡 | `hal.h` (`BT_EN_GPIO`) |
-| The header labels `RX` and `TX` are from the **radio's** point of view (`RX` = PB5 = the radio listens) | 🟡 the usual convention, matching the firmware names | — |
+| The header labels `RX` and `TX` are from the **radio's** point of view (`RX` = PB5 = the radio listens) | ✅ on UART5: the ESP32's TX on the header's `RX` works, in GPS and in LUA mode (TX16S MK3, 2026-12-14). 🟡 on USART3: the usual convention, matching the firmware names | — |
 | Current available from the header's 5 V | ❓ **not published anywhere we could find** | — |
 | In `BLUETOOTH` builds the AUX2/BT connector had **no 5 V** (a module "has to be powered externally") | ✅ fixed by [PR #7855](https://github.com/EdgeTX/edgetx/pull/7855) (in 2.12.5 and later) | [EdgeTX #7854](https://github.com/EdgeTX/edgetx/issues/7854) |
 | The AUX1 power toggle works | 🟡 one user's report | [EdgeTX #7854](https://github.com/EdgeTX/edgetx/issues/7854) |
@@ -479,13 +480,15 @@ The detailed, sourced facts for the TX16S MK3. The install itself: [install-tx16
 In the colour UI that is the **Port power** toggle next to the port's mode (shown only for ports that have a power
 pin: [`hw_serial.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/colorlcd/radio/hw_serial.cpp)).
 It is off on a fresh EdgeTX setup. A user reports the AUX1 power toggle works
-([#7854](https://github.com/EdgeTX/edgetx/issues/7854)). 🟡 That the header's 5V pin follows it has not been
+([#7854](https://github.com/EdgeTX/edgetx/issues/7854)). With it ON, UART5's 5V pin powers the ESP32 (✅ TX16S MK3,
+2026-12-14). 🟡 That the header's 5V pin follows it when switched OFF has not been
 measured by us. Check it ([§2](#2-measure-before-you-plug-in), step 2).
 
 ### 3.4 One connector on UART5: why no diode
 
 The recommended MK3 install takes everything from UART5 (AUX1): GND, 5V, and both signals, each through 1 kΩ
-([install-tx16s-mk3.md](install-tx16s-mk3.md)). It leaves the diode out under three conditions:
+([install-tx16s-mk3.md](install-tx16s-mk3.md)). ✅ It works that way, with no diode, in GPS and in LUA mode (TX16S
+MK3, 2026-12-14). It leaves the diode out under three conditions:
 - **AUX1's *Port power* stays ON.** Then the ESP32 is powered whenever the radio is on, and the radio's TX (PB6)
   never meets an unpowered ESP32 (§1.3).
 - **Open the setup portal with the radio tool's Portal button**, not with the power-toggle trick (which switches

@@ -93,7 +93,8 @@ signal, never cut in the middle of a byte.
   it on a radio: open the monochrome tool within ~3 s of powering the ESP32 (not yet done).
 - Tested in `test/test_link_pin` (a timed model of both ESP32 tasks, a monochrome radio's 32-byte receive ring and
   EdgeTX's GPS auto-detection: the switch at every phase of the NMEA period, the hold time, a GPS-mode radio that
-  locks and never moves the pin, random noise). 🟡 Not yet measured on hardware.
+  locks and never moves the pin, random noise). 🟡 Not yet measured on hardware. ✅ It works on a colour radio: one
+  connector, NMEA with the port in GPS mode, then the tool on the same port in LUA mode (TX16S MK3, 2026-12-14).
 
 ## 2. Lines
 
