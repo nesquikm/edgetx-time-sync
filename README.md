@@ -9,6 +9,11 @@ and poses as a CRSF module. EdgeTX then corrects its own clock, exactly as it wo
 > orders come from silkscreens and forum reports and must be measured
 > ([procedure](docs/electrical.md#2-measure-before-you-plug-in)). Reports from people who try it are very welcome.
 
+<img src="docs/photos/tx16s-mk3-xiao-on-uart5.jpg" width="640" alt="A XIAO ESP32-C3 on its pigtail, plugged into the UART5 header of an open TX16S MK3">
+
+*A XIAO ESP32-C3 on a 4-wire pigtail, plugged into the UART5 header of an open TX16S MK3: the first test inside a
+radio, 2026-12-14. How to build it: [installing it in a TX16S MK3](docs/install-tx16s-mk3.md).*
+
 ## Why
 
 Radio real-time clocks drift. One TX16S MK3 owner measured **+289 ppm ≈ +25 s per day** with the radio powered off
@@ -267,7 +272,7 @@ tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.p
                   check_dns_override.sh, check_cxx11.sh, check_wm_strings.py
 .github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md), Dependabot
                   (dependabot.yml: the workflows' pinned actions)
-docs/             the pages above, and the wiring drawings (wiring-*.svg)
+docs/             the pages above, the wiring drawings (wiring-*.svg) and photos of the build (photos/)
 ```
 
 How the build makes sure WiFiManager uses `lib/DNSServer`: [firmware.md](docs/firmware.md#checking-the-dns-override);

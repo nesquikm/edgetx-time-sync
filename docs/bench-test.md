@@ -8,6 +8,11 @@ devices use 3.3 V logic: treat the Flipper's GPIO pins as 3.3 V only, inputs inc
 > ⚠️ **Never connect** the Flipper's 3.3 V or 5 V pins, nor the radio connector's 5V, to anything in these setups.
 > Signal wires and **one common GND** only. The ESP32 is powered by its own USB; the Flipper by its own USB.
 
+<img src="photos/bench-flipper.jpg" width="640" alt="A Flipper Zero in USB-UART bridge mode at 115200 baud, wired to a XIAO ESP32-C3 on its own USB">
+
+*The bench: the Flipper's USB-UART bridge on pins 13/14 (here at 115200 for the Lua link) plus GND on pin 18, and the
+XIAO behind it on its own USB. Its 3.3 V and 5 V pins stay unconnected.*
+
 One Flipper bridges **one UART at a time**: run (b) and (c) one after the other (re-wire, change the baud), or use a
 second adapter for one of them.
 

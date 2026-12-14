@@ -203,6 +203,12 @@ The firmware keeps the power demand low on purpose:
 samples/s, 2026-12-14; powered over USB with the data lines connected to a computer, which the radio doesn't do; the
 meter averages over 1 ms, so the shortest Wi-Fi transmit spikes are higher than the maxima shown):
 
+<img src="photos/bench-power-z.jpg" width="640" alt="The XIAO powered through a POWER-Z KM003C meter reading 5.06 V, 20.8 mA, 0.105 W, with a Flipper Zero as the radio's stand-in">
+
+*The setup: the XIAO's USB-C through the POWER-Z KM003C (idle here: 5.06 V, 20.8 mA, 0.105 W), the Flipper as the
+radio's stand-in on the serial pins.*
+
+
 | State | Mean | Max (1 ms) | How long |
 |---|---|---|---|
 | Idle: Wi-Fi off, NMEA every 100 ms | **19.8 mA** (0.10 W) | 23 mA | all the time after the sync |

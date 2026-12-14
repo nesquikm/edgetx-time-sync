@@ -23,6 +23,14 @@ The same cable also serves the [LUA-only route](lua-only-route.md): leave AUX1 i
 always available, but every model needs a *Date* sensor and the Global Function must run. GPS mode needs only
 *Adjust RTC*, so it stays the simpler choice.
 
+<img src="photos/xiao-harness.jpg" width="640" alt="The finished harness: JST-GH plug, twisted 4-wire pigtail, XIAO in clear heat-shrink with its FPC antenna">
+
+<img src="photos/xiao-front.jpg" width="315" alt="The XIAO's front in clear heat-shrink, the pigtail and the antenna's U.FL plug"> <img src="photos/xiao-back-wiring.jpg" width="315" alt="The XIAO's back: the four wires and a 1 kΩ resistor under the heat-shrink">
+
+*The harness as built for the first in-radio test (2026-12-14): the JST-GH plug for UART5, a twisted 4-wire
+pigtail, and the XIAO with its FPC antenna. The board is wrapped in clear heat-shrink, which also covers the BAT+/BAT−
+pads; the 1 kΩ resistors sit at the ESP32 end, under it.*
+
 Two alternatives: [two connectors](#alternative-two-connectors) (GPS and the tool at the same time), and the
 [back module bay](#alternative-the-back-module-bay) (no case opening).
 
@@ -122,6 +130,11 @@ the radio's: the ESP32's TX goes to the header's RX.
    - Then set AUX1 = **LUA** and open *SYS → Apps → TimeSync*: it shows the status within a few seconds. Set AUX1
      back to **GPS**.
    - Anything odd: *Port power* OFF and investigate before going further.
+
+   <img src="photos/tx16s-mk3-xiao-on-uart5.jpg" width="640" alt="First power-up: the XIAO on an insulating mat, plugged into UART5, case open">
+
+   *First power-up: the pigtail in UART5 (above USART3, right of the SD slot), the ESP32 on the mat beside the
+   radio, the back cover off.*
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−
      pads**: they are live (up to ~4.2 V from the on-board charger) whenever the board is powered, and a battery must
@@ -131,6 +144,11 @@ the radio's: the ESP32's TX goes to the header's RX.
    - add **strain relief**: tape the pigtail to the shell, or loop a small zip tie through an existing feature, so the
      header carries no load;
    - check that no wire crosses a gimbal's travel or gets pinched by the shell or the screw posts.
+
+   <img src="photos/tx16s-mk3-xiao-mounted.jpg" width="640" alt="The XIAO stuck in the back cover's grip pocket with foam tape, its pigtail held by a zip tie">
+
+   *Mounted: foam tape in the back cover's grip pocket, a small zip tie through the shell as strain relief, and the
+   FPC antenna stuck to the cover above it, away from the gimbals.*
 7. **Close the radio** (battery out) and check that the shell closes without force.
 8. Set the **radio settings** below. Power on, wait 2 minutes, check the clock.
 
