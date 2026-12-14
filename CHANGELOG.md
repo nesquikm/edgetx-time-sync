@@ -10,10 +10,10 @@ firmware is optional.
 
 ### Firmware
 
-- The Wi-Fi transmit power cap is checked once after each step that can change it (the radio's start, the access
+- The Wi-Fi transmit power cap is checked once after each step that can change it (Wi-Fi's start, the access
   point's start, a join) instead of every 250 ms, and the setup portal logs the driver's max TX power at start.
 - The setup portal's DNS server always releases its socket buffer when it stops, also after a start that failed.
-- The build pins the Arduino core (2.0.17) and esptool (4.5.1) exactly; the firmware is the same size as 0.2.0's.
+- The build pins the Arduino core (2.0.17) and esptool (4.5.1) exactly; the pin by itself doesn't change the build.
 
 ### Host tools
 

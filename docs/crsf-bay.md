@@ -189,7 +189,7 @@ radio.
 ```
 
 **An inline polyfuse in the VBAT lead**, right at the bay end, before the input capacitor and the buck: a resettable
-PTC fuse with a **hold current of about 0.5 A**, rated 16 V or more (it has to block the pack's 8.4 V once tripped).
+PTC fuse with a **hold current of about 0.5 A**, rated 24 V or more, like the buck (a tripped fuse sees the pack's 8.4 V plus switch-on ringing).
 The board draws well under that: even the ESP32-C3's 335 mA Wi-Fi peak (at 21 dBm; this firmware caps the power
 lower), passed on by the board's linear regulator, is 1.7 W at 5 V, about 0.3 A from a 6.6 V pack through a buck at
 85 % efficiency (🟡 estimate), and a polyfuse trips only on a current above its hold rating that lasts. Don't go much
