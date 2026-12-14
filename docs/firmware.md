@@ -153,4 +153,6 @@ of the pinned version's `wm_strings_en.h` with that line's three variants (`HTTP
 `src/main.cpp` fails to compile if WiFiManager doesn't use the copy or the copy names a version other than the
 audited one, and after a build `tools/check_wm_strings.py --firmware <env>...` fails if the copy differs from any
 WiFiManager in `.pio/libdeps` in any other line, isn't from the pinned version, or if a built image still contains
-a status line or lacks WiFiManager's menu. CI runs it for all four environments.
+a status line or lacks WiFiManager's menu. CI runs it for all four environments. After editing the copy, build from
+clean (`pio run -t clean`): PlatformIO's dependency scanner doesn't follow the `WM_STRINGS_FILE` macro, so an
+incremental build keeps the old strings and skips the version check.

@@ -292,4 +292,5 @@ and its own strings with the status line blanked: [firmware.md](docs/firmware.md
 - [tzapu/WiFiManager](https://github.com/tzapu/WiFiManager) for the setup portal.
 - Calendar algorithms after Howard Hinnant's [date algorithms](http://howardhinnant.github.io/date_algorithms.html).
 
-Not affiliated with any radio maker or EdgeTX. MIT licence: see [LICENSE](LICENSE).
+Not affiliated with any radio maker or EdgeTX. MIT licence: see [LICENSE](LICENSE). Except
+`include/tsync_wm_strings_en.h`: a copy of WiFiManager's strings, under WiFiManager's MIT licence (its notice is in the file).
