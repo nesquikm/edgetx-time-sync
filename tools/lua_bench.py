@@ -42,6 +42,7 @@ pages with an lcd mock and a 32-byte ring: test/hw/screen_mock.lua), presses but
 prints what each screen shows over time (scenarios: SCREENS below; docs/bench-test.md (f)).
 """
 import argparse
+import errno
 import fcntl
 import hashlib
 import os
@@ -138,7 +139,12 @@ def make_sd(sd, files, cfg):
 # ------------------------------------------------------------------------------------ the serial line
 def open_tty(path):
     """Raw 115200 8N1, no flow control, non-blocking (a USB-UART adapter, a Flipper bridge or a pty)."""
-    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.EBUSY:  # Linux refuses the open itself while another holder has TIOCEXCL set
+            raise SystemExit("%s is in use by another program (%s)" % (path, e))
+        raise
     try:
         # nobody else on the line meanwhile (lua_link.py, a terminal, another bench run): an advisory lock, as
         # pyserial's exclusive=True takes, and TIOCEXCL so that a later open() of the device fails
