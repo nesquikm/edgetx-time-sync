@@ -5,7 +5,7 @@ What changed between releases. Every release's files and how to install them are
 
 ## 0.2.2
 
-Changes since v0.2.1: two fixes in the setup portal, found on an iPad. The radio scripts are unchanged.
+Changes since v0.2.1: three small changes in the setup portal, found on an iPad. The radio scripts are unchanged.
 
 ### Firmware
 
@@ -14,6 +14,8 @@ Changes since v0.2.1: two fixes in the setup portal, found on an iPad. The radio
   sign-in window that iPhones and iPads open for the portal has no browser Back button, so they were dead ends there.
 - The setup portal's menu and *Configure WiFi* pages no longer end in a misleading **No AP set** (a WiFiManager status
   line about a network this firmware never keeps in the Wi-Fi driver).
+- The menu says that *Configure WiFi* scans for networks first, so its page can take a few seconds (up to ~10 s with
+  many networks around) to appear.
 
 ### Documentation
 

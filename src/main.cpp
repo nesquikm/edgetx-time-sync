@@ -2129,7 +2129,13 @@ class PortalManager : public WiFiManager {
   PortalManager() { _showBack = true; }
 };
 
-const char kMenuNetworks[] = "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
+// The menu's "custom" slot sits right after Configure WiFi, so its first line is a hint for that button:
+// WiFiManager scans before it sends /wifi (blocking, ~3-10 s with many networks around; cached for a while), and
+// the page stays blank meanwhile.
+const char kMenuNetworks[] =
+    "<p style='margin-top:4px;font-size:.85em'>Configure WiFi first scans for networks: give it a few seconds (up to "
+    "~10 s with many networks around).</p>"
+    "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
 
 // POST /wifisave, in place of WiFiManager's: checks everything (SSID,
 // password, room in the list, the setup password on first setup) BEFORE

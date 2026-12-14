@@ -7,7 +7,8 @@ portal list):
 
 The ESP32 opens a Wi-Fi access point **`TimeSync-Setup`** (the v0.1.0 release still calls it `TX16S-TimeSync`), which closes after
 5 minutes without use, and after 10 minutes in any case (a client that stalls a request can delay that by at most 30 s more: a watchdog then
-switches Wi-Fi off and restarts). Connect to it with a phone, choose *Configure WiFi*, pick
+switches Wi-Fi off and restarts). Connect to it with a phone, choose *Configure WiFi* (it scans for networks first: the page can take a few seconds, up to
+~10 s with many networks around), pick
 your network and enter its password. The portal keeps **up to 5 networks** in the ESP32's flash. When the portal
 closes (timeout, *Exit* or a successful save), the ESP32 **restarts**, then syncs as after any power-up (the restart
 doesn't count towards the three quick power-ups).
