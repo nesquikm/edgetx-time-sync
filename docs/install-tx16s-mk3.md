@@ -134,7 +134,7 @@ the radio's: the ESP32's TX goes to the header's RX.
 
    <img src="photos/tx16s-mk3-xiao-on-uart5.jpg" width="640" alt="First power-up: the XIAO on an insulating mat, plugged into UART5, case open">
 
-   *First power-up: the pigtail in UART5 (above USART3, right of the SD slot), the ESP32 on the mat beside the
+   *First power-up: the pigtail in UART5 (below USART3, right of the SD slot), the ESP32 on the mat beside the
    radio, the back cover off.*
 6. **Mount the board** in an empty grip pocket of the back cover:
    - put a layer of **Kapton tape** on the board's underside (and over any exposed pads). XIAO: cover its **BAT+/BAT−

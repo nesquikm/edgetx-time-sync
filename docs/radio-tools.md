@@ -159,7 +159,7 @@ so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only r
 ## Updating the firmware from the radio
 
 With the Lua link wired, the colour tool can install a new firmware from the SD card: no USB, no opening the radio.
-🟡 Not tried on hardware yet.
+🟡 Bench-tested on an ESP32-C3 (the radio's real Lua against a real ESP32), not yet in a radio.
 
 1. Get **`firmware-<env>.bin`** for your board: `firmware-xiao_esp32c3.bin` or `firmware-supermini_esp32c3.bin`,
    from a [release](firmware.md#download-a-release) (recommended), the GitHub Actions run of the commit you want
