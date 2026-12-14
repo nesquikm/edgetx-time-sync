@@ -755,8 +755,8 @@ void hookTxPowerCap() {
 
 // True if the driver's max TX power is at or below the cap, re-capping first
 // if it isn't; false if it can't be read or brought down. Checked once after
-// each step that starts an interface, joins or changes the mode (the event
-// hooks above re-cap in between), not polled.
+// each step that starts an interface or joins (the event hooks above re-cap in
+// between; a mode change keeps the value), not polled.
 bool txPowerWithinCap() {
   int8_t p = 0;
   if (esp_wifi_get_max_tx_power(&p) != ESP_OK) return false;

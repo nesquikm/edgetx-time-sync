@@ -105,10 +105,11 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   EdgeTX keeps the incomplete frame and appends the next reply to it (`crossfireProcessFrame`, `_processFrames` in
   [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)). The
   joined frame is checked only by its 8-bit CRC, which a mix of two replies still passes about **1 time in 256**,
-  and then the *Date* sensor gets a wrong date and time. What stands between that and a wrong clock is
-  `rtcAdjust()`: it looks at one reading a minute and ignores the rest, so a bad reading has to be the one it picks,
-  and the next good reading corrects the clock a minute later (✅ source, v2.12.6; 🟡 the odds are the CRC's, not
-  measured). It needs a reply cut short first, which is rare. (In 2026 the year byte `0xEA` is also a valid header
+  and then, unless the cut came after the seconds byte, the *Date* sensor gets a wrong date or time. What stands
+  between that and a wrong clock is `rtcAdjust()`: it looks at one reading a minute and ignores the rest, so a bad
+  reading has to be the one it picks, and the next good reading corrects the clock a minute later (✅ source,
+  v2.12.6; 🟡 the odds are from a simulation of the CRC over two joined replies, 250 ms apart, at every cut point
+  and at random times in 2026–2030: about 1 in 256 at each cut point; not measured on a radio). It needs a reply cut short first, which is rare. (In 2026 the year byte `0xEA` is also a valid header
   byte, so a leftover could stick and swallow every later reply until the model was selected again; 🟡 a simulation
   of that code found it only for replies dated August to November 2026, and from 2027 on the year byte is `0xEB`.)
   The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
@@ -189,8 +190,10 @@ radio.
 
 **An inline polyfuse in the VBAT lead**, right at the bay end, before the input capacitor and the buck: a resettable
 PTC fuse with a **hold current of about 0.5 A**, rated 16 V or more (it has to block the pack's 8.4 V once tripped).
-The buck draws well under that: 5 V × 0.5 A is 2.5 W, about 0.4 A from a 7.4 V pack at 85 % efficiency (🟡
-estimate). Without it, a short in the buck, the capacitor or the wiring inside the bay is fed straight from the
+The board draws well under that: even the ESP32-C3's 335 mA Wi-Fi peak (at 21 dBm; this firmware caps the power
+lower), passed on by the board's linear regulator, is 1.7 W at 5 V, about 0.3 A from a 6.6 V pack through a buck at
+85 % efficiency (🟡 estimate), and a polyfuse trips only on a current above its hold rating that lasts. Don't go much
+below 0.5 A: the hold current drops as the fuse warms up. Without it, a short in the buck, the capacitor or the wiring inside the bay is fed straight from the
 pack through the radio's bay power switch (🟡 whether that switch limits the current is not checked).
 
 The buck converter:
