@@ -67,16 +67,22 @@ over ~280 ms would make the radio's GPS port re-lock).
 
 **The USB port closed, the board still on the computer.** Until 0.2.0 the ESP32 could stop for good in this state
 (link, sync and portal; v0.1.0 has the same mechanism): once ~256 bytes of USB log piled up with nobody reading, the
-next line waited forever. With (c) wired, all three must still answer:
+next line waited forever. Since 0.2.0 the TX ring is 2 KB (it was 256 B), so filling it takes a few syncs. With (c)
+wired, all three must still answer:
 1. Open the USB log, then close it (quit the monitor; leave the cable in). Wait **100 s** (past the link pin's 90 s
    hold, whose switch-back line is logged into the closed port), then `lua_link.py … hello`: `OK 1 …` at once.
-2. Port still closed: `lua_link.py … sync --wait` (a sync logs well over 256 bytes): it ends with the sync done,
-   rc 0, and `hello` still answers afterwards.
+2. Port still closed: `lua_link.py … sync --wait` **six times** in a row (a sync logs ~400 B; six fill the 2 KB
+   ring): each ends with the sync done, rc 0, and `hello` still answers afterwards.
 3. Unplug the ESP32 and plug it back in with **no terminal open** (a plain power-up, no port-open reset), wait
-   60 s, then `hello`: `OK 1 …`.
+   60 s, run `sync --wait` three times (the boot logs ~1 KB), then `hello`: `OK 1 …`.
 
 Then open the USB log again: new lines come (those written while it was closed are lost, oldest first). A board that
 stops answering here has the old firmware: opening its port resets it.
+
+**Long lines with the port open.** With the USB log open, every line must come whole, the boot's burst and the
+`[ntp] answered after …` lines too (several hundred bytes with their `sent at …` lists): no line that starts in
+the middle or runs into the next. A cut line means the TX ring is too small for the 1 ms TX timeout (`setup()` in
+`src/main.cpp`: a write that finds the ring full gives up after one pass, reading host or not).
 
 **(d) The radio tool without a radio: EdgeTX Companion's simulator.** Companion's colour-radio simulators (e.g. the
 **TX16S MK3**, 800×480) run Lua tools with real serial ports: the **Tools → Serial Ports** menu maps the simulated

@@ -564,6 +564,40 @@ static void test_kiss_of_death_shared_address() {
   TEST_ASSERT_EQUAL_STRING("kiss-o'-death RATE, not asked again (0 requests)", t);
 }
 
+// The same, when the other name's lookup comes back only after the kiss: the
+// address stays stopped (it was asked again before this was checked).
+static void test_kiss_of_death_late_lookup() {
+  Driver d;
+  d.s.start(0);
+  d.run(0);
+  d.s.onDns(0, true, kAddr[0], 0);
+  d.s.onDns(1, true, kAddr[1], 0);
+  d.run(0);
+  uint8_t b[48];
+  int64_t u = 0;
+  reply(b, Driver::cookie(0, 0), 0, 0, 0, 3);
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 50000, 50, &u) == Check::KissOfDeath);
+  for (uint32_t now = 1; now < 5000; now += 1) d.run(now);
+  d.s.onDns(2, true, kAddr[0], 5000);  // pool.ntp.org, late, at the kissed address
+  for (uint32_t now = 5000; now < 30000; now += 1) d.run(now);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT8(0, d.sendCount[2]);
+  char t[128];
+  d.s.describe(2, t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("kiss-o'-death RATE, not asked again (0 requests)", t);
+  // A late lookup at another address is not stopped by it.
+  Driver e;
+  e.s.start(0);
+  e.run(0);
+  e.s.onDns(0, true, kAddr[0], 0);
+  e.run(0);
+  reply(b, Driver::cookie(0, 0), 0, 0, 0, 3);
+  TEST_ASSERT_TRUE(e.s.onReply(kAddr[0], 123, b, 48, 50000, 50, &u) == Check::KissOfDeath);
+  e.s.onDns(2, true, kAddr[2], 100);
+  for (uint32_t now = 100; now < 3000; now += 1) e.run(now);
+  TEST_ASSERT_EQUAL_UINT8(1, e.sendCount[2]);
+}
+
 // Every request, in time order, as (ms, server).
 struct SendLog {
   uint32_t at[128];
@@ -812,6 +846,7 @@ int main(int, char**) {
   RUN_TEST(test_shared_address);
   RUN_TEST(test_shared_address_reply_not_blamed_on_the_other_name);
   RUN_TEST(test_kiss_of_death_shared_address);
+  RUN_TEST(test_kiss_of_death_late_lookup);
   RUN_TEST(test_rate_limits_hold);
   RUN_TEST(test_burst_loss);
   RUN_TEST(test_request_ring);

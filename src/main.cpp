@@ -2416,6 +2416,18 @@ extern "C" bool verifyRollbackLater() { return true; }
 #endif
 
 void setup() {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  // A 2 KB TX ring (the core's default is 256 B; begin() keeps one set
+  // before it). With the 1 ms TX timeout below, a write that finds the ring
+  // full gives up after ONE pass without progress (`tries` = 1, :440/:459/
+  // :465), also with a terminal open and reading: the host takes 64 B per
+  // IN packet, which is never there microseconds later, so the rest of the
+  // line evicts its own unsent start (flushTXBuffer). With 256 B that chopped
+  // every line longer than ~320 B (the `[ntp] answered after` lines with
+  // their send times reach ~670 B) and any burst of lines; 2 KB holds the
+  // longest line and a boot's burst while the host drains it.
+  Serial.setTxBufferSize(2048);
+#endif
   Serial.begin(115200);
   // The USB log must never block for long. With a host attached but not
   // reading (a computer with the port closed), HWCDC::write() (arduino-esp32

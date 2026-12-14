@@ -57,7 +57,8 @@ need this firmware.
 - **Fixed: with the ESP32 on a computer's USB and its serial port closed, the firmware could stop for good** (Lua
   link, sync, setup portal, until the port was opened again, which resets it): once about 256 bytes of log had piled
   up with nobody reading, the next log line waited forever. A line now waits at most ~2 ms, then the log drops its
-  oldest lines until the computer reads again. The mechanism is in v0.1.0 too (not reproduced there). Not in a
+  oldest lines until the computer reads again; the USB TX ring is 2 KB (was 256 B), so a long line isn't cut while
+  a terminal reads. The mechanism is in v0.1.0 too (not reproduced there). Not in a
   radio: there the USB port has no host.
 
 ### Radio tool

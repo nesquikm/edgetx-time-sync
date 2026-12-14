@@ -212,6 +212,15 @@ void Session::onDns(uint8_t server, bool ok, uint32_t addr, uint32_t nowMs) {
   if (ok && addr != 0) {
     s.dns = Dns::Resolved;
     s.addr = addr;
+    // An address that already sent a kiss-o'-death under another name stays
+    // stopped: a lookup that comes back late doesn't make it askable again.
+    for (uint8_t j = 0; j < kServers; ++j) {
+      const Server& o = s_[j];
+      if (j != server && o.dns == Dns::Resolved && o.addr == addr && o.kissed) {
+        s.kissed = true;
+        s.kissCode = o.kissCode;
+      }
+    }
     // Due now if its first turn has passed and the spacing allows: poll() sends at once.
   } else {
     s.dns = Dns::Failed;
