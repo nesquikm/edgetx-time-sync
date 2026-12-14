@@ -4,8 +4,9 @@ This is the worked example: the radio this project was designed on. Other radios
 general steps (bench test, measuring, soldering) are in [install.md](install.md); this page fills in the MK3's
 details. The sourced electrical facts are in [electrical.md §3](electrical.md#3-tx16s-mk3-specifics).
 
-> ⚠️ **Untested on a radio.** Everything here comes from the EdgeTX source, datasheets and the silkscreen of one
-> reported board. **Measure before you plug anything in**
+> ⚠️ **Tested in one radio.** The recommended install (one connector on UART5, GPS mode, a XIAO ESP32-C3) worked in
+> one TX16S MK3 on EdgeTX 2.12.6 (2026-12-14). The two-connector and module-bay alternatives are still untested, and
+> your board revision may differ. **Measure before you plug anything in**
 > ([procedure](electrical.md#2-measure-before-you-plug-in)). Opening the radio may affect your warranty. You do this
 > at your own risk.
 

@@ -1,6 +1,6 @@
 # Binary releases. A tag vX.Y.Z (equal to TSYNC_FW_VERSION in src/config.h) on a commit of main
 # builds the four environments from that commit, checks and packages them
-# (tools/package_release.sh) and publishes a GitHub pre-release with them. Run by hand
+# (tools/package_release.sh) and publishes a GitHub release with them. Run by hand
 # (workflow_dispatch) it is a dry run: the same build and checks, the files as a workflow
 # artifact, and no release. How to cut a release and how to recover from a failed run: RELEASING.md.
 # Only CI builds are released: a locally built image embeds paths of the machine that built it.
@@ -239,13 +239,13 @@ jobs:
             echo "::error::the tag $TAG now names '$obj', not the built commit $SHA: not released"
             exit 1
           fi
-      - name: Create the pre-release
+      - name: Create the release
         working-directory: release
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           assets=()
           while read -r _ name; do assets+=("$name"); done < SHA256SUMS
-          gh release create "$TAG" --repo "$REPO" --prerelease --verify-tag \
-            --title "TimeSync $VERSION (pre-release, not yet tested in a radio)" \
+          gh release create "$TAG" --repo "$REPO" --verify-tag \
+            --title "TimeSync $VERSION" \
             --notes-file release-notes.md "${assets[@]}" SHA256SUMS

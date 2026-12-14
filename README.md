@@ -4,10 +4,12 @@
 plugs into a serial (AUX) port and poses as a GPS receiver, or answers a small Lua script, or sits in the module bay
 and poses as a CRSF module. EdgeTX then corrects its own clock, exactly as it would from a real GPS.
 
-> ⚠️ **Project status: pre-release, not yet tested in a radio.** It is designed from the EdgeTX source code and
-> datasheets, unit-tested, built by CI for both ESP32 boards, and bench-tested on an ESP32-C3 over USB. **It has NOT yet been tested inside a radio.** Pin
-> orders come from silkscreens and forum reports and must be measured
-> ([procedure](docs/electrical.md#2-measure-before-you-plug-in)). Reports from people who try it are very welcome.
+> ⚠️ **Project status: early, tested in one radio.** It works in a RadioMaster TX16S MK3 (EdgeTX 2.12.6, a XIAO
+> ESP32-C3 on UART5 in GPS mode, 2026-12-14): EdgeTX set its clock from it, and the radio tool works. Everything else
+> (other radios, the LUA-only route, the CRSF bay, the SuperMini) is designed from the EdgeTX source code and
+> datasheets, unit-tested, built by CI and bench-tested over USB, but not yet tried in a radio. Pin orders come from
+> silkscreens and forum reports and must be measured ([procedure](docs/electrical.md#2-measure-before-you-plug-in)).
+> Reports from people who try it are very welcome ([what is still untested](https://github.com/nesquikm/edgetx-time-sync/issues/2)).
 
 <img src="docs/photos/tx16s-mk3-xiao-on-uart5.jpg" width="640" alt="A XIAO ESP32-C3 on its pigtail, plugged into the UART5 header of an open TX16S MK3">
 
@@ -270,7 +272,7 @@ tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.p
                   package_release.sh (the release set), fw_version.py (git commit into the version),
                   lua_bench.py (the radio's real Lua tool and update against an ESP32 or the emulator),
                   check_dns_override.sh, check_cxx11.sh, check_wm_strings.py
-.github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md), Dependabot
+.github/          CI (ci.yml), tagged releases (release.yml, release-notes.md), Dependabot
                   (dependabot.yml: the workflows' pinned actions)
 docs/             the pages above, the wiring drawings (wiring-*.svg) and photos of the build (photos/)
 ```

@@ -1,5 +1,5 @@
-> ⚠️ **Pre-release, not yet tested in a radio**: designed from the EdgeTX source and datasheets, unit-tested, built by
-> CI, bench-tested on an ESP32-C3; please report results. Read the [hardware warnings]({{REPO_URL}}/blob/{{TAG}}/docs/electrical.md#measure-before-you-plug-in)
+> ⚠️ **Early release, tested in one radio so far** (a TX16S MK3 on the GPS port route): designed from the EdgeTX source
+> and datasheets, unit-tested, built by CI, bench-tested on an ESP32-C3; please report results. Read the [hardware warnings]({{REPO_URL}}/blob/{{TAG}}/docs/electrical.md#measure-before-you-plug-in)
 > and [installing it in the radio]({{REPO_URL}}/blob/{{TAG}}/docs/install.md) before you open the radio. Which radios
 > and routes: [radios.md]({{REPO_URL}}/blob/{{TAG}}/docs/radios.md).
 

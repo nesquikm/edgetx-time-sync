@@ -6,7 +6,7 @@ Updates from the radio's SD card: [radio-tools.md](radio-tools.md#updating-the-f
 ## Download a release
 
 [GitHub Releases](https://github.com/nesquikm/edgetx-time-sync/releases) has every tagged version, built by CI from the tagged commit (never on someone's
-own machine). ⚠️ They are **pre-releases, not yet tested in a radio** (see the [project status](../README.md)); please report
+own machine). ⚠️ They are **early releases, tested in one radio so far** (see the [project status](../README.md)); please report
 results. The tool and the USB log show such a build's version with its commit, e.g. `0.2.0+1a2b3c4`. Builds of
 every push to `main` are only in the CI run's artifacts; only tagged releases are published.
 

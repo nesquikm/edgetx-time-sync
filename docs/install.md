@@ -3,7 +3,7 @@
 The general steps, for any radio. A complete worked example: [TX16S MK3](install-tx16s-mk3.md). What your radio
 offers: [radios.md](radios.md). Why the wiring is what it is: [electrical.md](electrical.md).
 
-> ⚠️ **Untested on a radio.** Measure before you plug anything in. Opening a radio may affect its warranty. You do
+> ⚠️ **Tested in one radio so far** (a TX16S MK3, on the GPS port route). Measure before you plug anything in. Opening a radio may affect its warranty. You do
 > this at your own risk.
 >
 > **Safety.** Take the **battery out** before opening the radio, and keep it out while soldering. Work on an ESD mat

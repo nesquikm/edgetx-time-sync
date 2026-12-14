@@ -244,7 +244,7 @@ class PackageRelease(unittest.TestCase):
     def test_the_notes(self):
         self.ok()
         notes = self.file("release-notes.md").decode()
-        self.assertTrue(notes.startswith("> ⚠️ **Pre-release, not yet tested in a radio**"))
+        self.assertTrue(notes.startswith("> ⚠️ **Early release, tested in one radio so far**"))
         self.assertIn("%s+%s" % (VERSION, self.rev), notes)
         self.assertIn("%s/blob/v%s/README.md" % (URL, VERSION), notes)
         self.assertIn("TimeSync-lua-%s.zip" % VERSION, notes)
