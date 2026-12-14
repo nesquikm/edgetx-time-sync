@@ -60,8 +60,8 @@ signal, never cut in the middle of a byte.
   behind the first. All four clients (`mono.lua`, `link.lua` and so the colour tool and its update, `tsync.lua`,
   `tools/lua_link.py`) therefore treat a read of a lone **LF** (CR/LF only, and not the LF of a CR LF line end) as
   "a reply is coming": it is not "bytes came" for the timeout rules (§6.2), not a reply for *busy?*, and a timeout
-  less than **200 ms** after it waits until then instead of re-sending (once per line sent; noise LFs can't hold a
-  client off longer). Before (bench, 2026-12-14), `mono.lua` took the LF for "bytes but no reply": whenever it came
+  less than **200 ms** after it waits until then instead of re-sending (the tools hold off once per line sent; `tsync.lua` has no such
+  limit, so a stream of noise LFs can delay its retry by up to ~0.7 s). Before (bench, 2026-12-14), `mono.lua` took the LF for "bytes but no reply": whenever it came
   in the last ~100 ms before a 1 s timeout (power-up, the boot's backlog answered: 10 of 16 runs) the tool sent
   `RXWIN` again into the wait, and the two replies came as one 41-byte burst, an overrun of the 31-byte ring.
 - **Only valid requests count.** Noise, damaged frames (`ER CRC`/`FORMAT`/`VERSION`) and `+` lines (§3.1) never
