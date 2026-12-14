@@ -55,6 +55,15 @@ signal, never cut in the middle of a byte.
   reads its buffer about every 50 ms), and sends one more **LF** and the reply. For `TIME` the reply is built again
   at that moment, so it carries the clock as it is when it goes out. The first reply of a session thus arrives
   within ~0.3 s, well within a client's 1 s timeout.
+- **The settle LF is not a reply's bytes.** During the 100 ms wait the ESP32 reads nothing (a blocking `delay()`),
+  so a line that arrives meanwhile is not a copy queued behind the request (§5) and gets a reply of its own, right
+  behind the first. All four clients (`mono.lua`, `link.lua` and so the colour tool and its update, `tsync.lua`,
+  `tools/lua_link.py`) therefore treat a read of a lone **LF** (CR/LF only, and not the LF of a CR LF line end) as
+  "a reply is coming": it is not "bytes came" for the timeout rules (§6.2), not a reply for *busy?*, and a timeout
+  less than **200 ms** after it waits until then instead of re-sending (once per line sent; noise LFs can't hold a
+  client off longer). Before (bench, 2026-12-14), `mono.lua` took the LF for "bytes but no reply": whenever it came
+  in the last ~100 ms before a 1 s timeout (power-up, the boot's backlog answered: 10 of 16 runs) the tool sent
+  `RXWIN` again into the wait, and the two replies came as one 41-byte burst, an overrun of the 31-byte ring.
 - **Only valid requests count.** Noise, damaged frames (`ER CRC`/`FORMAT`/`VERSION`) and `+` lines (§3.1) never
   move the pin; while it carries NMEA the ESP32 sends no reply to them at all. A radio whose port is in *GPS* mode
   sends UBX and `$PUBX` configuration messages (EdgeTX's GPS auto-detection, at each baud rate it tries): none of it
@@ -564,6 +573,9 @@ client that re-sent the same line during the hold-up gets one reply for the copi
 firmware skips a request identical to the one it just answered from the same backlog), and one reply per different
 line. The boot counts as such a hold-up (the link's UART receives from early in `setup()`), and so does a reply held
 for the pin (below): there the held reply is the answer, and copies of its request that queued behind it get none.
+The exception is the 100 ms settle wait after the auto mode's pin switch (§1.1): a line that arrives during it was
+not queued when the backlog was read and gets its own reply, so the clients send nothing into it (they wait for the
+reply after its lone LF).
 Before 0.2.0 every copy got its reply: a 68–88-byte burst after `SYNC`, more than a 31-byte ring holds
 (bench, 2026-12-13). Measured on the bench (2026-12-13, XIAO ESP32-C3, 26–51 networks in range) where
 marked, else from the code:
@@ -594,6 +606,8 @@ What a client does:
   monochrome radio's 32-byte ring holds, and its next reply may arrive damaged (a re-send follows). A monochrome
   client waiting for a paced reply sends one `+` line and doesn't re-send during the silence: the pending reply
   survives the hold-up (§3.1 step 4).
+- **A lone LF is the pin switch, not a reply's bytes** (§1.1): a timeout within 200 ms of one waits for the reply
+  instead of re-sending.
 - `tools/lua_link.py` does this in `sync`, `scan`, `test` and `update`; its one-shot commands (`hello`, `status`, …)
   give up after the 3 tries with a hint to try again. The radio tools do it too (§6.1, §6.2; since 0.2.0: before,
   the colour tool's Status page said *No answer* and opened *What to check* at the first request without a reply
@@ -694,6 +708,9 @@ follows §5 (*When the ESP32 can't answer*), since 0.2.0:
   monochrome tool or a bench client left, §3.1); the cut piece is dropped so it can't spoil the next line. The tool
   doesn't wait for `RXWIN`'s reply (the ESP32 handles lines in order) and ignores it, so `ER UNKNOWN` (no pacing at
   all) and `ER PORTAL` change nothing.
+- **The pin switch's LF.** A timeout less than 200 ms after a lone LF waits until then for the reply (once per send,
+  `link.lua` `SETTLE`, §1.1); before (bench, 2026-12-14), the re-send went out during the switch's settle wait and
+  got a reply of its own, a wasted try.
 - **15 s of silence before "No answer".** Every reply, to any id, counts as heard. The silence counts from the
   last reply or from the first line sent after it, whichever is later, and also restarts with the first line sent
   after 5 s of sending nothing (`link.lua` `heard`, `IDLE_GAP`): a page that asked nothing for a minute has not
@@ -747,6 +764,12 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
     after its `+` (longer than any hold-up, so it won't come: the `+` was damaged on the wire, or the piece expired
     on a firmware before the stall-safe timers) is treated like bytes without a reply: `RXWIN 24` and the request
     again (2026-12-13: before, it waited for the 15 s and said *No answer*).
+  - **a lone LF** (a read of CR/LF only; not the LF of a CR LF line end) counts as neither: it is the auto mode's
+    pin switch, and the reply follows 100 ms later (§1.1). A timeout less than 200 ms after it waits until then
+    (once per send, `SETTLE`), with no `RXWIN`, no copy and no try. Before (bench, 2026-12-14) it counted as bytes:
+    an LF in the last ~100 ms before a timeout made a try, sent into the firmware's settle wait, whose reply came
+    right behind the first one, 41 bytes in one burst, an overrun (10 of 16 power-ups with the tool open; a try
+    used up, no wrong data shown).
   - **80 s without a request** (the menu, a page that asks nothing): `RXWIN 24` again before the next one, because in
     auto mode the ESP32 hands its pin back to NMEA after 90 s and resets the window to 0 (§3.1 step 1); without it
     the next long reply came whole and overflowed the 31-byte buffer (2026-12-13).
@@ -775,7 +798,7 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
 [LUA-only route](lua-only-route.md); it uses only `TIME`. It does nothing for the first 61 s after power-on (EdgeTX
 ignores clock updates then), then about every 65 s until the radio's clock is confirmed right, then once an hour
 (below): drains the port, sends `TIME`, reads the reply for 1 s (one
-re-send), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
+re-send, held off until 200 ms after a lone LF, §1.1), accepting the auto mode's LF LF and noise in front of it, checks the CRC and the id, drops a reply read
 more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
 is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
 subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It pushes nothing in the minutes EdgeTX

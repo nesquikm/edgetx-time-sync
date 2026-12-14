@@ -732,6 +732,7 @@ class Link:
     WHOLE_MAX = 30        # bytes: a reply this short (TIME's, RXWIN's, OK STARTED...) is never paced
     LOST_S = 12.0         # rxwin: a piece still missing this long after the reply's last bytes won't come
     IDLE_S = 80.0         # rxwin: no request for this long: RXWIN again first (section 3.1 step 1)
+    SETTLE_S = 0.2        # a lone LF (the pin switch's, section 1.1: the reply 100 ms behind it) holds a timeout off
 
     # Re-sends of the same line (docs/lua-link.md section 3).
     TRIES = 3                        # sends that got no reply, ER CRC or ER FORMAT
@@ -748,6 +749,10 @@ class Link:
         self.window_set = False       # RXWIN answered since the last timeout
         self.in_window = False        # sending RXWIN itself
         self.rx_since_send = 0        # bytes received since the last line written
+        self.text_since_send = 0      # of those, bytes other than CR and LF ("bytes came" at a timeout)
+        self.lf_at = None             # when a lone LF came since the last line written (the pin switch)
+        self.settled = False          # a timeout since the last line written already waited for that LF
+        self.rx_cr = False            # the last bytes read ended with CR (its LF is a line end, no switch)
         self.pacing_errors = 0
         self.resent = False           # see request()
         self.timeout = timeout
@@ -777,11 +782,13 @@ class Link:
         while getattr(self.port, "in_waiting", 0):
             self.port.read(self.port.in_waiting)
         self.buf = b""
+        self.rx_cr = False
         self.drained = True
 
     def _write(self, data):
         self.port.write(data)
-        self.rx_since_send = 0
+        self.rx_since_send = self.text_since_send = 0
+        self.lf_at, self.settled = None, False
 
     def _send_line(self, line, shown):
         if self.verbose:
@@ -818,6 +825,11 @@ class Link:
             if data:
                 self.buf += data
                 self.rx_since_send += len(data)
+                text = len(data) - data.count(b"\r") - data.count(b"\n")
+                self.text_since_send += text
+                if text == 0 and b"\r" not in data and not self.rx_cr:
+                    self.lf_at = self.clock()   # a lone LF: the pin switch, its reply 100 ms behind it
+                self.rx_cr = data.endswith(b"\r")
                 if b"TS1 " in self.buf:
                     self.ts_seen = True     # a reply's start (whole or not): the ESP32 answers
                 last_rx = self.clock()
@@ -924,6 +936,9 @@ class Link:
         tries = 1
         while True:
             r = self.next_reply(self.clock() + self.timeout, (rid,))
+            until = r is None and self._settle()
+            if until:
+                r = self.next_reply(until, (rid,))
             if r is not None:
                 reply = r[1]
                 code = reply[1] if reply[0] == "ER" and len(reply) > 1 else None
@@ -942,7 +957,7 @@ class Link:
             if self.reply_rx_at is not None:
                 heard = max(heard, self.reply_rx_at)
             partial = self.buf.startswith(b"TS")
-            got = self.rx_since_send > 0
+            got = self.text_since_send > 0     # a lone LF is no reply's bytes (the pin switch, section 1.1)
             lost = partial and now - heard >= self.LOST_S
             if (got or lost) and tries < tries_max:
                 # Noise, a damaged or cut reply (a restart forgets the window), or a piece that won't
@@ -1010,8 +1025,20 @@ class Link:
                 raise LinkError("RXWIN %d answered with window %s" % (self.rxwin, d.get("w")))
             self.window_set = True
 
+    def _settle(self):
+        """At a timeout: if a lone LF (the ESP32's pin switch, section 1.1) came less than SETTLE_S ago,
+        the time to wait for its reply (once per line sent); else None. A re-send during the switch's
+        100 ms wait would get a reply of its own (bench, 2026-12-14: mono.lua, two in one burst)."""
+        if self.settled or self.lf_at is None or self.clock() - self.lf_at >= self.SETTLE_S:
+            return None
+        self.settled = True
+        return self.lf_at + self.SETTLE_S
+
     def _await(self, rid):
         r = self.next_reply(self.clock() + self.timeout, (rid,))
+        until = r is None and self._settle()
+        if until:
+            r = self.next_reply(until, (rid,))
         return r and r[1]
 
     def next_reply(self, deadline, ids):

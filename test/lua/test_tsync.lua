@@ -539,6 +539,43 @@ do -- no LUA port at all (EdgeTX: serialRead gives "", serialWrite does nothing)
   count("no port")
 end
 
+-- Bench, 2026-12-14 (the monochrome tool's case, same rule): the pin switch's lone LF just before the 1 s
+-- deadline, the reply 100 ms after it. The retry went out while the firmware waited in its settle delay and
+-- got a reply of its own, right behind the first: two TIME replies in one burst overrun a monochrome
+-- radio's 32-byte ring. A lone LF holds the retry off for 200 ms instead (spec §1.1, §6.3).
+do
+  -- off: the LF is read this many ticks before the deadline (0: in the same run), the reply 10 ticks later
+  for _, off in ipairs({ 0, 5, 10, 15 }) do
+    local R = radio({ t0 = 6100, ring = 32 })
+    local reqs = {}
+    R.on_write = function(s) reqs[#reqs + 1] = L.parse(s, "request") end
+    R.step(1)
+    local dl = R.t + 100
+    while R.t < dl + 200 do
+      if R.t + 5 == dl - off then R.deliver("\n") end
+      if R.t + 5 == dl - off + 10 then -- the reply, and one to each line read during the settle wait
+        local out = "\n"
+        for _, fr in ipairs(reqs) do out = out .. L.encode_frame(fr.id, { "OK", "1765000000", "0" }) end
+        R.deliver(out)
+      end
+      R.step(1)
+    end
+    local what = "settle LF " .. (off * 10) .. " ms before the deadline"
+    eq(#reqs, 1, what .. ": no retry")
+    eq(R.lost, 0, what .. ": nothing lost from the 32-byte ring")
+    check_push(R, 1, 1765000000, what)
+  end
+  -- an LF that ends a CR LF line (NMEA on the wire) is no switch: the retry goes at the deadline
+  local R = radio({ t0 = 6100, ring = 32 })
+  local reqs = {}
+  R.on_write = function(s) reqs[#reqs + 1] = R.t end
+  R.step(1)
+  for _ = 1, 30 do R.deliver("$GPGGA,1*00\r\n") R.step(1) end
+  eq(#reqs, 2, "CR LF noise: the retry")
+  eq(reqs[2] and reqs[2] - reqs[1], 100, "CR LF noise: at the 1 s deadline")
+  count("settle LF")
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- 5. what the line carries besides the reply
 

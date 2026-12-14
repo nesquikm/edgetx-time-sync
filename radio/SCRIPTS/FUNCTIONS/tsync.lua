@@ -9,6 +9,7 @@
 
 local ID, INST = 0x5453, 1 -- 0x5453 = "TS": outside every FrSky id range (0x5100-0x52FF is DIY)
 local nxt, line, dl, tries, fails, buf, ok, chk = 0, nil, 0, 0, 0, "", false, 0
+local lf, cr -- when a lone LF came (the ESP32's pin switch: its reply follows 100 ms later); the last read ended CR
 local rid = getTime() % 0xFFFF
 
 local function crc(s) -- CRC-16/CCITT-FALSE
@@ -28,7 +29,7 @@ local function send(now)
     local s = serialRead(64)
     if not s or s == "" then break end
   end
-  buf, dl, tries = "", now + 100, tries + 1
+  buf, dl, tries, lf, cr = "", now + 100, tries + 1, nil, false
   serialWrite(line)
 end
 
@@ -92,12 +93,17 @@ local function step()
     for _ = 1, now <= dl + 50 and 8 or 0 do
       local s = serialRead() -- up to the first LF or CR
       if not s or s == "" then break end
+      local e = string.byte(s, -1)
+      if e == 10 and #s == 1 and not cr then lf = now end -- (an LF after a CR ends a CR LF line)
+      cr = e == 13
       buf = buf .. s
       local l = string.match(buf, "^(.*)[\r\n]$")
       if l or #buf > 40 then buf = "" end -- a longer line is noise
       if l and reply(l, now) then return end
     end
-    if now >= dl then
+    -- a lone LF just now: the reply is 100 ms behind it; a retry meanwhile would get a reply of its own,
+    -- two in one burst, more than a monochrome radio's 31-byte buffer holds (bench, 2026-12-14)
+    if now >= dl and not (lf and now < lf + 20) then
       if tries < 2 then send(now) return end -- one retry: the first reply after a pause may be lost
       line, fails = nil, fails + 1
       nxt = now + (fails < 5 and 6500 * fails or 30000) -- no ESP32 (or no LUA port): back off up to 5 min

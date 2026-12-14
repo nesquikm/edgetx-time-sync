@@ -28,6 +28,7 @@ M.RATE_DELAY = 100       -- ER RATE: re-send after 1 s
 M.WAIT_DELAY = 50        -- ER WAIT: re-send after 0.5 s
 M.MAX_WAITS = 5          -- RATE/WAIT re-sends per request
 M.MAX_READS = 16         -- serialRead() calls per poll (a 512-byte RX ring: at most 511 unread)
+M.SETTLE = 20            -- ticks a lone LF holds a timeout off: the pin switch's, its reply 100 ms behind it
 
 -- ---------------------------------------------------------------------------------------------
 -- CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, not reflected, no final XOR.
@@ -384,6 +385,9 @@ end
 -- paced first piece, from a window a monochrome tool or a bench client left, spec §3.1). It is not
 -- waited for: the ESP32 handles lines in order, so the window is 0 before the next line is read;
 -- its reply (OK, ER UNKNOWN on a firmware without pacing, ER PORTAL ...) is ignored like any other id.
+-- A lone LF (a read of just "\n", not the end of a CR LF line) is the ESP32's pin switch: the reply comes
+-- 100 ms after it (spec §1.1). At a timeout less than M.SETTLE after one, the re-send waits until then
+-- (once per send): sent during the switch's wait it got a reply of its own (bench, 2026-12-14).
 
 function M.next_id(id)
   if id >= 0xFFFF then return 1 end
@@ -404,7 +408,7 @@ function M.new_client(port)
 
   local function transmit(req, now)
     if c.answered or now - c.sent_t > M.IDLE_GAP then c.heard = now end -- see c.heard above
-    c.answered, c.sent_t = false, now
+    c.answered, c.sent_t, c.lf, c.cr = false, now, nil, false
     if c.need_win then -- RXWIN 0 first (see above): its own id, its reply ignored
       c.need_win = false
       port.write(M.encode_request(c.id, "RXWIN", { "0" }))
@@ -414,7 +418,7 @@ function M.new_client(port)
     port.write(req.line)
     c.stats.sent = c.stats.sent + 1
     req.deadline = now + M.TIMEOUT
-    req.resend_at = nil
+    req.resend_at, req.settled = nil, false
   end
 
   local function start_next(now)
@@ -486,6 +490,9 @@ function M.new_client(port)
       local s = port.read()
       if s == nil or s == "" then break end
       c.rx_t = now
+      local e = byte(s, -1)
+      if e == 10 and #s == 1 and not c.cr then c.lf = now end
+      c.cr = e == 13
       local lines = c.asm.feed(s)
       for i = 1, #lines do handle(lines[i], now) end
     end
@@ -493,6 +500,8 @@ function M.new_client(port)
     if req then
       if req.resend_at then
         if now >= req.resend_at then transmit(req, now) end
+      elseif now >= req.deadline and c.lf and not req.settled and now - c.lf < M.SETTLE then
+        req.settled, req.deadline = true, c.lf + M.SETTLE -- the switch's LF: the reply is on its way
       elseif now >= req.deadline then
         -- a cut reply (a piece without its LF) never ends now: drop it, or it spoils the next
         -- reply's line; with port.whole the next send resets the window that cut it. Not while bytes

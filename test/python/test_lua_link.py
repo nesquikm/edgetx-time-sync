@@ -440,6 +440,106 @@ class Client(unittest.TestCase):
         self.assertGreater(len(ids), 1)
 
 
+class SettlePort(ll.FakePort):
+    """The ESP32's pin switch as main.cpp's linkSendReady() makes it (section 1.1), timed: what was written
+    before `at` waits in the boot's backlog (identical copies in a row get one reply). At `at` the lone LF;
+    then the firmware sits in its 100 ms settle wait, reading nothing, and sends LF and the backlog's
+    replies; a line written during the wait is no backlog copy and gets its own reply right behind them
+    (bench, 2026-12-14). After that, lines are answered at once."""
+
+    def __init__(self, responder, at):
+        ll.FakePort.__init__(self, responder)
+        self.at, self.queue, self.stage, self.bursts, self.during = at, [], 0, [], []
+
+    def write(self, data):
+        if self.stage == 1:
+            self.during.append(data)
+        if self.stage == 2:
+            return ll.FakePort.write(self, data)
+        self.pending += data
+        while b"\n" in self.pending:
+            line, self.pending = self.pending.split(b"\n", 1)
+            self.written.append(line + b"\n")
+            self.queue.append((self.stage, line + b"\n"))
+        return len(data)
+
+    def read(self, n=1):
+        now = self.clock() + 1e-9
+        if self.stage == 0 and now >= self.at:
+            self.stage, self.rx = 1, self.rx + b"\n"
+        elif self.stage == 1 and now >= self.at + 0.1:
+            out, prev = b"\n", None
+            for stage, line in self.queue:
+                if stage == 1 or line != prev:
+                    out += self.responder(line) or b""
+                prev = line
+            self.stage, self.queue, self.rx = 2, [], self.rx + out
+            self.bursts.append(len(out))
+        return ll.FakePort.read(self, n)
+
+
+class SettleLF(unittest.TestCase):
+    """A lone LF less than 0.2 s before a timeout is the pin switch: no try, no copy (section 6.2)."""
+
+    def run_one(self, rxwin, off):
+        pacer = ll.FakePacer(lambda req: ll.reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"]))
+        port = SettlePort(pacer, at=1000.0 + 1.0 - off)     # the clock starts at 1000.0, the request with it
+        link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=rxwin,
+                       log=lambda m: None)
+        link.drained = True
+        d = link.call(["HELLO"])
+        return port, link, d
+
+    def test_paced_lf_before_timeout(self):
+        for off in (0.0, 0.05, 0.1):
+            with self.subTest(off=off):
+                port, link, d = self.run_one(24, off)
+                self.assertEqual(d["fw"], "1.0.0")
+                sent = [ll.parse_line(l, request=True)[1][0] for l in port.written if l.startswith(b"TS1")]
+                self.assertEqual(sent, ["RXWIN", "HELLO"])      # no try, no copy
+                self.assertEqual(port.bursts, [21])             # LF + RXWIN's OK: within a 31-byte ring
+                self.assertEqual(link.pacing_errors, 0)
+                self.assertEqual(port.during, [])
+
+    def test_paced_lf_before_second_check(self):
+        # the LF after the silence's copy: still one copy and no try (the backlog's copy gets no reply)
+        for off in (0.0, 0.05):
+            with self.subTest(off=off):
+                pacer = ll.FakePacer(lambda req: ll.reply_to(req, ["OK", "1", "1.0.0", "XIAO", "5"]))
+                port = SettlePort(pacer, at=1002.0 - off)
+                link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24,
+                               log=lambda m: None)
+                link.drained = True
+                self.assertEqual(link.call(["HELLO"])["fw"], "1.0.0")
+                sent = [ll.parse_line(l, request=True)[1][0] for l in port.written if l.startswith(b"TS1")]
+                self.assertEqual(sent, ["RXWIN", "RXWIN", "HELLO"])
+                self.assertEqual(port.bursts, [21])
+                self.assertEqual(link.pacing_errors, 0)
+                self.assertEqual(port.during, [])
+
+    def test_whole_lf_before_timeout(self):
+        # without --rxwin (link.lua's rules): RXWIN 0 and the request both wait in the backlog
+        for off in (0.0, 0.05):
+            with self.subTest(off=off):
+                port, link, d = self.run_one(0, off)
+                self.assertEqual(d["fw"], "1.0.0")
+                sent = [ll.parse_line(l, request=True)[1][0] for l in port.written if l.startswith(b"TS1")]
+                self.assertEqual(sent, ["RXWIN", "HELLO"])
+                self.assertEqual(port.during, [])               # nothing sent during the switch's wait
+
+    def test_crlf_noise_is_no_switch(self):
+        # NMEA lines (CR LF) on a wrongly wired pin: the LF ends a line, no hold-off; the tries go at 1 s
+        port = ll.FakePort(lambda req: b"$GPGGA,1*00\r\n")
+        link = ll.Link(port, clock=port.clock, sleep=port.clock.sleep, start_id=0x0100, rxwin=24,
+                       log=lambda m: None)
+        sends = []
+        w = port.write
+        port.write = lambda data: (sends.append(port.clock()), w(data))[1]
+        self.assertRaises(ll.LinkError, link.call, ["HELLO"])
+        gaps = [round(b - a, 2) for a, b in zip(sends, sends[1:])]
+        self.assertTrue(all(g <= 1.06 for g in gaps), gaps)
+
+
 class Commands(unittest.TestCase):
     """Every subcommand through main(), against FakeESP."""
 

@@ -23,6 +23,11 @@
 --    come: RXWIN and the request again. The copy is not one of the 3 tries: the backlog it waits
 --    for can overrun the ring once, and that must still leave two tries (spec §6.2). A reply's
 --    start but never a whole reply after the 3 tries: "Garbled", not "No answer".
+--  * A read of CR/LF only is not "bytes": the pin switch (spec §1.1) sends a lone LF and the reply 100 ms
+--    later. Counted as bytes, an LF just before a timeout made a try, sent while the firmware waited and
+--    answered on its own, right behind the first reply: 41 bytes, an overrun (bench, 2026-12-14). It
+--    holds off the timeout instead (SETTLE, once per send; not the LF of a CR LF line end), and is no
+--    reply for the "busy?" note either.
 --  * While a tool runs, no other script does (lua/interface.cpp:1031-1034): tsync.lua is paused.
 --  * loadScript(path) compiles a .lua (or loads its .luac) and returns the chunk; the chunk gets
 --    its arguments as "..." (lua/api_general.cpp luaLoadScript).
@@ -35,6 +40,9 @@ local LOST = 1200 -- ticks without the piece a "+" asked for: past any hold-up, 
 -- ticks without a request: the ESP32 may have handed its pin back to NMEA (auto mode, after 90 s), which
 -- resets the window to 0 (spec §3.1 step 1): RXWIN again first
 local IDLE = 8000
+-- ticks a lone LF (CR/LF only) holds off a timeout: the ESP32's pin switch sends one, then the reply
+-- 100 ms later (spec §1.1); 200 ms covers that wait and a slow read
+local SETTLE = 20
 local COLS = LCD_W // 6
 local sub, fmt, match, byte = string.sub, string.format, string.match, string.byte
 
@@ -69,7 +77,7 @@ local function xmit(now)
     local s = serialRead(64)
     if not s or s == "" then break end
   end
-  rxbuf, cur.off, cur.dl, cur.got = "", 0, now + 100, false
+  rxbuf, cur.off, cur.dl, cur.got, cur.lf, cur.settled, cur.cr = "", 0, now + 100, false, nil, false, false
   if cur.need then -- RXWIN before the request (and after a timeout that brought bytes)
     if not cur.wid then rid = rid % 0xFFFF + 1 cur.wid = rid end
     serialWrite(frame(cur.wid, "RXWIN " .. WIN))
@@ -139,7 +147,10 @@ local function poll(now)
   for _ = 1, 8 do
     local s = serialRead()
     if not s or s == "" then break end
-    got, cur.got, cur.quiet = true, true, false
+    local e = byte(s, -1)
+    if string.find(s, "[^\r\n]") then got, cur.got, cur.quiet = true, true, false
+    elseif e == 10 and not cur.cr then cur.lf = now end -- (an LF right after a CR ends a CR LF line)
+    cur.cr = e == 13
     rxbuf = rxbuf .. s
     local p = string.find(rxbuf, "TS1 ", 1, true)
     if p and p > 1 then rxbuf = sub(rxbuf, p) end -- noise in front of a reply
@@ -161,6 +172,11 @@ local function poll(now)
   if cur.again then
     if now >= cur.again then cur.again = nil xmit(now) end
   elseif now >= cur.dl then
+    -- a lone LF just now: the pin switch, its reply comes 100 ms after it (see the header)
+    if cur.lf and not cur.settled and now - cur.lf < SETTLE then
+      cur.settled, cur.dl = true, cur.lf + SETTLE
+      return
+    end
     -- a firmware that paced OK STARTED (0.2.0 development builds): its 24 bytes lack only the LF
     if part and cur.cmd == "SYNC" and handle(rxbuf, now) then return end
     -- bytes, but no reply: damaged, or cut (the ESP32 restarted: no window); or a "+" unanswered

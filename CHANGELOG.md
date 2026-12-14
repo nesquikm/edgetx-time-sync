@@ -82,6 +82,10 @@ need this firmware.
 - **Patience:** a request without a reply counts as "busy" for 15 s before the tool says *No answer*; the copy it
   re-sends into a silence is not one of its 3 tries; a reply that arrives damaged three times says *Garbled reply*,
   not *No answer*.
+- **The auto mode's lone LF is not a reply.** All the clients (`mono.lua`, `link.lua`, `tsync.lua`,
+  `tools/lua_link.py`) wait up to 200 ms after it for the reply instead of re-sending: the monochrome tool opened at
+  power-up took it for damaged bytes and re-sent `RXWIN` into the firmware's 100 ms settle wait, and the two replies
+  overran its 31-byte buffer (bench, 10 of 16 power-ups; one try lost, no wrong data).
 - *Test* and *What to check* cover the LUA-only route (the Global Function, the *Date* sensor, *Adjust RTC*) and say
   when the firmware is too old for it. They look for the *Date* sensor in every slot the radio has (75 on STM32H7
   radios such as the TX16S MK3, 60 on the other colour radios), not just the first 60.

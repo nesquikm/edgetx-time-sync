@@ -556,6 +556,46 @@ do
   count("client")
 end
 
+-- Bench, 2026-12-14: the pin switch's lone LF just before the 1 s timeout, the reply 100 ms after it
+-- (spec §1.1). The re-send went out during the firmware's settle wait and got a reply of its own: a
+-- wasted try and a second reply on the wire. A lone LF holds the timeout off for 200 ms, once per send.
+do
+  for _, off in ipairs({ 0, 5, 10, 15 }) do
+    local p, c, res, req = new(1000)
+    req("HELLO")
+    while p.now < 1300 and #res == 0 do
+      if p.now == 1100 - off then p.rx = p.rx .. "\n" end
+      if p.now == 1100 - off + 10 then -- the reply, and one to each line read during the settle wait
+        local out = "\n"
+        for i = 1, #p.tx do out = out .. reply(idof(p.tx[i]), "OK", "1", "1.0.0", "XIAO", "5") end
+        p.rx = p.rx .. out
+      end
+      c.poll()
+      p.now = p.now + 5
+    end
+    local what = "settle LF " .. (off * 10) .. " ms before the timeout"
+    eq(#p.tx, 1, what .. ": no re-send")
+    check(#res == 1 and res[1].res.ok == "1" and res[1].res.fw == "1.0.0", what .. ": the reply taken")
+  end
+  -- CR LF line ends (NMEA, wrong wiring) are no switch, and a hold-off is once per send
+  for _, noise in ipairs({ "$GPGGA,1*00\r\n", "\n" }) do
+    local p, c, _, req = new(1000)
+    req("HELLO")
+    local sent = {}
+    while p.now < 1400 do
+      p.rx = p.rx .. noise
+      local n = #p.tx
+      c.poll()
+      if #p.tx > n then sent[#sent + 1] = p.now end
+      p.now = p.now + 5
+    end
+    local what = noise == "\n" and "LFs every 50 ms" or "CR LF noise"
+    eq(sent[1], noise == "\n" and 1120 or 1100, what .. ": the re-send at " .. (noise == "\n" and "1.2 s" or "1 s"))
+    eq(sent[2] and sent[2] - sent[1], noise == "\n" and 120 or 100, what .. ": the next one 1 s later (+ the hold-off)")
+  end
+  count("client")
+end
+
 do -- partial chunks reassembled over several polls; CRLF
   local p, c, res, req = new(0)
   req("HELLO")

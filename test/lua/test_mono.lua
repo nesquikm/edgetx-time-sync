@@ -128,7 +128,18 @@ local function world(o)
   -- carries NMEA at 9600, which the radio's 115200 port may take in as framing-error junk, a tick's
   -- worth each call; the pin switches 0.3 s after that request, and the first reply after the
   -- switch comes behind LF LF (spec §1.1).
+  -- E.settle = n ticks: the switch as main.cpp's linkSendReady() makes it, timed: the first output after
+  -- it is a lone LF at once, then (the firmware blocked in delay(kLinkSettleMs), reading nothing) one more
+  -- LF and the reply n ticks later; whatever it answers meanwhile goes out right behind that reply.
   local function at_switch(bytes)
+    if E.settle then
+      if not E.lf_done then
+        E.lf_done, E.settle_end = true, W.t + 1 + E.settle
+        queue[#queue + 1] = { at = W.t + 1, bytes = "\n" }
+        return E.settle_end, "\n" .. bytes
+      end
+      return math.max(W.t + 1, E.settle_end), bytes
+    end
     if not E.switch_at then return W.t + 1, bytes end
     local pre = E.lf_done and "" or "\n\n"
     E.lf_done = true
@@ -833,6 +844,34 @@ do
     check(W.wait("Network home", 200) and not has(W.text(), "Garbled"), "copy then damage, " .. n .. " damaged: status read: " .. W.text())
     local unheard = W.E.unheard or 0
     eq(unheard, 2, "copy then damage, " .. n .. " damaged: the request and one copy went into the silence")
+  end
+  count("timeouts")
+end
+
+-- Bench, 2026-12-14: the tool opened at power-up. Its RXWIN waits in the boot's backlog; the pin switch's
+-- lone LF lands just before a 1 s check, the reply 100 ms after it. While mono.lua counted the LF as
+-- "bytes but no reply" it re-sent (RXWIN) during the firmware's settle wait; that line was no backlog
+-- copy, so it got a reply of its own, right behind the first: 41 bytes in one burst, a 32-byte ring
+-- overrun (10 of 16 power-ups). A CR/LF-only read is the switch announcing a reply, not a reply's bytes:
+-- no try, no copy (spec §1.1, §6.2).
+do
+  -- off: when the backlog is read, ticks after the first RXWIN; the LF is read 5 ticks later, so 90 and
+  -- 95 put it 50 ms / 0 ms before the first check, 190 and 195 before the second (after the copy)
+  for _, off in ipairs({ 85, 90, 95, 185, 190, 195 }) do
+    local W = world({ yml = yml() })
+    W.E.settle, W.E.deaf_until = 10, 1e9
+    W.start() W.open(1)
+    local t0
+    for _, wr in ipairs(W.writes) do if has(wr.s, " RXWIN ") then t0 = t0 or wr.t end end
+    W.E.deaf_until = t0 + off
+    local what = "settle LF " .. off .. " ticks after the request"
+    check(W.wait("Network home", 400), what .. ": status up: " .. W.text())
+    local rx = 0
+    for _, wr in ipairs(W.writes) do if has(wr.s, " RXWIN ") then rx = rx + 1 end end
+    eq(rx, off < 100 and 1 or 2, what .. ": RXWIN sent " .. (off < 100 and "once" or "with its one copy") ..
+      ", no try")
+    eq(W.lost, 0, what .. ": nothing lost from the 32-byte ring")
+    check(not has(W.text(), "No answer") and not has(W.text(), "Garbled"), what .. ": no error")
   end
   count("timeouts")
 end
