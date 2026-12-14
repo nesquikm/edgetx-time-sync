@@ -314,6 +314,8 @@ local function world(o)
     },
     getTime = function() return W.t end,
     getRtcTime = o.no_rtc and nil or function() return W.radio end,
+    -- o.gps_mode: a radio with GPS mode (getTxGPS() not nil; nil without INTERNAL_GPS)
+    getTxGPS = o.gps_mode and function() return { fix = false, numsat = 0 } end or nil,
     getDateTime = function()
       local y, mo, d, h, mi, s = L.civil(W.radio)
       return { year = y, mon = mo, day = d, hour = h, min = mi, sec = s }
@@ -653,6 +655,20 @@ do -- 3 min off: the verdict, ENTER sets it (fresh TIME first), EdgeTX takes it,
   eq(p[1].id, 0x5453, "off: id") eq(p[1].inst, 1, "off: instance") eq(p[1].unit, 39, "off: UNIT_DATETIME")
   check(math.abs(utc_of_push(W, 1) - W.E.utc) <= 2, "off: the pushed UTC is the ESP32's")
   eq(W.adjusted, 1, "off: EdgeTX's clock corrected")
+  count("test clock")
+end
+
+do -- a radio with GPS mode: the verdict names the GPS port route too (one connector, LUA for this tool)
+  local W = world({ yml = yml(), rtc = 1765000000 - 5 * 3600 - 185, gps_mode = true })
+  W.start() W.open(2)
+  check(W.wait("ENTER: set the clock now."), "GPS mode: offered")
+  local flat = string.gsub(W.text(), "\n", " ")
+  check(has(flat, "EdgeTX corrects more than 20 s from GPS once the port is back to GPS, or when tsync sends the time"),
+    "GPS mode: both routes said: " .. flat)
+  W = world({ yml = yml(), rtc = 1765000000 - 5 * 3600 - 185 })
+  W.start() W.open(2)
+  check(W.wait("ENTER: set the clock now."), "no GPS mode: offered")
+  check(not has(string.gsub(W.text(), "\n", " "), "back to GPS"), "no GPS mode: tsync only")
   count("test clock")
 end
 
@@ -1123,21 +1139,42 @@ local SETUPS = {
   { o = { gfoff = 1 }, sensor = true, want = { lua = true, adj = true, gf = false, sensor = true }, says = "are off" },
   { o = { extra = "tsync,0,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
   { o = { def = "tsync,0,On", extra = "tsync,1,On" }, sensor = true, want = { lua = true, adj = true, gf = true, sensor = true } },
+  -- a radio with GPS mode, a LUA port and no GPS port: most likely one connector on the GPS port route,
+  -- switched to LUA for this tool (the TX16S MK3's recommended install): that leads, and the Global
+  -- Function and the Date sensor, only the LUA-only route's, are "--" (a note), never "!!"
+  { o = { gf = false }, gps = true, sensor = false, want = { lua = true, adj = true, gf = false, sensor = false },
+    soft = true, says = "One connector, normally GPS? Set AUX1 back to GPS after this tool: nothing else is needed." },
+  -- Adjust RTC off stays "!!" there: no route sets the clock without it
+  { o = { gf = false, adj = 0 }, gps = true, sensor = false, want = { lua = true, adj = false, gf = false, sensor = false },
+    soft = true, says = "Only for the LUA-only route" },
+  -- without GPS mode the LUA-only route is the only one: "!!"
+  { o = { gf = false }, sensor = false, want = { lua = true, adj = true, gf = false, sensor = false }, hard = true },
+  -- GPS mode with the GPS port saved (one connector, on GPS now): no route question
+  { o = { aux1 = "GPS", gf = false }, gps = true, sensor = false, want = { lua = false, adj = true, gf = false, sensor = false },
+    hard = true },
 }
 
 for k, c in ipairs(SETUPS) do
-  local W = world({ yml = yml(c.o), sensors = (not c.sensor) and {} or nil })
+  local W = world({ yml = yml(c.o), sensors = (not c.sensor) and {} or nil, gps_mode = c.gps })
   W.start() W.open(6)
   eq(W.title, "TimeSync Setup check", "setup: title")
   local all = {}
   for _ = 1, 6 do all[#all + 1] = W.text() W.key(EVT.NEXT) end
   local s = table.concat(all, "\n")
   local function mark(label) return string.match(s, "(%S+) " .. label) end
+  local soft = c.soft and "--" or "!!"
   eq(mark("LUA port"), c.want.lua and "ok" or "!!", "setup " .. k .. ": LUA port")
   eq(mark("Adjust RTC"), c.want.adj and "ok" or "!!", "setup " .. k .. ": Adjust RTC")
-  eq(mark("Global Function tsync"), c.want.gf and "ok" or "!!", "setup " .. k .. ": GF")
-  eq(mark("Date sensor"), c.want.sensor and "ok" or "!!", "setup " .. k .. ": sensor")
-  if c.says then check(has(s, c.says), "setup " .. k .. ": says " .. c.says .. ": " .. s) end
+  eq(mark("Global Function tsync"), c.want.gf and "ok" or soft, "setup " .. k .. ": GF")
+  eq(mark("Date sensor"), c.want.sensor and "ok" or soft, "setup " .. k .. ": sensor")
+  -- the wrapped text, joined again (wrap cuts at a space)
+  local flat = string.gsub(s, "\n", " ")
+  if c.says then check(has(flat, c.says), "setup " .. k .. ": says " .. c.says .. ": " .. s) end
+  if c.soft then
+    check(string.find(flat, "One connector, normally GPS", 1, true) < string.find(flat, "Global Function tsync", 1, true),
+      "setup " .. k .. ": the GPS route leads")
+  end
+  if c.hard then check(not has(flat, "One connector, normally GPS") and not has(s, "-- "), "setup " .. k .. ": no GPS route") end
   -- the colour tool decides the same from the same file
   local F = C.new_fs({ ["/RADIO/radio.yml"] = yml(c.o) })
   local r = ST.read_settings(F.fs)

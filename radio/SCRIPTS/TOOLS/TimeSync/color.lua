@@ -52,7 +52,8 @@
 --    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without a GPS.
 --    It only tells whether the radio has GPS mode at all: it returns nil without INTERNAL_GPS
 --    (api_general.cpp:1464-1483). There a LUA port with no GPS port may be a one-connector GPS
---    route user who switched the port to LUA for the tool, so the LUA-only texts say so.
+--    route user who switched the port to LUA for the tool (the TX16S MK3's recommended install), so
+--    the Test page leads with that route and shows what only the LUA-only route needs in grey.
 --  * lvgl.textEdit has no password mode and in 2.12.6 the keyboard's Enter key does nothing
 --    (gui/colorlcd/libui/keyboard_base.cpp:68,106): the screens say so. Its `set` runs only when
 --    editing ends with a changed text, and gets it with trailing spaces trimmed
@@ -1171,13 +1172,18 @@ local function push_time(d, t)
   setTelemetryValue(sn.id, sn.subId, sn.instance, t, UNIT_DATETIME, 0, "Date")
 end
 
+-- true where EdgeTX has a GPS mode (getTxGPS() is nil without INTERNAL_GPS: see the header)
+local function has_gps_mode()
+  return getTxGPS ~= nil and getTxGPS() ~= nil
+end
+
 local function start_test()
   if not load_st() or xfer_active() then return end
   local yml = stm.read_settings(the_fs())
   learn_ports(yml)
   S.test = stm.new_test({
     send = send, idle = client.idle, time = getTime, clock = radio_clock,
-    settings = yml, hello = S.hello ~= nil, sensor = date_sensor, push = push_time,
+    settings = yml, hello = S.hello ~= nil, sensor = date_sensor, push = push_time, gps_mode = has_gps_mode(),
   })
 end
 
@@ -1186,17 +1192,12 @@ local function test_text(block)
 end
 local function test_busy() return S.test ~= nil and S.test.busy() end
 
--- true where EdgeTX has a GPS mode (getTxGPS() is nil without INTERNAL_GPS: see the header)
-local function has_gps_mode()
-  return getTxGPS ~= nil and getTxGPS() ~= nil
-end
-
 local function wires_text()
   local p = S.ports or {}
   if S.test and S.test.link then
-    local t = "LUA-only route: tsync (a Global Function) sets the clock; it is paused while this tool is open."
-    if has_gps_mode() then t = t .. " " .. string.format(stm.TEXT.gps_route, port_text("lua")) end
-    return t
+    -- with GPS mode the one-connector GPS route leads (the "lead" block): this is the alternative
+    return (S.test.either and "On the LUA-only route" or "LUA-only route:") ..
+      " tsync (a Global Function) sets the clock; it is paused while this tool is open."
   end
   if p.lua and p.gps then -- two connectors: GPS on one AUX port, LUA on the other
     return "The link (" .. p.lua .. ") and the GPS stream (" .. p.gps ..
@@ -1224,7 +1225,11 @@ local function build_test()
   pg:button({ text = "Set the clock now", w = math.min(300, W),
     visible = function() return S.test ~= nil and S.test.can_push == true and not test_busy() end,
     press = function() S.test.push() return 0 end })
+  -- a radio with GPS mode, a LUA port, no GPS port: the one-connector GPS route leads, in the normal
+  -- colour; what only the LUA-only route needs is grey (selftest.lua settings_warnings)
+  pg:label({ w = W, text = test_text("lead") })
   pg:label({ w = W, color = COLOR_THEME_WARNING, text = test_text("warn") })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED, text = test_text("note") })
   pg:label({ w = W, color = COLOR_THEME_DISABLED, text = wires_text() })
   rows(pg, {
     { "button", { text = "Run again", w = 200, active = function() return not test_busy() end,

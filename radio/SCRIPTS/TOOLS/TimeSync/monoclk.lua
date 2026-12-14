@@ -99,8 +99,13 @@ function test.lines(o)
   if a <= 20 then
     wrap(o, "Fine: EdgeTX leaves up to 20 s alone.")
   else
-    wrap(o, "EdgeTX corrects more than 20 s when tsync sends the time (Setup check): it starts over when " ..
-      "you leave this tool.")
+    if getTxGPS ~= nil and getTxGPS() ~= nil then -- GPS mode: maybe one connector on the GPS port route
+      wrap(o, "EdgeTX corrects more than 20 s from GPS once the port is back to GPS, or when tsync sends " ..
+        "the time (LUA-only route, Setup check).")
+    else
+      wrap(o, "EdgeTX corrects more than 20 s when tsync sends the time (Setup check): it starts over when " ..
+        "you leave this tool.")
+    end
     wrap(o, "ENTER: set the clock now.")
   end
   if P.msg then wrap(o, P.msg) end

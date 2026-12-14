@@ -121,6 +121,9 @@ if screen then
   end
   model = { getSensor = function() return nil end, setSensor = function() return true end }
   setTelemetryValue = function() return false end
+  -- a radio with GPS mode (lua_bench.py sets TSYNC_GPS_MODE=1 for a scenario's gps_mode): getTxGPS is nil
+  -- without INTERNAL_GPS (api_general.cpp:1464-1483); this firmware's GGA says fix 0
+  if os.getenv("TSYNC_GPS_MODE") == "1" then getTxGPS = function() return { fix = false, numsat = 0 } end end
 end
 
 local loglines = {}

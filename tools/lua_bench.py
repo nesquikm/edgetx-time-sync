@@ -181,8 +181,9 @@ def close_tty(fd):
 class Radio:
     """One run of the tool: the host Lua in lockstep, the radio's serial hardware in real time."""
 
-    def __init__(self, fd, sd, lua, period_ms=50, ring=512, out=sys.stdout, wire=None):
+    def __init__(self, fd, sd, lua, period_ms=50, ring=512, out=sys.stdout, wire=None, gps_mode=False):
         self.fd, self.sd, self.lua, self.period = fd, sd, lua, period_ms / 1000.0
+        self.gps_mode = gps_mode  # the shim's getTxGPS (a radio with GPS mode) for the screens
         self.ring, self.out = ring, out
         self.wire = wire  # a text file: every byte read ("<") and written (">"), with the wall-clock time
 
@@ -198,7 +199,8 @@ class Radio:
         limit passes, or events() returns "END"."""
         cmd = [self.lua, os.path.join(HW, "edgetx_shim.lua"), self.sd, script or SD_TOOL + "lbench.lua",
                str(self.ring)] + ([screen] if screen else [])
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        env = dict(os.environ, TSYNC_GPS_MODE="1" if self.gps_mode else "0")
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
         kv, logs = {}, []
         st = {"tx_drops": 0, "rx_overruns": 0, "rx_overruns_before": 0, "runs": 0, "late_runs": 0, "max_fifo": 0,
               "cut": None, "rx_bytes": 0, "tx_bytes": 0}
@@ -526,6 +528,21 @@ SCREENS = {
                         ("sleep", 2)],
                  want=["ESP32 clock (UTC)", "Difference", "doesn't answer while it scans"],
                  never=[NO_ANSWER["color"], "The ESP32 doesn't answer: see What to check", "stopped answering"]),
+    # A TX16S MK3 on its recommended install: one connector, AUX1 normally GPS, switched to LUA for the tool, and
+    # nothing set up for tsync (no Global Function, no Date sensor). The radio has GPS mode (the shim's getTxGPS,
+    # gps_mode): the page leads with the one-connector route; what only the LUA-only route needs is grey, never
+    # red (the screen mock tags label colours: "[red] ", "[grey] "). Owner, real radio, 2026-12-14: it was red.
+    "test-one": dict(kind="color", desc="Test, one connector on the GPS port route (LUA for the tool), GPS mode",
+                     yml=("semver: 2.12.6\r\nboard: tx16smk3\r\ntimezoneMinutes: 0\r\ntimezone: -5\r\nadjustRTC: 1\r\n"
+                          "serialPort: \r\n   AUX1:\r\n      mode: LUA\r\n      power: 1\r\n"
+                          "   AUX2:\r\n      mode: NONE\r\n      power: 0\r\n"),
+                     gps_mode=True,
+                     steps=[("wait", "Clock: synced", 15), ("press", "Test"), ("wait", "Synced: NTP set", 40),
+                            ("wait", "Difference", 10), ("sleep", 2)],
+                     want=["ESP32 clock (UTC)", "One connector, normally on GPS (the usual install)? Set AUX1 back",
+                           "[grey] Only needed for the LUA-only route", "No Global Function runs tsync"],
+                     never=[NO_ANSWER["color"], "[red] No Global Function", "[red] This model has no Date sensor",
+                            "[red] Only needed"]),
     # Opened right after a port-open boot, the page reads STATUS through the boot's sync attempt (its silence, the
     # scan, the join, NTP), which is what this scenario is for; on 2026-12-13 it waited 10 s for "Sync: " and 5 s
     # more, and failed twice on a boot whose NTP took longer. "Sync: " shows before the scan, so the wait is
@@ -542,7 +559,7 @@ SCREENS = {
                        steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "ENTER"), ("sleep", 10)],
                        want=["TimeSync Test clock", "Difference"], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
 }
-SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "mono-status", "mono-sync", "mono-clock"]
+SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "test-one", "mono-status", "mono-sync", "mono-clock"]
 
 
 def flat(text):
@@ -620,6 +637,18 @@ class StepScript:
         self.since = t
 
 
+SCREEN_YML = ("semver: 2.12.6\r\nboard: tx16smk3\r\ntimezoneMinutes: 0\r\ntimezone: -5\r\nadjustRTC: 1\r\n"
+              "serialPort: \r\n   AUX1:\r\n      mode: GPS\r\n      power: 1\r\n"
+              "   AUX2:\r\n      mode: LUA\r\n      power: 0\r\n")
+
+
+def write_screen_yml(sd, text=None):
+    """The SD tree's /RADIO/radio.yml: a scenario's own (its "yml"), else LUA on AUX2, GPS on AUX1."""
+    os.makedirs(os.path.join(sd, "RADIO"), exist_ok=True)
+    with open(os.path.join(sd, "RADIO", "radio.yml"), "w") as fh:
+        fh.write(text or SCREEN_YML)
+
+
 def make_screen_sd(sd):
     """An SD tree with the whole tool (main.lua and every page) and a radio.yml (LUA on AUX2, GPS on AUX1)."""
     tool = os.path.join(sd, SD_TOOL.strip("/"))
@@ -630,11 +659,7 @@ def make_screen_sd(sd):
     for name in os.listdir(tool):
         if name.endswith(".luac"):
             os.remove(os.path.join(tool, name))
-    os.makedirs(os.path.join(sd, "RADIO"), exist_ok=True)
-    with open(os.path.join(sd, "RADIO", "radio.yml"), "w") as fh:
-        fh.write("semver: 2.12.6\r\nboard: tx16smk3\r\ntimezoneMinutes: 0\r\ntimezone: -5\r\nadjustRTC: 1\r\n"
-                 "serialPort: \r\n   AUX1:\r\n      mode: GPS\r\n      power: 1\r\n"
-                 "   AUX2:\r\n      mode: LUA\r\n      power: 0\r\n")
+    write_screen_yml(sd)
 
 
 def screen_verdict(sc, script, kind, emu=False):
@@ -666,8 +691,9 @@ def run_screens(a, port, out=sys.stdout):
             sc = SCREENS[name]
             print("\n=== %s: %s" % (name, sc["desc"]), file=out, flush=True)
             ring = a.mono_ring if sc["kind"] == "mono" else 512
+            write_screen_yml(a.sd, sc.get("yml"))
             radio = Radio(fd, a.sd, a.lua, period_ms=a.period_ms if sc["kind"] == "color" else 100, ring=ring, out=out,
-                          wire=wire)
+                          wire=wire, gps_mode=sc.get("gps_mode", False))
             if wire:
                 wire.write("%.4f # scenario %s\n" % (time.time(), name))
             script = StepScript(sc["steps"], out)

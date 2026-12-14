@@ -256,6 +256,27 @@ do -- warnings for the Test page
   eq(#w, 0, "warnings: LUA only, all set: none")
   w = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX2", "LUA", 0 } }, extra = GF_OK })))
   eq(#w, 0, "warnings: LUA only, the sensor unknown: no warning")
+  -- a radio with GPS mode, a LUA port, no GPS port: one connector on the GPS port route, most likely (the
+  -- TX16S MK3's recommended install): it leads; the Global Function and the sensor are notes, not warnings
+  local n, lead
+  local Y = read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "LUA", 1 }, { "AUX2", "NONE", 0 } } }))
+  w, n, lead = ST.settings_warnings(Y, nil, false, true)
+  eq(#w, 0, "warnings: GPS mode, LUA port: no warning")
+  eq(table.concat(n, "|"), T.lua_only_needs .. "|" .. string.format(T.no_gf, "none found") .. "|" .. T.no_sensor_warn,
+    "warnings: GPS mode, LUA port: the LUA-only route's needs as notes")
+  eq(table.concat(lead, "|"), string.format(T.one_connector, "AUX1"), "warnings: GPS mode, LUA port: the GPS route leads")
+  w, n, lead = ST.settings_warnings(read(yml({ tz = 1, adj = 0, ports = { { "AUX1", "LUA", 1 } } })), nil, false, true)
+  eq(table.concat(w, "|"), T.adjust_off_any, "warnings: GPS mode, LUA port, Adjust RTC off: still a warning")
+  eq(#n, 3, "warnings: GPS mode, LUA port, Adjust RTC off: the notes")
+  w, n, lead = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = GF_OK })), nil, 3, true)
+  check(#w == 0 and #n == 0 and lead[1] == string.format(T.one_connector, "AUX1"), "warnings: GPS mode, all set: the lead only")
+  -- without GPS mode: the LUA-only route is the only one: errors, no lead
+  w, n, lead = ST.settings_warnings(Y, nil, false, false)
+  eq(table.concat(w, "|"), string.format(T.no_gf, "none found") .. "|" .. T.no_sensor_warn, "warnings: no GPS mode: errors")
+  check(#n == 0 and #lead == 0, "warnings: no GPS mode: no notes, no lead")
+  -- a GPS port saved: no route question, GPS mode or not
+  w, n, lead = ST.settings_warnings(read(yml({ tz = 1, adj = 1, ports = { { "AUX1", "GPS", 1 } } })), nil, false, true)
+  check(#w == 0 and #n == 0 and #lead == 0, "warnings: GPS mode, GPS port: nothing")
   w = ST.settings_warnings({ ok = false, why = "gone" })
   check(has(w[1], "Can't read /RADIO/radio.yml (gone)"), "warnings: unreadable")
   w = ST.settings_warnings(nil)
@@ -910,6 +931,15 @@ do -- the settings warnings reach the page
   w = t.text("warn")
   check(has(w, T.adjust_off_link) and has(w, string.format(T.no_gf, "it is disabled")) and has(w, T.no_sensor_warn) and
     not has(w, "GPS ("), "warnings on the page, LUA only: " .. w)
+  eq(t.text("lead") .. t.text("note"), "", "warnings on the page, LUA only, no GPS mode: no lead, no notes")
+  -- the same on a radio with GPS mode: Adjust RTC alone is a warning; the rest are notes after the lead
+  Wd = world()
+  t = Wd.start({ ok = true, tz = 0, adjust_rtc = 0, gf = "off", ports = { AUX1 = { mode = "LUA", power = 1 }, AUX2 = { mode = "NONE", power = 0 } } },
+    nil, { sensor = function() return nil end, gps_mode = true })
+  eq(t.text("warn"), T.adjust_off_any, "warnings on the page, GPS mode: Adjust RTC only")
+  eq(t.text("lead"), string.format(T.one_connector, "AUX1"), "warnings on the page, GPS mode: the lead")
+  check(has(t.text("note"), T.lua_only_needs) and has(t.text("note"), string.format(T.no_gf, "it is disabled")) and
+    has(t.text("note"), T.no_sensor_warn), "warnings on the page, GPS mode: the notes: " .. t.text("note"))
   count("run: warnings")
 end
 
@@ -1098,14 +1128,28 @@ do
     has(s, "-> 1 kOhm -> AUX2 RX") and has(s, "AUX2's 5V to the ESP32's 5V"), "howto LUA only: one connector, power from AUX2")
   check(has(s, "4. SYS > Global Functions: switch ON, Lua Script, tsync.") and has(s, "none found"), "howto LUA only: the GF")
   short_lines(ST.howto({ yml = lua_only }), "LUA only")
-  check(not has(s, "GPS port route on one connector"), "howto LUA only, no GPS mode: no GPS-route note")
+  check(not has(s, "One connector, normally on GPS"), "howto LUA only, no GPS mode: no GPS-route note")
   check(has(s, "tsync asks with TIME: a firmware newer than v0.1.0"), "howto LUA only: the TIME firmware said")
   -- a radio that also has GPS mode: the port may be in LUA mode only for the tool (GPS route, one connector)
+  -- (the TX16S MK3's recommended install): it leads, and 4 and 5 are notes, never "bad"
   m, s = marks(ST.howto({ yml = lua_only, gps_mode = true }))
-  eq(table.concat(m, ","), "ok,unknown,unknown,bad,unknown", "howto LUA only, GPS mode: the same marks")
-  check(has(s, "GPS port route on one connector? Set AUX2 back to GPS") and has(s, "4 and 5 don't apply"),
-    "howto LUA only, GPS mode: the GPS route's way out said")
+  eq(table.concat(m, ","), "ok,unknown,unknown,unknown", "howto LUA only, GPS mode: the GF not marked bad")
+  check(has(s, "One connector, normally on GPS (the usual install)? Set AUX2 back") and
+    has(s, "to GPS after this tool: EdgeTX then reads the time there (with 3),") and
+    has(s, "which needs 4 and 5 too"), "howto LUA only, GPS mode: the GPS route leads")
+  check(string.find(s, "One connector, normally on GPS", 1, true) < string.find(s, "4. SYS > Global Functions", 1, true),
+    "howto LUA only, GPS mode: before the LUA-only checks")
+  check(has(s, "none found: only needed for the LUA-only route"), "howto LUA only, GPS mode: the GF a note")
   short_lines(ST.howto({ yml = lua_only, gps_mode = true }), "LUA only, GPS mode")
+  -- nothing set for tsync, Adjust RTC off, no sensor: Adjust RTC alone is bad (no route works without it)
+  local lua_bare = read(yml({ adj = 0, ports = { { "AUX1", "LUA", 1 } } }))
+  m, s = marks(ST.howto({ yml = lua_bare, sensor = false, gps_mode = true }))
+  eq(table.concat(m, ","), "ok,ok,bad", "howto LUA only, GPS mode, bare: Adjust RTC bad, GF and sensor unmarked")
+  check(has(s, "none in this model: only needed for the LUA-only route"), "howto LUA only, GPS mode: the sensor a note")
+  short_lines(ST.howto({ yml = lua_bare, sensor = false, gps_mode = true }), "LUA only, GPS mode, bare")
+  -- the same without GPS mode: the LUA-only route is the only one: all three bad
+  m = marks(ST.howto({ yml = lua_bare, sensor = false, gps_mode = false }))
+  eq(table.concat(m, ","), "ok,ok,bad,bad,bad", "howto LUA only, no GPS mode, bare: all three bad")
   local all_set = read(yml({ adj = 1, ports = { { "AUX1", "LUA", 1 } }, extra = GF_OK }))
   m, s = marks(ST.howto({ yml = all_set, sensor = 4 }))
   eq(table.concat(m, ","), "ok,ok,ok,ok,ok", "howto LUA only: all set")

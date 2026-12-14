@@ -117,7 +117,7 @@ priority, the CRSF settings, the portal's SSID and the BOOT-button window), over
 | `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The Lua link (the radio tools and the LUA-only route). 0 compiles it out (such an image is marked `NOLINK`, and the radio won't install it over the link: it would lose the link) |
 | `TSYNC_LINK_AUTO_NMEA` / `TSYNC_LINK_AUTO_HOLD_S` | 1 (0 in CRSF builds) / 90 | One-connector auto mode: the link's TX pin (GPIO6) carries NMEA from power-up until a valid link request, and again after this many seconds without one (66..3600) ([details](lua-link.md#11-auto-mode-nmea-on-the-links-tx-pin-until-a-link-client-talks)) |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical.md §1.9](electrical.md#19-pins-on-the-esp32) explains the choice) |
-| `TSYNC_FW_VERSION` | "0.2.2" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
+| `TSYNC_FW_VERSION` | "0.2.3" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick

@@ -72,9 +72,15 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   enabled), and the *Date* sensor in the current model (`model.getSensor`). On EdgeTX 3.0 (`model.setSensor`) *What
   to check* has a **Create the Date sensor** button; on 2.12 it says how to discover or add it. `tsync` asks with
   `TIME`, which v0.1.0 lacks: with such a firmware the Test page says to update it instead of promising a
-  correction. On a radio that also has GPS mode (`getTxGPS()` is not nil there), a LUA port without a GPS port may
-  just be a one-connector GPS port route switched to LUA for the tool: both pages then add that on that route you
-  switch the port back to GPS afterwards and need neither `tsync` nor the sensor.
+  correction. These checks are errors (red) only on a radio **without** GPS mode, where the LUA-only route is the
+  only one. On a radio that also has GPS mode (`getTxGPS()` is not nil there, e.g. the TX16S MK3), a LUA port without
+  a GPS port is most likely the recommended one-connector GPS port route, its port switched to LUA for the tool. So
+  the Test page then leads, in the normal colour, with *set that port back to GPS after this tool: nothing else is
+  needed*, and shows a missing Global Function or *Date* sensor in grey, as *only needed for the LUA-only route
+  (radios without GPS mode, or if you chose it)*; *What to check* says the same first and leaves those two items
+  unmarked (not ✗). *Adjust RTC* OFF stays a warning on every route: EdgeTX takes no time from the GPS port without
+  it either. The monochrome tool's *Setup check* agrees (`--` instead of `!!` for those two, after a line on the
+  one-connector route), and its *Test clock* names both routes.
 - **Networks**: the whole priority list. `secrets.h` entries are shown greyed (read-only); portal entries have *Up*,
   *Down* and *Forget*. *Add from scan* (the ESP32 scans, you pick a name, type its password) or *Add by name*.
   *Add from scan* asks again when the scan's start goes unanswered (a repeat gets the same "running"), waits up to

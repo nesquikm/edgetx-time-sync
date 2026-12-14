@@ -282,6 +282,22 @@ class Screens(unittest.TestCase):
                 self.assertTrue(os.path.exists(os.path.join(tool, f)), f)
             self.assertIn("mode: LUA", pathlib.Path(os.path.join(d, "RADIO", "radio.yml")).read_text())
 
+    def test_one_connector_scenario(self):
+        # Owner, TX16S MK3, 2026-12-14: one connector, AUX1 normally GPS, switched to LUA for the tool: the Test
+        # page showed the LUA-only route's needs in red. The scenario runs that install on a radio with GPS mode.
+        sc = lb.SCREENS["test-one"]
+        self.assertTrue(sc["gps_mode"])
+        self.assertIn("AUX1:\r\n      mode: LUA", sc["yml"])
+        self.assertNotIn("mode: GPS", sc["yml"])
+        self.assertIn("[red] No Global Function", sc["never"])
+        with tempfile.TemporaryDirectory() as d:
+            lb.make_screen_sd(d)
+            path = pathlib.Path(os.path.join(d, "RADIO", "radio.yml"))
+            lb.write_screen_yml(d, sc["yml"])
+            self.assertEqual(path.read_text(), sc["yml"].replace("\r\n", "\n"))
+            lb.write_screen_yml(d)  # the next scenario gets the default back
+            self.assertIn("mode: GPS", path.read_text())
+
     def test_emu_sync_args(self):
         import argparse
         p = argparse.ArgumentParser()

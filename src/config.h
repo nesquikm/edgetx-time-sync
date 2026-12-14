@@ -119,7 +119,7 @@ static_assert(TSYNC_LINK_AUTO_HOLD_S >= 66 && TSYNC_LINK_AUTO_HOLD_S <= 3600, "T
 // Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
 // descriptor (docs/lua-link.md §7.1). Bump on a release.
 #ifndef TSYNC_FW_VERSION
-#define TSYNC_FW_VERSION "0.2.2"
+#define TSYNC_FW_VERSION "0.2.3"
 #endif
 // The full version: plus "+<commit>" when the build defines TSYNC_FW_REV
 // (set by tools/fw_version.py from git: the 7-digit short hash, followed by

@@ -6,7 +6,8 @@
 -- the EVT_VIRTUAL_* keys for both) and returns:
 --   SCR.event(tok)  -> the event for run() (mono keys), after applying a colour one (press, menu, confirm)
 --   SCR.paused()    -> true while a colour modal (confirm/menu) is open: EdgeTX does not call run() then
---   SCR.text()      -> the screen as lines of text
+--   SCR.text()      -> the screen as lines of text (a label in COLOR_THEME_WARNING starts "[red] ", one in
+--                      COLOR_THEME_DISABLED "[grey] ")
 -- Events (one per step, from Python): "-" none; "KENTER" "KEXIT" "KNEXT" "KPREV" (a key: run(event));
 -- "P<hex of a button's text>" presses the first visible, active button with that text; "M<n>" picks value n
 -- of the open lvgl.menu; "C" confirms the open lvgl.confirm, "X" dismisses it; "B" is the page's back.
@@ -97,7 +98,10 @@ return function(kind)
       out[#out + 1] = "# " .. tostring(val(p.title)) .. (p.subtitle and (" / " .. tostring(val(p.subtitle))) or "")
     elseif o.kind == "label" then
       local t = val(p.text)
-      if t ~= nil and t ~= "" then out[#out + 1] = pad .. tostring(t) end
+      -- the colour the screen shows it in, where it means something: errors and greyed notes
+      local c = val(p.color)
+      local tag = (c == COLOR_THEME_WARNING and "[red] ") or (c == COLOR_THEME_DISABLED and "[grey] ") or ""
+      if t ~= nil and t ~= "" then out[#out + 1] = pad .. tag .. tostring(t) end
     elseif o.kind == "button" then
       local active = val(p.active)
       local t = tostring(val(p.text))

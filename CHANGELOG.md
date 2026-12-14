@@ -3,6 +3,26 @@
 What changed between releases. Every release's files and how to install them are on its
 [release page](https://github.com/nesquikm/edgetx-time-sync/releases).
 
+## 0.2.3
+
+Changes since v0.2.2: the radio tool's Test page no longer shows false errors on the recommended TX16S MK3 install.
+The firmware is unchanged apart from its version number; updating it is optional.
+
+### Radio scripts
+
+- On a radio with GPS mode (the TX16S MK3) and one connector on the GPS port route, switched to LUA for the tool,
+  the Test page showed, in red, that no Global Function runs `tsync` and that the model has no *Date* sensor: both
+  are needed only on the LUA-only route. With a LUA port, no GPS port and GPS mode on the radio, the page now leads
+  with the one-connector route in the normal colour (set the port back to GPS after this tool; nothing else is
+  needed) and shows those two in grey as *only needed for the LUA-only route*. *Adjust RTC* OFF is still a warning,
+  on every route. On a radio without GPS mode they stay errors, as before.
+- *What to check* says the same first and no longer marks those two items ✗ on such a radio; the monochrome tool's
+  *Setup check* shows them as `--` instead of `!!`, and its *Test clock* names both routes.
+
+### Documentation
+
+- Radio tools: when the LUA-only route's checks are errors and when they are only notes.
+
 ## 0.2.2
 
 Changes since v0.2.1: three small changes in the setup portal, found on an iPad. The radio scripts are unchanged.

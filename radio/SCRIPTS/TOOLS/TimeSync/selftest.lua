@@ -120,9 +120,14 @@ local T = {
   fine_link = "Fine: EdgeTX leaves it alone (it only corrects more than 20 s).",
   no_time_link = "This ESP32 firmware has no TIME command, which tsync needs: EdgeTX never gets the time " ..
     "until you update it (Update firmware; v0.1.0 lacks it).",
-  -- a radio that also has GPS mode (getTxGPS() not nil): the port may be in LUA mode only for the tool
-  gps_route = "Using the GPS port route on one connector instead? Then set %s back to GPS after this " ..
-    "tool: EdgeTX takes the time from it, and tsync and the Date sensor aren't needed.",
+  -- a radio that also has GPS mode (getTxGPS() not nil), a LUA port and no GPS port: most likely one
+  -- connector on the GPS port route, switched to LUA for this tool (the TX16S MK3's recommended
+  -- install). That leads; what the LUA-only route alone needs is a note, never an error.
+  one_connector = "One connector, normally on GPS (the usual install)? Set %s back to GPS after this " ..
+    "tool: EdgeTX takes the time from it (Adjust RTC on), and nothing else is needed.",
+  lua_only_needs = "Only needed for the LUA-only route (radios without GPS mode, or if you chose it):",
+  corrects_either = "EdgeTX corrects this once %s is back to GPS; on the LUA-only route, when tsync next " ..
+    "sends the time, once no tool runs.",
   can_push = "Or set it now (below).",
   pushing = "Sending the ESP32's time to EdgeTX...",
   pushed = "EdgeTX set its clock: the Date sensor, Adjust RTC and the time zone work.",
@@ -133,6 +138,8 @@ local T = {
   -- the saved settings
   adjust_off = "Adjust RTC is OFF (SYS > Radio Settings > GPS): EdgeTX never takes the time from the GPS.",
   adjust_off_link = "Adjust RTC is OFF (SYS > Radio Settings > GPS): EdgeTX ignores the time tsync sends.",
+  adjust_off_any = "Adjust RTC is OFF (SYS > Radio Settings > GPS): EdgeTX takes no time from the GPS port, " ..
+    "nor from tsync.",
   no_gf = "No Global Function runs tsync (SYS > Global Functions: switch ON, Lua Script, tsync): %s.",
   no_sensor_warn = "This model has no Date sensor (id 5453, instance 1): EdgeTX takes no time from tsync here.",
   no_gps = "No port is set to GPS (%s; SYS > Hardware > Serial port): EdgeTX doesn't read the ESP32's time.",
@@ -406,23 +413,38 @@ end
 local GF_WHY = { off = "it is disabled", switch = "its switch isn't ON", missing = "none found",
   disabled = "the radio's Global Functions are off" }
 
--- Warnings from the saved settings, for the Test page. sensor: in the LUA-only route, the Date
--- sensor's slot (find_sensor), false when the model has none, nil when unknown.
-function M.settings_warnings(yml, path, sensor)
-  local w = {}
+-- From the saved settings, for the Test page: warnings (shown as errors), notes (grey) and the lead
+-- (neutral, shown before both). sensor: in the LUA-only route, the Date sensor's slot (find_sensor),
+-- false when the model has none, nil when unknown. gps_mode: true when the radio also has GPS mode.
+-- A LUA port and no GPS port on a radio with GPS mode is ambiguous: one connector on the GPS port
+-- route, switched to LUA for this tool, or the LUA-only route. The first is the recommended install
+-- (TX16S MK3), so it leads, and the Global Function and the Date sensor, which only the LUA-only
+-- route needs, are notes. Adjust RTC OFF stays a warning: neither route sets the clock without it.
+-- -> warnings, notes, lead (lists of lines)
+function M.settings_warnings(yml, path, sensor, gps_mode)
+  local w, n, lead = {}, {}, {}
   if not yml or not yml.ok then
     w[#w + 1] = format(T.no_yml, path or M.YML, yml and yml.why or "not read")
-    return w
+    return w, n, lead
   end
   local r = M.roles(yml)
-  local clock = M.plan(r.gps, r.lua, r.stale or not r.known).clock
-  if yml.adjust_rtc == 0 then w[#w + 1] = clock == "link" and T.adjust_off_link or T.adjust_off end
+  local p = M.plan(r.gps, r.lua, r.stale or not r.known)
+  local clock = p.clock
+  local either = clock == "link" and gps_mode == true
+  if yml.adjust_rtc == 0 then
+    w[#w + 1] = (either and T.adjust_off_any) or (clock == "link" and T.adjust_off_link) or T.adjust_off
+  end
   if clock == "none" then w[#w + 1] = format(T.no_gps, modes(yml)) end
   if clock == "link" then
-    if yml.gf ~= "ok" then w[#w + 1] = format(T.no_gf, GF_WHY[yml.gf] or "unknown") end
-    if sensor == false then w[#w + 1] = T.no_sensor_warn end
+    local l = either and n or w
+    if yml.gf ~= "ok" then l[#l + 1] = format(T.no_gf, GF_WHY[yml.gf] or "unknown") end
+    if sensor == false then l[#l + 1] = T.no_sensor_warn end
+    if either then
+      lead[1] = format(T.one_connector, p.lua)
+      if #n > 0 then table.insert(n, 1, T.lua_only_needs) end
+    end
   end
-  return w
+  return w, n, lead
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -494,7 +516,8 @@ function M.delta_lines(c, yml)
     if c.link and c.no_time then
       t[#t + 1] = T.no_time_link
     elseif c.link then
-      t[#t + 1] = M.verdict(c.delta) == "fine" and T.fine_link or T.corrects_link
+      t[#t + 1] = M.verdict(c.delta) == "fine" and T.fine_link or
+        (c.either and format(T.corrects_either, c.either)) or T.corrects_link
     else
       t[#t + 1] = M.say(M.verdict(c.delta), M.roles(yml).gps)
     end
@@ -590,7 +613,8 @@ end
 --         time = getTime, clock = function() -> radio local seconds,
 --         settings = read_settings() result, hello = true if HELLO already answered,
 --         sensor = function() -> the Date sensor's slot or nil (find_sensor; nil function: unknown),
---         push = function(date, time): hands tsync's two values to EdgeTX (setTelemetryValue) }
+--         push = function(date, time): hands tsync's two values to EdgeTX (setTelemetryValue),
+--         gps_mode = true when the radio also has GPS mode (getTxGPS() not nil) }
 --
 -- States: hello -> diag0 -> status0 -> sync -> poll -> delta -> (watch) -> done. In the LUA-only
 -- route (plan clock "link") delta reads TIME (STATUS on a firmware without it) and there is no
@@ -618,7 +642,10 @@ function M.new_test(o)
   end
   local ss
   if t.link then ss = sensor_state() end
-  t.warnings = M.settings_warnings(o.settings, nil, ss)
+  t.warnings, t.notes, t.lead = M.settings_warnings(o.settings, nil, ss, o.gps_mode)
+  -- a LUA port, no GPS port, a radio with GPS mode: maybe one connector on the GPS port route (the port
+  -- named in the clock's verdict)
+  t.either = t.link and o.gps_mode == true and plan.lua or nil
 
   local function changed() t.rev = t.rev + 1 end
 
@@ -630,7 +657,7 @@ function M.new_test(o)
     if (res.synced or (num(res.utc) > 0 and "1")) ~= "1" or num(res.utc) <= 0 then return nil end
     local tz = t.yml and t.yml.ok and t.yml.tz or nil
     local c = M.compare(o.clock(), tz, num(res.utc))
-    c.link, c.no_time = t.link, t.no_time
+    c.link, c.no_time, c.either = t.link, t.no_time, t.either
     return c
   end
 
@@ -861,6 +888,10 @@ function M.new_test(o)
       add(t.gps)
     elseif block == "warn" then
       add(t.warnings)
+    elseif block == "lead" then
+      add(t.lead)
+    elseif block == "note" then
+      add(t.notes)
     end
     return out
   end
@@ -892,6 +923,7 @@ end
 -- -> list of { mark = "ok" | "bad" | "unknown" | nil, text = ... }
 
 local CANT = "can't check from here"
+local LUA_ONLY = ": only needed for the LUA-only route"
 
 function M.howto(info)
   local out = {}
@@ -924,11 +956,17 @@ function M.howto(info)
   end
   local mark, why
   if p.clock == "link" then -- the LUA-only route (docs/lua-only-route.md)
+    -- a radio that also has GPS mode: most likely one connector on the GPS port route, switched to LUA
+    -- for this tool (the recommended install): that leads, and 4 and 5 are notes, never "bad"
+    local either = info.gps_mode == true
     line("1. SYS > Hardware > Serial port: " .. lua .. " = LUA", "ok")
-    line("   No port is GPS: the LUA-only route (tsync.lua sets the clock).")
-    if info.gps_mode then -- this radio also has GPS mode: maybe a one-connector GPS route
-      line("   GPS port route on one connector? Set " .. lua .. " back to GPS after this")
-      line("   tool; EdgeTX then reads the time there, and 4 and 5 don't apply.")
+    if either then
+      line("   One connector, normally on GPS (the usual install)? Set " .. lua .. " back")
+      line("   to GPS after this tool: EdgeTX then reads the time there (with 3),")
+      line("   and nothing else is needed. Else: the LUA-only route (tsync.lua")
+      line("   sets the clock), which needs 4 and 5 too.")
+    else
+      line("   No port is GPS: the LUA-only route (tsync.lua sets the clock).")
     end
     local pw
     if info.get_power then pw = info.get_power(PORT_NR[lua])
@@ -939,11 +977,13 @@ function M.howto(info)
     mark = (not have or yml.adjust_rtc == nil) and "unknown" or (yml.adjust_rtc == 1 and "ok") or "bad"
     line("3. SYS > Radio Settings > GPS: Adjust RTC ON (off by default).", mark)
     line("   Set your Time zone there too: the ESP32 sends UTC.")
-    mark = not have and "unknown" or (yml.gf == "ok" and "ok") or "bad"
+    local bad = not either and "bad" or nil -- with GPS mode: a note (no mark), not an error
+    mark = not have and "unknown" or (yml.gf == "ok" and "ok") or bad
     line("4. SYS > Global Functions: switch ON, Lua Script, tsync.", mark)
-    if have and yml.gf ~= "ok" then detail(GF_WHY[yml.gf] or "unknown") end
-    mark = info.sensor and "ok" or (info.sensor == false and "bad") or "unknown"
+    if have and yml.gf ~= "ok" then detail((GF_WHY[yml.gf] or "unknown") .. (either and LUA_ONLY or "")) end
+    if info.sensor then mark = "ok" elseif info.sensor == false then mark = bad else mark = "unknown" end
     line("5. This model: a Date sensor (Custom, id 5453, instance 1).", mark)
+    if either and info.sensor == false then detail("none in this model" .. LUA_ONLY) end
     if info.sensor == false then
       if info.can_create then detail("create it with the button below")
       else

@@ -1878,7 +1878,7 @@ do -- LUA only, all set up: the Test page reads TIME, says what tsync will do, s
   check(has(s, "Difference: -3 min 05 s") and has(s, ST.TEXT.corrects_link), "LUA only: the verdict")
   check(not has(s, "GPS (") and not has(s, "Watching") and not has(s, "GPS stream"), "LUA only: no GPS port asked or watched")
   check(has(s, "LUA-only route: tsync"), "LUA only: the route said")
-  check(not has(s, "GPS port route on one connector"), "LUA only, no GPS mode: no GPS-route note")
+  check(not has(s, "One connector, normally on GPS"), "LUA only, no GPS mode: no GPS-route note")
   local n = #Tw.esp.log
   Tw.press("Set the clock now")
   check(wait_for(Tw, ST.TEXT.pushed), "LUA only: EdgeTX set its clock: " .. Tw.screen_text())
@@ -1914,16 +1914,66 @@ do -- LUA only, nothing set up: the warnings, the checklist, and the push refuse
   count("ports")
 end
 
-do -- a radio with GPS mode (e.g. the TX16S MK3) and its one connector switched to LUA for the tool: the
-  -- LUA-only texts say how the GPS port route differs
-  local Tw = test_world({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), script = SUCCESS, rtc = 1765000000 + 3600 - 185,
-    gps_mode = true })
+-- the shown labels' texts by colour: warn (COLOR_THEME_WARNING), grey (COLOR_THEME_DISABLED), plain (none)
+local function by_color(Tw)
+  local out = { warn = {}, grey = {}, plain = {}, other = {} }
+  for _, o in ipairs(Tw.shown("label")) do
+    local s = Tw.text_of(o)
+    if type(s) == "string" and s ~= "" then
+      local c = o.cur.color
+      local k = (c == nil and "plain") or (c == 10 and "warn") or (c == 11 and "grey") or "other"
+      out[k][#out[k] + 1] = s
+    end
+  end
+  for k, v in pairs(out) do out[k] = table.concat(v, "\n") end
+  return out
+end
+
+do -- a radio with GPS mode (e.g. the TX16S MK3) and its one connector switched to LUA for the tool (the
+  -- recommended install: AUX1 normally GPS): the page leads with that route in the normal colour, and
+  -- what only the LUA-only route needs (the Global Function, the Date sensor) is grey, never red
+  local Y = yml(1, 0, 1, "LUA", 1, "NONE", 0)
+  local Tw = test_world({ yml = Y, script = SUCCESS, rtc = 1765000000 + 3600 - 185, gps_mode = true })
   Tw.press("Test")
   check(wait_for(Tw, ST.TEXT.can_push), "GPS mode, LUA port: done")
-  check(has(Tw.screen_text(), string.format(ST.TEXT.gps_route, "AUX1")), "GPS mode, LUA port: the GPS route's way out: " ..
-    Tw.screen_text())
-  local h = howto_text({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), gps_mode = true })
-  check(has(h, "GPS port route on one connector? Set AUX1 back to GPS"), "GPS mode, LUA port: What to check says it")
+  local s = Tw.screen_text()
+  local c = by_color(Tw)
+  local lead = string.format(ST.TEXT.one_connector, "AUX1")
+  check(has(c.plain, lead), "GPS mode, LUA port: the one-connector route, normal colour: " .. c.plain)
+  eq(c.warn, "", "GPS mode, LUA port: nothing in red")
+  check(has(c.grey, ST.TEXT.lua_only_needs) and has(c.grey, string.format(ST.TEXT.no_gf, "none found")) and
+    has(c.grey, ST.TEXT.no_sensor_warn), "GPS mode, LUA port: the LUA-only route's needs in grey: " .. c.grey)
+  local at = string.find(s, lead, 1, true)
+  check(at ~= nil and at < string.find(s, ST.TEXT.lua_only_needs, 1, true) and
+    at < string.find(s, "On the LUA-only route tsync", 1, true), "GPS mode, LUA port: the GPS route leads: " .. s)
+  check(has(s, string.format(ST.TEXT.corrects_either, "AUX1")), "GPS mode, LUA port: the verdict names both routes")
+  dump("Test, GPS mode, one connector on AUX1 (LUA for the tool), nothing for tsync", Tw)
+  local h = howto_text({ yml = Y, gps_mode = true })
+  check(has(h, "One connector, normally on GPS (the usual install)? Set AUX1 back"),
+    "GPS mode, LUA port: What to check leads with it")
+  check(not has(h, BAD .. " 4.") and not has(h, BAD .. " 5.") and has(h, "only needed for the LUA-only route"),
+    "GPS mode, LUA port: What to check: 4 and 5 not marked bad")
+  check(has(h, OK .. " 3. SYS > Radio Settings > GPS: Adjust RTC ON"), "GPS mode, LUA port: Adjust RTC on")
+  -- Adjust RTC OFF stays an error: no route sets the clock without it
+  Y = yml(1, 0, 0, "LUA", 1, "NONE", 0)
+  Tw = test_world({ yml = Y, script = SUCCESS, rtc = 1765000000 + 3600 - 185, gps_mode = true })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.can_push), "GPS mode, Adjust RTC off: done")
+  c = by_color(Tw)
+  eq(c.warn, ST.TEXT.adjust_off_any, "GPS mode, Adjust RTC off: that alone in red")
+  check(has(c.plain, string.format(ST.TEXT.one_connector, "AUX1")), "GPS mode, Adjust RTC off: the route still leads")
+  h = howto_text({ yml = Y, gps_mode = true })
+  check(has(h, BAD .. " 3. SYS > Radio Settings > GPS: Adjust RTC ON"), "GPS mode, Adjust RTC off: What to check: bad")
+  -- a radio without GPS mode: the LUA-only route is the only one: its needs stay errors
+  Tw = test_world({ yml = yml(1, 0, 1, "LUA", 1, "NONE", 0), script = SUCCESS, rtc = 1765000000 + 3600 - 185 })
+  Tw.press("Test")
+  check(wait_for(Tw, ST.TEXT.can_push), "no GPS mode, LUA port: done")
+  c = by_color(Tw)
+  check(has(c.warn, string.format(ST.TEXT.no_gf, "none found")) and has(c.warn, ST.TEXT.no_sensor_warn),
+    "no GPS mode, LUA port: the needs in red: " .. c.warn)
+  check(not has(Tw.screen_text(), "One connector, normally on GPS"), "no GPS mode, LUA port: no GPS route")
+  check(has(c.grey, "LUA-only route: tsync"), "no GPS mode, LUA port: the route said")
+  dump("Test, no GPS mode, LUA port, nothing for tsync", Tw)
   count("ports")
 end
 

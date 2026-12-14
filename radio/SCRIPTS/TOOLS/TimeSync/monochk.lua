@@ -69,10 +69,16 @@ function setup.open() T.P.cfg = settings() end
 function setup.lines(o)
   local P = T.P
   local c = P.cfg
-  local function item(ok, text, todo)
-    wrap(o, (ok and "ok " or "!! ") .. text)
+  -- soft: a check only the LUA-only route needs, on a radio that also has GPS mode: "--", not "!!"
+  local function item(ok, text, todo, soft)
+    wrap(o, (ok and "ok " or soft and "-- " or "!! ") .. text)
     if not ok and todo then wrap(o, "   " .. todo) end
   end
+  -- as selftest.lua's settings_warnings: a LUA port and no GPS port on a radio with GPS mode is most
+  -- likely one connector on the GPS port route, switched to LUA for this tool: that leads, and the
+  -- Global Function and the Date sensor are only the LUA-only route's
+  local soft = c and (c.lua == "AUX1" or c.lua == "AUX2") and c.gps ~= "AUX1" and c.gps ~= "AUX2" and
+    getTxGPS ~= nil and getTxGPS() ~= nil
   if not c then wrap(o, "Can't read /RADIO/radio.yml.") else
     -- as selftest.lua's What to check: GPS on an AUX port and no AUX port LUA is one connector on
     -- the GPS port route: that port goes to LUA for the tool, then back
@@ -80,16 +86,21 @@ function setup.lines(o)
     item(aux, "LUA port: " .. (c.lua or "none"), (c.gps == "AUX1" or c.gps == "AUX2") and
       ("SYS > Hardware: " .. c.gps .. " (GPS now) = LUA for this tool, then back to GPS") or
       "SYS > Hardware: AUX = LUA")
+    if soft then
+      wrap(o, "One connector, normally GPS? Set " .. c.lua .. " back to GPS after this tool: " ..
+        "nothing else is needed.")
+    end
     item(c.adj == "1", "Adjust RTC", "Radio setup: Adjust RTC ON")
+    if soft then wrap(o, "Only for the LUA-only route (no GPS mode, or chosen):") end
     local g = c.gf
     item(c.gfoff ~= "1" and g and g.on and g.sw == "ON", "Global Function tsync", c.gfoff == "1" and
       "the radio's Global Functions are off: turn them on" or
       g and (g.on and ("its switch is " .. tostring(g.sw) .. ": set ON") or "enable it")
-      or "SYS > Global Functions: ON, Lua Script, tsync")
+      or "SYS > Global Functions: ON, Lua Script, tsync", soft)
   end
   local slot, free = sensor()
   item(slot ~= nil, "Date sensor (this model)", model.setSensor and (free and "ENTER: create it" or "no free slot")
-    or "Telemetry: Discover new sensors while tsync runs, or add Custom id 5453 instance 1")
+    or "Telemetry: Discover new sensors while tsync runs, or add Custom id 5453 instance 1", soft)
   wrap(o, "The model must not turn Global Functions off.")
   if P.msg then wrap(o, P.msg) end
 end
