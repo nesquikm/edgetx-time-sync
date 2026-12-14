@@ -1951,8 +1951,18 @@ COMMANDS = {
 }
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse swallows OSError when it prints (--help, usage errors). With unbuffered output
+    (python3 -u, PYTHONUNBUFFERED) a closed reader then went unnoticed and --help | true exited 0;
+    let a closed pipe through, so run_cli() turns it into 141 like every other command."""
+
+    def _print_message(self, message, file=None):
+        if message:
+            (file or sys.stderr).write(message)
+
+
 def build_parser():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = _Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true", help="run the shared test vectors and exit")
     ap.add_argument("port", help="serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbmodemflip_XXXX1")
     ap.add_argument("--baud", type=int, default=115200, help="default 115200")
