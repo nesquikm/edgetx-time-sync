@@ -3,6 +3,36 @@
 What changed between releases. Every release's files and how to install them are on its
 [release page](https://github.com/nesquikm/edgetx-time-sync/releases).
 
+## 0.2.1
+
+Changes since v0.2.0: small fixes and corrections, no new features. The radio scripts are unchanged; updating the
+firmware is optional.
+
+### Firmware
+
+- The Wi-Fi transmit power cap is checked once after each step that can change it (access point start, a join,
+  a mode change) instead of every 250 ms, and the setup portal logs the driver's max TX power at start.
+- The setup portal's DNS server always releases its socket buffer when it stops, also after a start that failed.
+- The build pins the Arduino core (2.0.17) and esptool (4.5.1) exactly; the firmware is the same size as 0.2.0's.
+
+### Host tools
+
+- `lua_link.py` into a closed pipe (`status | true`, `monitor | head`) exits with 141 and no traceback (it said
+  "Exception ignored ... BrokenPipeError" and exited 120, or 1 while printing).
+- `lua_link.py monitor` into a pipe or file writes each line at once instead of in blocks.
+- `lua_link.py update`: a Ctrl-C while aborting a refused install no longer prints the trial advice (nothing was on
+  trial).
+- `tools/check_dns_override.sh` matches the project's own `lib/DNSServer` header exactly, and reads Windows paths.
+
+### Documentation
+
+- CRSF bay: a joined, cut-short reply can pass the 8-bit CRC (about 1 in 256) and carry a wrong time; what limits
+  it is spelled out (it used to say a wrong time never happens). New: a **0.5 A polyfuse in the bay's VBAT lead**.
+- Electrical: **GND and 5V swapped** at the connector added to the swaps that cause damage; the XC6802 charge-current
+  formula now cites its datasheet page.
+- First power-up: Wi-Fi runs from ~3 s to ~13 s after power-up (it said ~3–10 s); start the meter's MIN-hold
+  right after switching the power on and keep it for about 30 s.
+
 ## 0.2.0
 
 Changes since v0.1.0 (2026-12-13). Firmware, radio scripts and documentation; tested on the bench (ESP32-C3 on USB,

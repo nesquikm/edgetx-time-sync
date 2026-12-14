@@ -733,8 +733,10 @@ static_assert(TSYNC_WIFI_TX_POWER >= 8 && TSYNC_WIFI_TX_POWER <= 84,
               "TSYNC_WIFI_TX_POWER: 8..84 (0.25 dBm units, e.g. WIFI_POWER_8_5dBm = 34)");
 
 // Re-applies the cap whenever the driver starts an interface or joins a
-// network: the blob doesn't document whether a mode change, an AP config or a
-// country change (a join may bring one) resets max_tx_power. Runs in the
+// network. A mode change keeps max_tx_power (the driver blobs' disassembly
+// shows it persisting across esp_wifi_set_mode; not documented); the hook is
+// a cheap guard against what the blobs don't document, such as a country
+// change that a join may bring. Runs in the
 // core's "arduino_events" task, which the core itself uses for driver calls
 // (esp_wifi_set_ps on STA_START), so it also covers the scans and joins that
 // WiFiManager runs blocking inside process(). Hooked only to events that
@@ -752,7 +754,9 @@ void hookTxPowerCap() {
 }
 
 // True if the driver's max TX power is at or below the cap, re-capping first
-// if it isn't; false if it can't be read or brought down.
+// if it isn't; false if it can't be read or brought down. Checked once after
+// each step that starts an interface, joins or changes the mode (the event
+// hooks above re-cap in between), not polled.
 bool txPowerWithinCap() {
   int8_t p = 0;
   if (esp_wifi_get_max_tx_power(&p) != ESP_OK) return false;
@@ -760,6 +764,16 @@ bool txPowerWithinCap() {
   LOG("[wifi] TX power %d (0.25 dBm) above the cap: re-capping\n", p);
   return esp_wifi_set_max_tx_power(kTxPowerCap) == ESP_OK && esp_wifi_get_max_tx_power(&p) == ESP_OK &&
          p <= kTxPowerCap;
+}
+
+// Logs the driver's max TX power next to the cap (both in 0.25 dBm units).
+void logTxPower(const char* tag) {
+  int8_t p = 0;
+  if (esp_wifi_get_max_tx_power(&p) == ESP_OK) {
+    LOG("[%s] max TX power %d (0.25 dBm), cap %d\n", tag, p, kTxPowerCap);
+  } else {
+    LOG("[%s] max TX power unreadable\n", tag);
+  }
 }
 
 // Caps the transmit power; false if that failed. The driver must have
@@ -1415,7 +1429,6 @@ tsync::link::ScanResult g_scanResults[tsync::link::kMaxScanResults];
 size_t g_scanCount = 0;
 tsync::link::ScanState g_scanState = tsync::link::ScanState::None;
 uint32_t g_scanStartMs = 0;
-uint32_t g_scanCheckedMs = 0;
 
 bool g_linkPortal = false;  // the radio asked for the portal (PORTAL OPEN)
 
@@ -1482,13 +1495,7 @@ void endLinkScan(const char* why, int16_t found, uint32_t now) {
 void pollLinkScan() {
   if (!g_linkScanning) return;
   const uint32_t now = millis();
-  if (now - g_scanCheckedMs >= 250) {
-    g_scanCheckedMs = now;
-    if (!txPowerWithinCap()) {
-      endLinkScan("TX power above the cap", 0, now);
-      return;
-    }
-  }
+  // The cap was checked when the scan started; a scan changes no mode.
   const int bits = WiFi.getStatusBits();  // one snapshot of both bits
   switch (tsync::pollScan((bits & WIFI_SCAN_DONE_BIT) != 0, (bits & WIFI_SCANNING_BIT) != 0, now, g_scanStartMs,
                           kLinkScanMaxMs)) {
@@ -1585,7 +1592,7 @@ class EspLinkHost : public tsync::link::LinkHost {
     }
     g_linkScanning = true;
     g_scanState = tsync::link::ScanState::Running;
-    g_scanStartMs = g_scanCheckedMs = t0;
+    g_scanStartMs = t0;
     LOG("[link] scan started (radio's request; Wi-Fi start took %lu ms)\n", static_cast<unsigned long>(t0 - asked));
     return tsync::link::ScanStart::Started;
   }
@@ -2245,14 +2252,11 @@ bool joinPending(uint32_t opened) {
   }
   WiFi.begin(g_pending.ssid, g_pending.pass[0] ? g_pending.pass : nullptr);
   const uint32_t t0 = millis();
-  uint32_t checked = t0;
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < kPortalJoinMs && millis() - opened < kPortalHardLimitMs) {
-    if (millis() - checked >= 250) {
-      checked = millis();
-      if (!txPowerWithinCap()) abortPortal("TX power above the cap");
-    }
     delay(50);
   }
+  // Once after the join, which may have brought a country change.
+  if (!txPowerWithinCap()) abortPortal("TX power above the cap");
   bool stored = false;
   if (WiFi.status() == WL_CONNECTED) {
     const bool firstSetup = g_nets.portalAuth() == tsync::PortalAuth::OpenFirstSetup;
@@ -2363,9 +2367,9 @@ void runPortal() {
   if (wm.getConfigPortalActive() && !(capTxPower(AP_STARTED_BIT) && txPowerWithinCap())) {
     abortPortal("the TX power cap failed");
   }
+  if (wm.getConfigPortalActive()) logTxPower("portal");
   bool saved = false;
   const uint32_t opened = millis();
-  uint32_t checked = opened;
   while (wm.getConfigPortalActive()) {
     const uint32_t now = millis();
     // WiFiManager's timeout restarts with every page load, so a client that
@@ -2373,11 +2377,6 @@ void runPortal() {
     if (now - opened >= kPortalHardLimitMs) {
       LOG("[portal] open for %u s: closing\n", 2 * TSYNC_PORTAL_TIMEOUT_S);
       break;
-    }
-    // Belt and braces for the event hooks.
-    if (now - checked >= 250) {
-      checked = now;
-      if (!txPowerWithinCap()) abortPortal("TX power above the cap");
     }
     // Serves the pages; its own save never runs (handleSave replaces it), so
     // it never reports a join itself.

@@ -174,8 +174,8 @@ ESP32's 5V pad.
 |---|---|---|
 | ESP32-C3 supply | 3.0–3.6 V; the supply must deliver at least 0.5 A | ✅ ESP32-C3 datasheet v2.5, Table 5-2 |
 | ESP32-C3 Wi-Fi TX peak | **335 mA** (802.11b, 1 Mbps, 21 dBm). RX about 84 mA | ✅ ESP32-C3 datasheet v2.5, Table 5-7 |
-| XIAO ESP32C3 power path | 5V pad (= USB VBUS) → 500 mA polyfuse F1 (net `USB_FUSED_5V`) → diode D1 (MSK4005) → TI **TLV75733P** LDO (rated 1 A output current; Seeed's schematic labels the 3V3 rail "700mA"). A load switch Q1 (LP0404N3T5G) also lets a battery on VBAT feed the LDO | ✅ [XIAO ESP32C3 schematic v1.3](https://files.seeedstudio.com/wiki/XIAO_WiFi/Resources/XIAO_ESP32C3_v1.3_SCH_260116.pdf), [TI TLV757P datasheet](https://www.ti.com/lit/ds/symlink/tlv757p.pdf) SBVS322C §5.3 |
-| XIAO: the 5V pad also feeds the Li-ion **charger** U1 (XC6802 per the drawing; ETA4054 per the rev 1.1 note in its revision history; VIN = `USB_FUSED_5V`), whose output is the `VBAT` net on the underside **BAT+/BAT− pads** (`BAT0`/`GND0` in the schematic) | ✅ schematic v1.3 p. 3 (revision history p. 2). So: **never connect a battery** to BAT+/BAT− in the radio: R22 = 2.7 kΩ sets the charge current to about 370 mA (XC6802: I<sub>BAT</sub> = 1000 / R<sub>SEN</sub>, ✅ Torex XC6802 datasheet; 🟡 if the board carries the ETA4054 instead), and 370 mA of charging plus the 335 mA Wi-Fi peak is more than the 500 mA fuse. And **cover those pads with Kapton**: with the board powered they are live, up to ~4.2 V (🟡 the charger's float voltage, not measured with no battery) | same schematic |
+| XIAO ESP32C3 power path | 5V pad (= USB VBUS) → 500 mA polyfuse F1 (net `USB_FUSED_5V`) → diode D1 (MSK4005) → TI **TLV75733P** LDO (U2, TLV75733PDBVR: DBV package, SOT-23-5; rated 1 A output current; Seeed's schematic labels the 3V3 rail "700mA"). A load switch Q1 (LP0404N3T5G) also lets a battery on VBAT feed the LDO | ✅ [XIAO ESP32C3 schematic v1.3](https://files.seeedstudio.com/wiki/XIAO_WiFi/Resources/XIAO_ESP32C3_v1.3_SCH_260116.pdf), [TI TLV757P datasheet](https://www.ti.com/lit/ds/symlink/tlv757p.pdf) SBVS322C §5.3 |
+| XIAO: the 5V pad also feeds the Li-ion **charger** U1 (XC6802 per the drawing; ETA4054 per the rev 1.1 note in its revision history; VIN = `USB_FUSED_5V`), whose output is the `VBAT` net on the underside **BAT+/BAT− pads** (`BAT0`/`GND0` in the schematic) | ✅ schematic v1.3 p. 3 (revision history p. 2). So: **never connect a battery** to BAT+/BAT− in the radio: R22 = 2.7 kΩ sets the charge current to about 370 mA (XC6802: I<sub>BAT</sub> = 1000 / R<sub>SEN</sub> with V<sub>ISEN</sub> = 1.0 V typ., ✅ Torex XC6802 datasheet ETR2501-009 p. 5, *Operational explanation*, consistent with the p. 4 table: R<sub>SEN</sub> = 2 kΩ gives 465–523 mA; read from [LCSC's copy](https://atta.szlcsc.com/upload/public/pdf/source/20171225/C160463_15141883985991203342.pdf), checked 2026-12-14, as Torex's own download refused scripted access; 🟡 if the board carries the ETA4054 instead), and 370 mA of charging plus the 335 mA Wi-Fi peak is more than the 500 mA fuse. And **cover those pads with Kapton**: with the board powered they are live, up to ~4.2 V (🟡 the charger's float voltage, not measured with no battery) | same schematic |
 | XIAO regulator input limits | TLV757P: 5.5 V maximum input, 6.0 V absolute maximum | ✅ [TI TLV757P](https://www.ti.com/product/TLV757P) datasheet SBVS322C, §5.1 and §5.3 |
 | ESP32-C3 SuperMini power path | 5V pin (= USB VBUS) → BAT60J Schottky → **ME6211C33** LDO | ✅ [vendor page + schematic](https://www.nologo.tech/en/product/esp32/esp32c3SuperMini/esp32C3SuperMini.html) |
 | ME6211C33 output current | about 500 mA, a **typical** figure (SOT23-5, V<sub>IN</sub> = V<sub>OUT</sub> + 1 V); input 6.5 V absolute maximum | 🟡 ME6211 datasheet (Microne), read from a distributor copy |
@@ -395,10 +395,14 @@ that live ends can't touch each other or the board. On an external port, plug in
    - an **RX** with a board pull-up drops to 1.65 V or less (assuming the pull-up is 10 kΩ or more);
    - a floating **RX** goes to ~0 V.
 
-   The silkscreen should agree (some boards have it swapped: [radios.md](radios.md)). The two swaps that cause damage
-   are the connector's **5V onto an ESP32 GPIO** (current-limited by the 1 kΩ, but don't test it) and the ESP32's
+   The silkscreen should agree (some boards have it swapped: [radios.md](radios.md)). The three swaps that cause
+   damage are the connector's **5V onto an ESP32 GPIO** (current-limited by the 1 kΩ, but don't test it), the ESP32's
    **5V pad onto the radio's TX** (the board's input capacitors and LDO then load a push-pull MCU pin; on the MK3's
-   STM32H750 that pin is specified for at most 20 mA sourced: DS12556 "Output driving current" and Table 49). If you
+   STM32H750 that pin is specified for at most 20 mA sourced: DS12556 "Output driving current" and Table 49), and
+   **GND and 5V reversed**: no resistor limits that current, an electrolytic across 5V/GND
+   ([above](#15-the-esp32-boards-power-path-regulator-current)) is reverse-biased, and on the XIAO the Li-ion charger,
+   whose VIN sits on the 5V pad behind the fuse, sees a reverse supply (🟡 the outcome is not tested, on purpose).
+   GND is the wire found in step 1: check it again on the soldered cable before the first power-up. If you
    are still unsure, don't guess: compare with the silkscreen under a magnifier.
 4. **Wire colours mean nothing.** Write down which colour is GND, 5V, RX and TX on *your* cable.
 5. **Extra pins** (e.g. a CS or EN pin) look like a floating RX on the meter. Use the silkscreen, or pick one, wire it

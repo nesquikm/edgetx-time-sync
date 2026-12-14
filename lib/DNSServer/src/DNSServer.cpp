@@ -8,8 +8,11 @@ bool DNSServer::start(const uint16_t& port, const String& domainName, const IPAd
   return running_;
 }
 
+// Always reaches udp_.stop(): a begin() that failed after its first step
+// (the core's WiFiUDP allocates its 1460-byte TX buffer before it creates the
+// socket) leaves memory behind while running_ stays false. WiFiUDP::stop() is
+// safe on a socket that was never opened.
 void DNSServer::stop() {
-  if (!running_) return;
   udp_.stop();
   running_ = false;
 }

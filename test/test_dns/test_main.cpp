@@ -110,6 +110,17 @@ void test_other_types_get_the_error_code_and_no_answer() {
   TEST_ASSERT_EQUAL(0, r[7]);
 }
 
+// Only the low 4 bits of the configured error code go into the RCODE field:
+// the high ones would land on RA, Z, AD and CD (RFC 1035 4.1.1, RFC 4035 3.2).
+void test_the_error_code_is_masked_to_four_bits() {
+  const Bytes q = query(28 /* AAAA */);
+  const CaptiveDnsConfig cfg = {{192, 168, 4, 1}, 60, 0xF3};
+  Bytes r;
+  TEST_ASSERT_EQUAL(q.size(), run(q, &r, kDnsMaxReplyLen, cfg));
+  TEST_ASSERT_EQUAL_HEX8(0x03, r[3]);
+  TEST_ASSERT_EQUAL_HEX8(0x85, r[2]);  // QR, AA and the copied RD: the code doesn't spill here
+}
+
 // The datagram that overflows the framework DNSServer's QName[256] by ~800
 // bytes: 16 labels of 63 bytes.
 void test_the_framework_overflow_packet_is_dropped() {
@@ -333,6 +344,7 @@ int main(int, char**) {
   RUN_TEST(test_ttl_ip_and_rd_come_through);
   RUN_TEST(test_any_is_answered_like_a);
   RUN_TEST(test_other_types_get_the_error_code_and_no_answer);
+  RUN_TEST(test_the_error_code_is_masked_to_four_bits);
   RUN_TEST(test_the_framework_overflow_packet_is_dropped);
   RUN_TEST(test_short_headers_are_dropped);
   RUN_TEST(test_every_truncation_is_dropped);

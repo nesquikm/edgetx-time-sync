@@ -1301,6 +1301,33 @@ class Update(unittest.TestCase):
         self.assertEqual(out[-2], "interrupted")
         self.assertIn("is on trial", out[-1])
 
+    def test_ctrl_c_while_aborting_a_refused_uapply(self):
+        # ER to UAPPLY: the ESP32 refused, nothing restarted, nothing is on trial. A Ctrl-C during
+        # the UABORT that follows still reports the ER, never the trial advice.
+        esp = UpdateESP()
+        esp.c_UAPPLY = lambda: ["ER", "STATE"]
+
+        class Interrupting(LinePort):
+            def write(self, data):
+                n = LinePort.write(self, data)
+                if b" UABORT*" in data:
+                    self.interrupt_at = self.consumed
+                return n
+        port = Interrupting(esp)
+        esp.port = port
+        fd, path = tempfile.mkstemp(suffix=".bin")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(make_image())
+        self.addCleanup(os.unlink, path)
+        out = []
+        rc = ll.main(["/dev/fake", "update", path, "--yes"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append, log=lambda s: None)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ER STATE", out[-1])
+        self.assertFalse(any("on trial" in o for o in out), out)
+        self.assertNotIn("interrupted", out)
+        self.assertEqual(esp.cmds[-1], "UABORT")
+
     def test_verbose_is_short(self):
         img = make_image(size=6000)
         r = Run(self, img, "--yes", verbose=True)

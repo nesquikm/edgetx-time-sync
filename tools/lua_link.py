@@ -98,7 +98,9 @@ was refused, cancelled, failed or rolled back, 2 = usage error, or the serial po
 can't be opened or fails mid-command (e.g. the adapter was unplugged). `test`
 differs: 0 = synced, 1 = the sync failed (or SYNC was refused, or no result within
 190 s), 2 = no reply (also 15 s of silence in a row), a usage error or a serial port
-error, 130 = Ctrl-C (the sync window goes on on the ESP32).
+error, 130 = Ctrl-C (the sync window goes on on the ESP32). Any command: 141 = our
+standard output was closed by its reader (`status | head -1`, `monitor | true`), the
+shell's code for a process stopped by SIGPIPE; nothing is printed about it.
 """
 import argparse
 import base64
@@ -1629,6 +1631,20 @@ class StdoutClosed(Exception):
     """Our own output went away (`monitor | head`): not a serial port error, nothing more to say."""
 
 
+EXIT_STDOUT_CLOSED = 141  # 128 + SIGPIPE, what a shell reports for `yes | true`
+
+
+def stdout_to_devnull():
+    """Point fd 1 at /dev/null, so the interpreter's final flush of what is still buffered
+    has somewhere to go instead of printing "Exception ignored ... BrokenPipeError"."""
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, sys.stdout.fileno())
+        os.close(fd)
+    except (OSError, ValueError):
+        pass
+
+
 def ask_stdin(prompt):
     """Ask on stderr, read one line from stdin -> the answer, or None without a terminal."""
     if not sys.stdin.isatty():
@@ -1855,7 +1871,12 @@ def cmd_update(link, a, out):
             # ER NOSESS to a re-send means the first UAPPLY worked (Link.call returns success)
             link.call(["UAPPLY"])
         except ErReply:
-            _abort(link)
+            # Refused: nothing is on trial. A Ctrl-C during the abort must not reach the trial
+            # advice below; the ESP32 drops the session by itself 15 s later anyway.
+            try:
+                _abort(link)
+            except KeyboardInterrupt:
+                pass
             raise
         except LinkError:
             out("no reply to UAPPLY: checking whether the ESP32 restarted")
@@ -1998,18 +2019,32 @@ def main(argv=None, open_port=open_serial, clock=time.monotonic, sleep=time.slee
          out=print, log=None, ask=ask_stdin, wallclock=time.time):
     def guarded(*args, **kwargs):
         try:
-            return out(*args, **kwargs)
+            r = out(*args, **kwargs)
+            if out is print:   # one line at a time, also into a pipe (`monitor | tee log`)
+                sys.stdout.flush()
+            return r
         except BrokenPipeError:
             raise StdoutClosed()
     try:
         return _main(argv, open_port, clock, sleep, start_id, guarded, log, ask, wallclock)
     except StdoutClosed:
         if out is print:       # keep the interpreter's final flush from failing too
-            try:
-                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-            except (OSError, ValueError):
-                pass
-        return 1
+            stdout_to_devnull()
+        return EXIT_STDOUT_CLOSED
+
+
+def run_cli():
+    """The command line: main(), then a flush of standard output that a closed reader can't
+    turn into a traceback (`--self-test | true`, `--help | true`). -> exit code"""
+    try:
+        try:
+            rc = main()
+        finally:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        stdout_to_devnull()
+        return EXIT_STDOUT_CLOSED
+    return rc
 
 
 def _main(argv, open_port, clock, sleep, start_id, out, log, ask, wallclock):
@@ -3015,4 +3050,4 @@ def self_test():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cli())

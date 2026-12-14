@@ -109,9 +109,11 @@ Battery out, cable unplugged from the radio:
 
 Case still open. With the radio **off**, plug in the cable and lay the ESP32 on an insulating surface. Power the radio
 on, set the port's mode, switch its *Port power* ON if it has one, and watch: the SuperMini's LED flickers, then
-blinks fast; nothing gets warm. While Wi-Fi is on, the ESP32's 5V should stay at about **4.5 V or more** (measure at
-the wire side of the joint, never with a bare probe on the pad). If the ESP32's supply can be off while the radio is
-on, check the back-feed once ([electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed)).
+blinks fast; nothing gets warm. While Wi-Fi is on (from ~3 s to ~13 s after power-up, longer if a join or NTP is
+slow), the ESP32's 5V should stay at about **4.5 V or more** (measure at the wire side of the joint, never with a bare
+probe on the pad). A meter shows only the average: start its MIN-hold right after the ESP32 powers up (*Port power*
+ON, or the radio on) and keep it for about **30 s**, or use a scope. If the ESP32's supply can be off while the radio
+is on, check the back-feed once ([electrical.md §1.11](electrical.md#111-testing-the-diode-and-the-back-feed)).
 Anything odd: power off and investigate.
 
 ## 7. Mount

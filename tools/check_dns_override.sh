@@ -16,6 +16,14 @@ die() { echo "check_dns_override.sh: $*" >&2; exit 1; }
 # other DNSServer:: symbol in the firmware comes from somewhere else.
 own='^DNSServer::(DNSServer|~DNSServer|start|stop|processNextRequest|setErrorReplyCode|setTTL)\('
 
+# Paths in the .d files use / or, from a Windows build, \. Our header must be
+# a whole dependency token, lib/DNSServer/src/DNSServer.h relative to the
+# project (how PlatformIO writes it), never a longer path that merely ends the
+# same way (another project's or library's lib/DNSServer). Should PlatformIO
+# ever write it as an absolute path, this check fails: safe, and loud.
+sep='[/\\]'
+own_hdr="(^|[[:space:]])lib${sep}DNSServer${sep}src${sep}DNSServer\.h([[:space:]]|\$)"
+
 for env in "$@"; do
   b="${PLATFORMIO_BUILD_DIR:-.pio/build}/$env"
   [ -f "$b/firmware.elf" ] || die "$b/firmware.elf is missing: run 'pio run -e $env' first"
@@ -25,13 +33,13 @@ for env in "$@"; do
   # 1. Nothing in the build depends on the framework's DNSServer sources.
   #    grep: 0 = found, 1 = not found, anything else = it couldn't search.
   rc=0
-  grep -rlq --include='*.d' 'libraries/DNSServer/' "$b" || rc=$?
+  grep -rlqE --include='*.d' "libraries${sep}DNSServer${sep}" "$b" || rc=$?
   [ $rc -ne 0 ] || die "$env: the framework DNSServer is part of the build"
   [ $rc -eq 1 ] || die "$env: could not search the dependency files (grep exit $rc)"
   # 2. WiFiManager was compiled against our header.
   wm_dep="$(find "$b" -name WiFiManager.cpp.d -print -quit)"
   [ -n "$wm_dep" ] || die "$env: WiFiManager.cpp.d not found"
-  grep -q 'lib/DNSServer/src/DNSServer.h' "$wm_dep" || die "$env: WiFiManager did not include lib/DNSServer/src/DNSServer.h"
+  grep -Eq "$own_hdr" "$wm_dep" || die "$env: WiFiManager did not include lib/DNSServer/src/DNSServer.h"
   # 3. The firmware has our parser, and its DNSServer:: functions are all ours.
   syms="$(pio pkg exec -p toolchain-riscv32-esp -- riscv32-esp-elf-nm -C "$b/firmware.elf")"
   grep -q 'tsync::buildCaptiveDnsReply' <<<"$syms" || die "$env: tsync::buildCaptiveDnsReply is not linked"

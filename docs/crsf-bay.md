@@ -40,10 +40,12 @@ CRC-8, polynomial 0xD5, over the type and payload bytes
 The radio accepts it with no handshake: it only needs a valid header byte (`0xEA` or `0xC8`), a sane length and a good
 CRC ([`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)
 `_validHdr`, `_processFrames`). The header byte also has to come **first** in what the radio receives: EdgeTX handles
-the bytes in chunks, each one ending when the line goes idle, and when no partial frame is waiting it drops a whole
-chunk whose first byte isn't `0xEA` or `0xC8` (`crossfireProcessFrame`). Only inside a chunk that starts with a valid
-header does it skip junk byte by byte to the next header; a bad length byte discards the rest of the chunk. So a reply
-must not follow other bytes without an idle gap (✅ source, v2.12.6). The same year guard as the NMEA route applies:
+the bytes in chunks, each one ending when the line goes idle. When no partial frame is waiting, it drops a whole
+chunk whose first byte isn't `0xEA` or `0xC8` (`crossfireProcessFrame`). When the previous chunk ended in an
+incomplete frame, it appends the whole new chunk to it, whatever its first byte, and parses the joined bytes from the
+start of that frame. Only inside bytes that start with a valid header does it skip junk byte by byte to the next
+header; a bad length byte discards the rest. So a reply must not follow other bytes without an idle gap (✅ source,
+v2.12.6). The same year guard as the NMEA route applies:
 nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
 
 ## Limits that make this the second choice
@@ -72,7 +74,7 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   [`gui_common.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/gui/gui_common.cpp)).
 - The bay's power is the radio's battery: **6.6–8.4 V** on 2S radios (e.g. the TX16S family), 7.4 V through an
   XT30 on the Jumper T20 (🟡 review), and only through the balance lead on the FlySky ST16 (🟡 manual). So you need
-  a **5 V buck converter** (spec under [Wiring](#wiring)).
+  a **5 V buck converter** and a **0.5 A polyfuse** in its input lead (spec under [Wiring](#wiring)).
 - The S.Port line is **half-duplex**: the radio sends its own frames on the same wire. Its **polarity depends on the
   radio** (see [Per radio](#per-radio-baud-rate-and-polarity)). On the STM32H7 radios (the TX16S MK3 among them),
   EdgeTX's "normal" CRSF polarity turns the USART's own pin inversion on, so the line idles low, and it enables a
@@ -100,14 +102,15 @@ nothing is sent until NTP has synced, nor during 00:00 or 23:59 UTC.
   the next one 250 ms later. A reply that the radio receives cut short is different
   (the radio stops listening while it transmits, `_half_duplex_output` in
   [`stm32_usart_driver.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/targets/common/arm/stm32/stm32_usart_driver.cpp)):
-  EdgeTX keeps an incomplete frame and waits for the rest (`crossfireProcessFrame`, `_processFrames` in
-  [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)), and
-  then skips to the next byte that looks like a header. In 2026 the year is sent as `07 EA`, and `0xEA` is a valid
-  header byte. So a reply cut off after 9 or more bytes can leave a leftover that never completes and swallows
-  every later reply, until the model is selected again or the radio restarts (both reset the buffer,
-  `crossfireInit`). Then the *Date* sensor stops updating. It never sets a wrong time, and it is rare: a reply has
-  to be cut short first (✅ source, v2.12.6; 🟡 when it sticks is from a simulation of that code: only for replies
-  dated August to November 2026; in other months, and from 2027 on, the radio recovers within a few replies).
+  EdgeTX keeps the incomplete frame and appends the next reply to it (`crossfireProcessFrame`, `_processFrames` in
+  [`pulses/crossfire.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/pulses/crossfire.cpp)). The
+  joined frame is checked only by its 8-bit CRC, which a mix of two replies still passes about **1 time in 256**,
+  and then the *Date* sensor gets a wrong date and time. What stands between that and a wrong clock is
+  `rtcAdjust()`: it looks at one reading a minute and ignores the rest, so a bad reading has to be the one it picks,
+  and the next good reading corrects the clock a minute later (✅ source, v2.12.6; 🟡 the odds are the CRC's, not
+  measured). It needs a reply cut short first, which is rare. (In 2026 the year byte `0xEA` is also a valid header
+  byte, so a leftover could stick and swallow every later reply until the model was selected again; 🟡 a simulation
+  of that code found it only for replies dated August to November 2026, and from 2027 on the year byte is `0xEB`.)
   The firmware sends nothing before NTP has synced, and nothing while Wi-Fi is connecting or
   waiting for NTP (a re-sync with `TSYNC_RESYNC_HOURS`) or while the setup portal is open, so that Wi-Fi can't delay
   a reply into the next radio frame.
@@ -177,12 +180,18 @@ radio.
 ## Wiring
 
 ```
- Module bay                               5 V buck            ESP32-C3 board
- VBAT (the pack, e.g. 6.6–8.4 V) ────────► IN+   OUT+ ──────► 5V
- GND  ────────────────────────┬──────────► IN−   OUT− ──────► GND
-                              └────────────────────────────── GND
- S.Port (half-duplex) ◄───────[ 1 kΩ ]──────────────────────── GPIO21 (TX / D6)
+ Module bay                                    5 V buck            ESP32-C3 board
+ VBAT (the pack, e.g. 6.6–8.4 V) ──[ PTC 0.5 A ]──► IN+   OUT+ ──────► 5V
+ GND  ─────────────────────────────┬──────────► IN−   OUT− ──────► GND
+                                   └────────────────────────────── GND
+ S.Port (half-duplex) ◄───────[ 1 kΩ ]───────────────────────────── GPIO21 (TX / D6)
 ```
+
+**An inline polyfuse in the VBAT lead**, right at the bay end, before the input capacitor and the buck: a resettable
+PTC fuse with a **hold current of about 0.5 A**, rated 16 V or more (it has to block the pack's 8.4 V once tripped).
+The buck draws well under that: 5 V × 0.5 A is 2.5 W, about 0.4 A from a 7.4 V pack at 85 % efficiency (🟡
+estimate). Without it, a short in the buck, the capacitor or the wiring inside the bay is fed straight from the
+pack through the radio's bay power switch (🟡 whether that switch limits the current is not checked).
 
 The buck converter:
 - **input rated 24 V or more** (28 V or more is better) for a 2S pack: the bay's power is switched on hard (PD4 on

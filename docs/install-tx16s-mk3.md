@@ -113,11 +113,12 @@ the radio's: the ESP32's TX goes to the header's RX.
    ESP32 on an insulating surface (not on the board). Power the radio on, set AUX1 = **GPS**, switch its *Port power*
    **ON** and watch: the SuperMini's LED flickers, then blinks fast; nothing gets warm; after about 2 minutes the
    radio clock is corrected (set it 1 minute wrong first to see it).
-   - While Wi-Fi is on (SuperMini: the LED blinks fast; XIAO: the first ~3–10 s after *Port power* ON), measure the
-     ESP32's 5V against GND at the solder joint on the wire side, or with a clip lead, never with a bare probe tip on
-     the pad (on the XIAO the 5V pad sits next to GND). It should stay at about **4.5 V or more**; lower is an early
-     warning of brownouts. A meter shows only the average: use its MIN-hold if it has one, or a scope. The real test
-     is no brownout resets over a few power-ups.
+   - While Wi-Fi is on (SuperMini: the LED blinks fast; XIAO: from ~3 s to ~13 s after *Port power* ON, longer if a
+     join or NTP is slow), measure the ESP32's 5V against GND at the solder joint on the wire side, or with a clip
+     lead, never with a bare probe tip on the pad (on the XIAO the 5V pad sits next to GND). It should stay at about
+     **4.5 V or more**; lower is an early warning of brownouts. A meter shows only the average: use its MIN-hold if
+     it has one, or a scope. Clip the leads on first, start MIN-hold right after *Port power* ON and keep it for
+     about **30 s**, so it covers the whole Wi-Fi window. The real test is no brownout resets over a few power-ups.
    - Then set AUX1 = **LUA** and open *SYS → Apps → TimeSync*: it shows the status within a few seconds. Set AUX1
      back to **GPS**.
    - Anything odd: *Port power* OFF and investigate before going further.

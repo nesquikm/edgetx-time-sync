@@ -62,7 +62,7 @@ several radios. Check your radio's notes.
 |---|---|---|---|
 | How | The ESP32 streams NMEA into an AUX port in **GPS** mode | A background Lua script asks the ESP32 for the time over an AUX port in **LUA** mode | The ESP32 sits in the external module bay and sends a CRSF GPS-time frame |
 | Radio needs | a free GPS port (11 radios) | an AUX port and EdgeTX 2.12 | an external bay and EdgeTX **2.12.1** or later |
-| Wiring | 4 wires: GND, power, RX, TX (2 resistors) | the same 4 wires | bay: VBAT via a 5 V buck, GND, S.Port (1 resistor) |
+| Wiring | 4 wires: GND, power, RX, TX (2 resistors) | the same 4 wires | bay: VBAT via a 0.5 A polyfuse and a 5 V buck, GND, S.Port (1 resistor) |
 | Radio setup | the port = GPS, *Adjust RTC* ON | the port = LUA, *Adjust RTC* ON, a Global Function, and a *Date* sensor **in each model** | a dedicated "Clock sync" model with the internal RF module off, *Adjust RTC* ON, a *Date* sensor |
 | Works in | every model | every model that has the sensor | only the clock-sync model |
 | Radio tool | switch the port to LUA while you use it | yes, on the same port | no (no Lua link) |
@@ -112,6 +112,7 @@ NMEA on one, the Lua link on the other.
 | **Two 1 kΩ resistors** (any small ones: ¼ W through-hole or 0805) | **Required**, one in each signal wire, at the ESP32 end under heat-shrink (one for the CRSF bay route). They current-limit wiring mistakes and power mismatches ([why](docs/electrical.md#12-why-each-signal-wire-has-a-resistor)). |
 | *(only if the ESP32 can be unpowered while the radio is on)* a **small-signal Schottky diode**: BAT43, BAT85 or 1N5711 (DO-35), or a plain BAT54 (SOT-23; not BAT54A/C/S) | In the radio-TX wire, band towards the radio. A power Schottky (1N5817, SS14) is too slow at 115200 baud ([when and why](docs/electrical.md#13-when-the-radio-tx-line-needs-a-schottky-diode)). |
 | *(some radios, and the bay)* **5 V buck converter**, ≥ 0.5 A | For a 3.3 V-only port, a port with no power pin, a pack-voltage pin, or the module bay. Its input rating depends on what feeds it: 24 V or more for the bay ([power options](docs/electrical.md#14-where-the-esp32-gets-its-power), [bay buck](docs/crsf-bay.md#wiring)). |
+| *(the bay only)* a **resettable polyfuse**, ~0.5 A hold, 16 V or more | In the bay's VBAT lead, before the buck: a short in the bay is otherwise fed straight from the pack ([why](docs/crsf-bay.md#wiring)). |
 | 22–47 µF / ≥ 10 V capacitor (optional, last resort) | Across 5V/GND at the ESP32, only if you see brownout resets. Use an **aluminium electrolytic** (or polymer) and **mind its polarity**. **Never a solid tantalum** on a hot-switched rail. A ceramic only with about 1 Ω in series. Keep it small ([electrical §1.5](docs/electrical.md#15-the-esp32-boards-power-path-regulator-current)). |
 | Heat-shrink, **Kapton tape**, double-sided **foam tape**, a small zip tie | Mounting and insulation. No 3D printing needed. |
 | Multimeter and a 10 kΩ resistor | **Required.** You must identify the pins ([procedure](docs/electrical.md#2-measure-before-you-plug-in)). |

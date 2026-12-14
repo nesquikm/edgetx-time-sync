@@ -1034,10 +1034,67 @@ class Commands(unittest.TestCase):
                 raise BrokenPipeError(32, "Broken pipe")
             rc = ll.main(["/dev/fake"] + argv, open_port=lambda a: port, clock=port.clock,
                          sleep=port.clock.sleep, out=out, log=lambda s: None)
-            self.assertEqual(rc, 1, argv)
+            self.assertEqual(rc, ll.EXIT_STDOUT_CLOSED, argv)
             self.assertEqual(len(calls), 1, (argv, calls))
             self.assertFalse(any("serial port" in c for c in calls), calls)
             self.assertTrue(port.closed)
+
+    def test_stdout_closed_on_print(self):
+        # The real print(), into a reader that is gone: exit 141, nothing raised
+        for argv in (["monitor"], ["status"]):
+            port = ll.FakePort(FakeESP())
+            feed = [b"TS1 001E OK*C756\n"] * 3
+
+            def read(n=1, _orig=port.read, _feed=feed, _argv=argv):
+                if _argv == ["monitor"] and not port.rx:
+                    if not _feed:
+                        raise KeyboardInterrupt
+                    port.rx = _feed.pop(0)
+                return _orig(n)
+            port.read = read
+
+            class Gone(io.StringIO):
+                def write(self, t):
+                    raise BrokenPipeError(32, "Broken pipe")
+
+                def fileno(self):
+                    raise io.UnsupportedOperation("no fd")   # stdout_to_devnull() copes
+            with mock.patch.object(ll.sys, "stdout", Gone()):
+                rc = ll.main(["/dev/fake"] + argv, open_port=lambda a: port, clock=port.clock,
+                             sleep=port.clock.sleep, log=lambda s: None)
+            self.assertEqual(rc, 141, argv)
+
+    def test_monitor_flushes_every_line(self):
+        # `monitor | tee log`: a pipe is block-buffered, so each line is flushed as it is printed
+        port = ll.FakePort(FakeESP())
+        feed = [b"TS1 001E OK*C756\n", b"noise\n", b"TS1 001E OK*C756\n"]
+        events = []
+
+        def read(n=1, _orig=port.read):
+            if not port.rx:
+                if not feed:
+                    raise KeyboardInterrupt
+                events.append("read")
+                port.rx = feed.pop(0)
+            return _orig(n)
+        port.read = read
+
+        class Recorder(io.StringIO):
+            def write(self, t):
+                if t.strip():
+                    events.append("line")
+                return len(t)
+
+            def flush(self):
+                events.append("flush")
+        with mock.patch.object(ll.sys, "stdout", Recorder()):
+            rc = ll.main(["/dev/fake", "monitor"], open_port=lambda a: port, clock=port.clock,
+                         sleep=port.clock.sleep, log=lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(events.count("line"), 3, events)
+        for i, e in enumerate(events):
+            if e == "line":
+                self.assertEqual(events[i + 1], "flush", events)
 
     def test_serial_port_wont_open(self):
         out = []
@@ -1120,6 +1177,34 @@ class Commands(unittest.TestCase):
         with mock.patch.object(ll.sys, "stdout", io.StringIO()) as so:
             self.assertEqual(ll.main(["--self-test"]), 0)
         self.assertIn("self-test OK", so.getvalue())
+
+
+class ClosedReader(unittest.TestCase):
+    """`lua_link.py ... | true`: the reader is gone before we write. The interpreter's final flush
+    must not print "Exception ignored ... BrokenPipeError" (and exit 120); we exit 141."""
+
+    def run_closed(self, *args):
+        import subprocess
+        import sys
+        r, w = os.pipe()
+        os.close(r)                       # the reader is gone before the first byte
+        try:
+            p = subprocess.run([sys.executable, TOOL] + list(args), stdout=w, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, timeout=120)
+        finally:
+            os.close(w)
+        return p.returncode, p.stderr.decode("utf-8", "replace")
+
+    def test_self_test_into_a_closed_pipe(self):
+        rc, err = self.run_closed("--self-test")
+        self.assertEqual(rc, 141, err)
+        self.assertNotIn("BrokenPipeError", err)
+        self.assertNotIn("Exception ignored", err)
+
+    def test_help_into_a_closed_pipe(self):
+        rc, err = self.run_closed("--help")
+        self.assertEqual(rc, 141, err)
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

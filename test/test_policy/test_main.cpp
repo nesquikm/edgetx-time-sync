@@ -61,6 +61,11 @@ static void test_year_window() {
   TEST_ASSERT_FALSE(yearIsReportable(2100));  // would wrap to "00" -> 2000
   TEST_ASSERT_TRUE(decideStatus(true, at(1970, 12, 0)) == FixStatus::Void);
   TEST_ASSERT_TRUE(decideStatus(true, at(2100, 12, 0)) == FixStatus::Void);
+  // decideStatus itself at the floor, with literals (not kMinValidYear):
+  // 2024 is the first year it may report, 2023 is not.
+  TEST_ASSERT_TRUE(decideStatus(true, at(2024, 12, 0)) == FixStatus::Active);
+  TEST_ASSERT_TRUE(decideStatus(true, at(2023, 12, 0)) == FixStatus::Void);
+  TEST_ASSERT_TRUE(decideStatus(true, at(2099, 12, 0)) == FixStatus::Active);
 }
 
 static void test_power_cycle_trigger() {
