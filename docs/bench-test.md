@@ -16,11 +16,12 @@ second adapter for one of them.
 baud`, the networks in priority order, the scan, then `[ntp] UTC <date time> via <server>, Wi-Fi off` (the NTP
 server that answered; usually `time.cloudflare.com`, [how it asks](lua-link.md#5-firmware-behaviour)). If that
 wasn't the first request's quick answer, an `[ntp] answered after N ms: …` line follows with each server, its address
-if DNS gave one, and what it did (`answered`, `asked, no answer (N requests)`, `no address (…)`); an `[ntp] timeout
-after 30 s: …` line has the same list.
+if DNS gave one, and what it did, with when each request went out after the `connected` line (`answered (sent at
+1333 ms)`, `asked, no answer (2 requests, sent at 0, 2000 ms)`, `no address (…)`); an `[ntp] timeout after 30 s: …`
+line has the same list.
 No passwords appear in it.
-Don't time anything from the log's arrival times: the USB port is not a clock. The firmware writes it without ever
-waiting (so it can't hold up the NMEA stream), and until 2026-12-13 a line could even stick in the
+Don't time anything from the log's arrival times: the USB port is not a clock. The firmware writes it waiting
+~2 ms at most, once, when nobody reads (the NMEA task writes nothing to it), and before 0.2.0 a line could even stick in the
 ESP32 until the next one was written, minutes later; the firmware now re-arms the port every 50 ms, so a line comes
 within about that. Durations worth knowing are in the lines themselves (`flash write: N ms`, `scan done after N ms`).
 
@@ -63,6 +64,19 @@ that doesn't parse every run of hex digits is masked). `raw` refuses `ADD`/`PPWS
 `ppw-set`, which ask for it. Watch the USB log meanwhile:
 `[link] flash write: N ms` after each change (the longest is also in `status` as `flash`; tens of ms is normal,
 over ~280 ms would make the radio's GPS port re-lock).
+
+**The USB port closed, the board still on the computer.** Until 0.2.0 the ESP32 could stop for good in this state
+(link, sync and portal; v0.1.0 has the same mechanism): once ~256 bytes of USB log piled up with nobody reading, the
+next line waited forever. With (c) wired, all three must still answer:
+1. Open the USB log, then close it (quit the monitor; leave the cable in). Wait **100 s** (past the link pin's 90 s
+   hold, whose switch-back line is logged into the closed port), then `lua_link.py … hello`: `OK 1 …` at once.
+2. Port still closed: `lua_link.py … sync --wait` (a sync logs well over 256 bytes): it ends with the sync done,
+   rc 0, and `hello` still answers afterwards.
+3. Unplug the ESP32 and plug it back in with **no terminal open** (a plain power-up, no port-open reset), wait
+   60 s, then `hello`: `OK 1 …`.
+
+Then open the USB log again: new lines come (those written while it was closed are lost, oldest first). A board that
+stops answering here has the old firmware: opening its port resets it.
 
 **(d) The radio tool without a radio: EdgeTX Companion's simulator.** Companion's colour-radio simulators (e.g. the
 **TX16S MK3**, 800×480) run Lua tools with real serial ports: the **Tools → Serial Ports** menu maps the simulated
@@ -185,7 +199,7 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   scenarios also fail on *Garbled reply*. `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on
   for ~10 s); nothing else changes it. Every scenario's steps and texts hold on any ESP32 with a saved network in
   range; with `--emu` they also check the emulator's own names (`1. home`, the scan's `neighbour-5G`, *Network:
-  cafe*). Before 2026-12-13, `nets` and `scan` wanted those names on a device too, so they could
+  cafe*). Before 0.2.0, `nets` and `scan` wanted those names on a device too, so they could
   pass only on the emulator, and `mono-status` and `sync` gave *done* ~15 s, so a sync whose NTP took longer failed
   them. The waits now come from the firmware's limits (a join up to 10 s, NTP up to 30 s, a `STATUS` poll, plus the
   scan for `mono-status`; `tools/lua_bench.py`), so they fail only on an attempt that failed.
@@ -212,7 +226,7 @@ pseudo-terminal to use as the port; `python3 tools/lua_bench.py run --emu` runs 
 synthetic images. Its sync model (`--nets home --boot-sync 1`: an attempt at every boot, blocking the loop for
 `--scan-ms` + `--join-hold-ms`) shows the trial boot's hold (§7.4 of [lua-link.md](lua-link.md)): `run --emu
 --scenario normal --nets home --boot-sync 1 --boot-ms 300` logs `[ota] … confirmed (Wi-Fi off)` before `[wifi]
-attempt 1/2`, and `--hold 0` (the firmware before 2026-12-13) the confirmation during the attempt. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
+attempt 1/2`, and `--hold 0` (the firmware before 0.2.0) the confirmation during the attempt. (On Linux the ports are `/dev/ttyUSB0`, `/dev/ttyACM0` and so on.)
 
 What the bridges do **not** reproduce: the radio's CPU (a `run()` of the transfer takes ~0.2 ms, at most
 ~1.5 ms, in the EdgeTX debug build on a computer; on an STM32 it is slower, and a GUI loop slower than 50 ms slows

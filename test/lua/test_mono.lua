@@ -211,7 +211,7 @@ local function world(o)
     if not E.backlog or #E.backlog == 0 or deaf() then return end
     local b = E.backlog
     E.backlog, E.dup = {}, nil
-    if E.pending and not E.old_fw then E.pend_t = W.t end -- (before 2026-12-13 the hold-up counted)
+    if E.pending and not E.old_fw then E.pend_t = W.t end -- (before 0.2.0 the hold-up counted)
     for _, l in ipairs(b) do esp_line(l, true) end
     E.dup = nil
   end
@@ -260,7 +260,7 @@ local function world(o)
     if E.garble and E.garble > 0 and (not E.garble_only or E.garble_only == fr.word) then
       E.garble = E.garble - 1 line_out = "TS1 " .. string.sub(line_out, 6)
     end
-    -- §3.1: <= 30 B whole (E.old_fw: firmware before 2026-12 paced those too)
+    -- §3.1: <= 30 B whole (E.old_fw: 0.2.0 development builds paced those too)
     send_reply(line_out, fr.word == "TIME" or fr.word == "RXWIN" or (#line_out <= 30 and not E.old_fw))
     if fr.word == "SYNC" and E.sync_deaf then E.deaf_until = W.t + E.sync_deaf end
   end
@@ -788,7 +788,7 @@ end
 -- Bench, 2026-12-13: a request into a hold-up, its polite copy, and then the backlog's reply arrives
 -- damaged (an RX overrun), and the RXWIN that follows too. While the copy counted as a try, the second
 -- damaged reception used the last one: "No answer from the ESP32: check the wiring", 0.6 s before the
--- next request worked. Since 2026-12-13 the copy is not a try (spec §6.2).
+-- next request worked. Since 0.2.0 the copy is not a try (spec §6.2).
 local function silence_then_garbled(garbled)
   local W = world({ yml = yml() })
   W.start() W.open(1)
@@ -947,7 +947,7 @@ do -- a "+" line lost on the wire (or a piece the ESP32 no longer has): the piec
   count("timeouts")
 end
 
-do -- a firmware before 2026-12 paces SYNC's OK STARTED too, then goes silent: its 24 bytes lack only the
+do -- a 0.2.0 development build paces SYNC's OK STARTED too, then goes silent: its 24 bytes lack only the
   -- LF; that is "started", not a timeout
   local W = world({ yml = yml() })
   W.E.old_fw, W.E.sync_deaf = true, 600

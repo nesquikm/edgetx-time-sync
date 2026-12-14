@@ -142,7 +142,7 @@ silence is a hold-up, not a lost line: it sends the request once more (never `SY
 piece, and says *No answer* only after 15 s without any reply (a piece still missing 12 s after its `+` won't come:
 then `RXWIN 24` and the request again). Replies that keep arriving damaged (a reply's start, never a whole one,
 after 3 tries; the copy sent into a silence doesn't count) end in *Garbled reply*, not *No answer*: the ESP32 does
-answer (since 2026-12-13). After 80 s without a request it sends `RXWIN 24` again first (the ESP32
+answer (since 0.2.0). After 80 s without a request it sends `RXWIN 24` again first (the ESP32
 resets the window when its pin goes back to NMEA after 90 s). It empties the port before each request. A firmware without `RXWIN` answers
 `ER UNKNOWN`: the tool asks you to update the firmware over USB. `RXWIN` and `TIME` came in the same firmware change,
 so v0.1.0 has neither: there *Test clock* says to update too, and the LUA-only route can't work until you do.

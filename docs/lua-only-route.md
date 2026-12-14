@@ -121,7 +121,7 @@ load pushes at least once: the script starts unconfirmed.
   or no network is known) only at the hourly check, so it never stops for good. A *Sync now* or a network change made
   in a tool reopens the ESP32's window, but the script learns of it at that hourly check, or sooner when it is
   reloaded: leaving a **monochrome** tool reloads it (above); a **colour** tool only pauses it, so there use the
-  tool's *Set the clock now* once the sync is done. Firmware before 2026-12-13 always says "still trying" (20 s).
+  tool's *Set the clock now* once the sync is done. Firmware before 0.2.0 (v0.1.0) always says "still trying" (20 s).
 - Not caught: with *Adjust RTC* **off** and the clock a whole number of 15 min off, the push changes nothing and the
   check passes; turning *Adjust RTC* on later is corrected at the next hourly check or reload. A clock changed by hand
   while the script is confirmed is corrected at the next hourly check (or a model change, a power-on, or the tool's

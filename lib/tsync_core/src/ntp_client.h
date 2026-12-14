@@ -13,23 +13,41 @@
 //   - all three names are looked up at once, when the attempt starts; a
 //     lookup that fails is asked again 1 s later, one with no result after
 //     10 s is asked again too;
-//   - server 1 is asked at once (t = 0), server 2 at 1.5 s, server 3 at 3 s
-//     (or as soon as its address is known, if later);
-//   - each server is asked again every 2 s until one reply checks out;
+//   - server 1 may be asked at once (t = 0), server 2 from 1.333 s, server 3
+//     from 2.667 s (or as soon as its address is known, if later);
+//   - an address is asked at most once every 2 s (kResendMs), whichever
+//     server names it: two names that share an address (pool.ntp.org often
+//     gives one of time.cloudflare.com's) are one server to it;
+//   - requests to different addresses go out at least 2 s / (number of
+//     addresses) apart, so with three addresses one goes out every 0.667 s
+//     (0, 1.333, 2, 2.667, 3.333, 4, ... s), with two every 1 s;
+//   - the server asked least recently goes first (one never asked before all);
 //   - the first reply that checks out sets the clock, and the attempt is over.
-// A lost exchange now costs ~1.5-2 s instead of 15 s. Six requests go out in
-// the first 4.5 s; with 1 exchange in 8 lost independently, all six are lost
-// about 3 times in a million. The whole attempt still ends after
+// Why 2 s per address and no faster: ntpd's rate limiting ("restrict ...
+// limited"), on a server that enables it, refuses requests (or answers
+// them with a kiss-o'-death) that come less than its guard time apart, 2 s
+// by default ("discard minimum", ntp.org 4.2.8 accopt docs, checked
+// 2026-12-14). Asking one server faster could turn a lost packet into a
+// refused one, and would be rude to servers run by volunteers.
+// Why the spacing: the bench (2026-12-13) saw losses come in bursts right
+// after joining (every request in the first 0-4 s lost, then the first
+// later one answered). Whenever such a burst ends, the next request goes
+// out at most 1.333 s later in the first 1.333 s and at most 0.667 s later
+// after that (1.5 s and 1 s with the schedule this replaced), for the
+// same number of requests: 44 in 30 s with no answer, as before.
+// A lost exchange costs ~0.7-1.3 s. The whole attempt still ends after
 // TSYNC_NTP_TIMEOUT_S (the sync schedule, wifi_sync.h).
 //
 // A reply checks out when (checkReply(), onReply()):
 //   - it is at least 48 bytes, from the address the request went to, port 123;
 //   - mode 4 (server), leap indicator not 3 (unsynchronised);
-//   - stratum 1-15 (0 is a kiss-o'-death: that server is not asked again in
-//     this attempt; 16+ is unsynchronised);
+//   - stratum 1-15 (0 is a kiss-o'-death: that address, under every name, is
+//     not asked again in this attempt; 16+ is unsynchronised);
 //   - its originate timestamp is the transmit timestamp of one of the
-//     requests sent to that server in this attempt (each request carries 64
-//     random bits there, so a stray or forged reply can't match);
+//     requests sent to that address in this attempt (each request carries 64
+//     random bits there, so a stray or forged reply can't match); it is
+//     credited to the server whose request it answers, whichever of the
+//     names at that address that is;
 //   - its transmit timestamp is not zero;
 //   - its round trip (request sent to reply read) is at most kMaxRoundTripMs.
 //     The delay correction below assumes the two directions took equally
@@ -54,11 +72,12 @@ constexpr size_t kPacketLen = 48;  // an NTP header, no extension fields
 constexpr uint16_t kPort = 123;
 constexpr uint8_t kServers = 3;
 
-constexpr uint32_t kStaggerMs = 1500;    // server i (0-based) is first asked at i x 1.5 s
-constexpr uint32_t kResendMs = 2000;     // and asked again every 2 s
+constexpr uint32_t kStaggerMs = 1333;    // server i (0-based) is asked from i x 1.333 s on
+constexpr uint32_t kResendMs = 2000;     // an address is asked at most once per 2 s (ntpd's guard time)
 constexpr uint32_t kDnsRetryMs = 1000;   // a failed lookup is asked again after this
 constexpr uint32_t kDnsWaitMs = 10000;   // a lookup with no result by then is asked again
 constexpr uint8_t kMaxSends = 16;        // requests remembered per server (30 s / 2 s + 1)
+constexpr uint8_t kLoggedSends = 8;      // send times kept per server for the log (the first 8)
 constexpr uint32_t kMaxRoundTripMs = 1000;  // a slower answer is not used: its time is off by up to half of it
 
 // The 48-byte request: LI 0, version 4, mode 3 (client), everything zero but
@@ -122,7 +141,8 @@ class Session {
   // The next thing to do now; call again until None. Resolve: start a lookup
   // of the server's name (then onDns() with its result). Send: send it a
   // request now (then onSent()). Each is handed out once: a Send that is
-  // never reported counts as not sent, and its server is asked again 2 s later.
+  // never reported, or reported failed, counts as not sent, but its address
+  // still waits 2 s before it is asked again.
   Action poll(uint32_t nowMs);
 
   // A lookup's result. ok false: it failed (asked again in kDnsRetryMs).
@@ -133,7 +153,9 @@ class Session {
   // A datagram from srcAddr:srcPort (network-order address, host-order port),
   // read at t4Us (nowMs: the same moment in ms). Ok: it is the answer; *unixUs = the Unix time at t4Us, and
   // the attempt is over (running() false). Anything else (SlowRoundTrip
-  // included) is ignored (and counted for the log), and the attempt goes on.
+  // included) is ignored (and counted for the log, once, against the server
+  // it answers, or the first server at that address if it answers none), and
+  // the attempt goes on.
   Check onReply(uint32_t srcAddr, uint16_t srcPort, const uint8_t* buf, size_t len, uint64_t t4Us, uint32_t nowMs,
                 int64_t* unixUs);
 
@@ -145,8 +167,10 @@ class Session {
   uint32_t requestsSent() const;
   bool hasAddress(uint8_t server) const { return server < kServers && s_[server].dns == Dns::Resolved; }
   uint32_t address(uint8_t server) const { return server < kServers ? s_[server].addr : 0; }
-  // What the server did in this attempt, for the [ntp] log lines: "answered",
-  // "asked, no answer (3 requests)", "no address (DNS failed 2 times)", ...
+  // What the server did in this attempt, for the [ntp] log lines, with when
+  // each request went out (ms after start(), the "connected" line; the first
+  // kLoggedSends): "answered (sent at 1333 ms)", "asked, no answer (3
+  // requests, sent at 0, 2000, 4000 ms)", "no address (DNS failed 2 times)", ...
   // Returns the length written (snprintf-style, truncated to cap).
   size_t describe(uint8_t server, char* out, size_t cap) const;
 
@@ -161,11 +185,13 @@ class Session {
     uint32_t addr;
     uint32_t dnsAtMs;      // Pending: when asked; Failed: when it failed
     uint8_t dnsFailures;
-    bool asked;            // the first Send was handed out
-    uint32_t nextSendMs;   // the next Send is due (once asked, or first due)
+    bool asked;            // a Send was handed out
+    uint32_t firstMs;      // not asked before this
+    uint32_t lastSendMs;   // the latest Send was handed out (once asked)
     uint8_t sends;         // requests that went out
     uint8_t sendFailures;  // sendto() failed
     Sent sent[kMaxSends];  // the latest kMaxSends, ring
+    uint32_t sentAtMs[kLoggedSends];  // the first kLoggedSends, ms after start()
     uint8_t badReplies;    // replies that didn't check out (not counting KoD)
     Check lastBad;
     bool kissed;           // a kiss-o'-death: not asked again
@@ -174,9 +200,16 @@ class Session {
     uint8_t answeredSeq;   // which of its requests the reply answered
   };
   static bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }
+  bool usable(uint8_t i) const { return s_[i].dns == Dns::Resolved && !s_[i].kissed; }
+  // No server at addr was asked in the last kResendMs.
+  bool addressFree(uint32_t addr, uint32_t nowMs) const;
+  // Different addresses among the usable servers.
+  uint8_t addresses() const;
 
   Server s_[kServers] = {};
   uint32_t startMs_ = 0;
+  bool sentAny_ = false;   // a Send was handed out in this attempt
+  uint32_t lastSendMs_ = 0;  // the latest one, any server
   bool running_ = false;
   uint8_t answeredBy_ = 0;
   uint32_t answeredAfterMs_ = 0;

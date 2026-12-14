@@ -201,7 +201,7 @@ struct Esp {
     // The NMEA task can't run in [stallAt, stallAt + stallLen) (higher-priority
     // Wi-Fi work at a join's start, bench, 2026-12-13); 0 = never.
     int64_t stallAt = 0, stallLen = 0;
-    bool dropLate = false;  // control: the firmware before 2026-12-13 dropped output after kLinkPinWaitMs
+    bool dropLate = false;  // control: the firmware before 0.2.0 dropped output after kLinkPinWaitMs
   };
   Options opt;
   Lcg rnd;

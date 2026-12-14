@@ -184,7 +184,7 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 // loop 0.32-0.38 s on the bench, and a task of priority 3 more than 300 ms
 // once: bench, 2026-12-13) can't hold the stream off past EdgeTX's ~200 ms.
 // The task runs ~1 ms per period. A flash write still stops it (cache off):
-// see docs/lua-link.md §5. 3 = the priority before 2026-12-13.
+// see docs/lua-link.md §5. 3 = the priority before 0.2.0.
 #ifndef TSYNC_NMEA_TASK_PRIORITY
 #define TSYNC_NMEA_TASK_PRIORITY 24
 #endif
@@ -243,9 +243,10 @@ static_assert(TSYNC_UPDATE_TRIAL_S >= 60 && TSYNC_UPDATE_TRIAL_S <= 3600, "TSYNC
 #define TSYNC_WIFI_MIN_RSSI -85
 #endif
 // How long a connected attempt waits for an NTP answer. The firmware's own
-// client (lib/tsync_core/ntp_client.h) asks server 1 at once, server 2 after
-// 1.5 s and server 3 after 3 s, and each again every 2 s, so a lost exchange
-// costs ~2 s; a normal sync answers within a round trip of the join. 30 s
+// client (lib/tsync_core/ntp_client.h) asks server 1 at once, server 2 from
+// 1.333 s and server 3 from 2.667 s, one request every 0.667 s from then on
+// (each address at most every 2 s), so a lost exchange costs ~0.7-1.3 s; a
+// normal sync answers within a round trip of the join. 30 s
 // also covers DNS lookups that fail and are retried (lwIP gives up on one
 // after ~7 s). 10..120.
 #ifndef TSYNC_NTP_TIMEOUT_S
@@ -276,10 +277,10 @@ static_assert(TSYNC_NTP_TIMEOUT_S >= 10 && TSYNC_NTP_TIMEOUT_S <= 120, "TSYNC_NT
 #endif
 static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYNC_HOURS: 0..500");
 
-// The NTP servers, in the order they are first asked (1.5 s apart; all
+// The NTP servers, in the order they are first asked (1.333 s apart; all
 // three are looked up at once). Anycast services first (one address,
 // answered by a nearby site), the pool last. IPv4; a name or an address.
-// Before 2026-12-13 the order was pool.ntp.org, time.google.com,
+// Before 0.2.0 the order was pool.ntp.org, time.google.com,
 // time.cloudflare.com, asked one at a time by lwIP's SNTP client.
 #ifndef TSYNC_NTP_SERVER_1
 #define TSYNC_NTP_SERVER_1 "time.cloudflare.com"

@@ -17,7 +17,7 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
     baud rate fixed at 115200 (not "Host").
 
     python3 tools/lua_link.py /dev/ttyUSB0 status        # needs: pip install pyserial
-    python3 tools/lua_link.py /dev/cu.usbmodemflip_XXX1 list
+    python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 list
     python3 tools/lua_link.py /dev/ttyUSB0 add "My Wi-Fi"   # asks for the password twice
     python3 tools/lua_link.py /dev/ttyUSB0 test          # sync now, narrated (like the radio's Test)
     python3 tools/lua_link.py /dev/ttyUSB0 diag          # why did the last attempt fail?
@@ -1146,7 +1146,7 @@ def cmd_time(link, a, out):
                 "SYNC, or a change to the network list; `diag` says why). A radio must leave its clock alone")
         else:
             out("ESP32 UTC:   none yet: not synced since power-up; the ESP32 is still trying (a sync attempt "
-                "runs or is due; firmware before 2026-12-13 always says this). A radio must leave its clock alone")
+                "runs or is due; firmware before 0.2.0 always says this). A radio must leave its clock alone")
         return 1
     out("ESP32 UTC:   %s (%d)" % (iso(utc), utc))
     out("last sync:   %s" % ("less than 1 h ago" if age == 0 else
@@ -1906,7 +1906,7 @@ COMMANDS = {
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true", help="run the shared test vectors and exit")
-    ap.add_argument("port", help="serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbmodemflip_XXX1")
+    ap.add_argument("port", help="serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbmodemflip_XXXX1")
     ap.add_argument("--baud", type=int, default=115200, help="default 115200")
     ap.add_argument("--timeout", type=float, default=1.0, help="seconds to wait for a reply (default 1.0)")
     ap.add_argument("--rxwin", type=int, default=0, metavar="W",
@@ -2870,7 +2870,7 @@ def client_checks():
     check(len(t48) >= 1 and len(t_rx) == 1 and t_rx[0] - t48[0] >= Link.LOST_S - 0.2,
           "piece lost after a stall: RXWIN again %.1f s after the lost piece's '+' (want >= %d)"
           % ((t_rx[0] - t48[0]) if len(t48) and len(t_rx) == 1 else -1, Link.LOST_S))
-    # e. The silent copy is not one of the 3 tries, as in mono.lua (since 2026-12-13; it counted before): silence,
+    # e. The silent copy is not one of the 3 tries, as in mono.lua (since 0.2.0; it counted before): silence,
     #    the copy, then bytes without a reply each time: RXWIN and the request twice more, then Garbled (not
     #    NoReply: the ESP32 answers, damaged).
     def silent_then(garbled):

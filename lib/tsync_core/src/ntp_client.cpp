@@ -128,12 +128,35 @@ void Session::start(uint32_t nowMs) {
   for (uint8_t i = 0; i < kServers; ++i) {
     s_[i] = Server();
     s_[i].dns = Dns::Idle;
-    s_[i].nextSendMs = nowMs + kStaggerMs * i;
+    s_[i].firstMs = nowMs + kStaggerMs * i;
   }
   startMs_ = nowMs;
+  sentAny_ = false;
+  lastSendMs_ = nowMs;
   running_ = true;
   answeredBy_ = 0;
   answeredAfterMs_ = 0;
+}
+
+bool Session::addressFree(uint32_t addr, uint32_t nowMs) const {
+  for (uint8_t j = 0; j < kServers; ++j) {
+    const Server& o = s_[j];
+    if (o.dns == Dns::Resolved && o.addr == addr && o.asked && !reached(nowMs, o.lastSendMs + kResendMs)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+uint8_t Session::addresses() const {
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < kServers; ++i) {
+    if (!usable(i)) continue;
+    bool seen = false;
+    for (uint8_t j = 0; j < i && !seen; ++j) seen = usable(j) && s_[j].addr == s_[i].addr;
+    if (!seen) ++n;
+  }
+  return n;
 }
 
 Session::Action Session::poll(uint32_t nowMs) {
@@ -155,15 +178,30 @@ Session::Action Session::poll(uint32_t nowMs) {
       return a;
     }
   }
+  // Requests: spread over the addresses (kResendMs / their number apart), each
+  // address at most once per kResendMs, the least recently asked server first.
+  const uint8_t n = addresses();
+  if (n == 0) return a;
+  if (sentAny_ && !reached(nowMs, lastSendMs_ + kResendMs / n)) return a;
+  int best = -1;
   for (uint8_t i = 0; i < kServers; ++i) {
-    Server& s = s_[i];
-    if (s.dns != Dns::Resolved || s.kissed || !reached(nowMs, s.nextSendMs)) continue;
-    s.asked = true;
-    s.nextSendMs = nowMs + kResendMs;
-    a.kind = Action::Kind::Send;
-    a.server = i;
-    return a;
+    const Server& s = s_[i];
+    if (!usable(i) || !reached(nowMs, s.firstMs) || !addressFree(s.addr, nowMs)) continue;
+    if (best < 0) {
+      best = i;
+      continue;
+    }
+    const Server& b = s_[best];
+    if (b.asked && (!s.asked || nowMs - s.lastSendMs > nowMs - b.lastSendMs)) best = i;
   }
+  if (best < 0) return a;
+  Server& s = s_[best];
+  s.asked = true;
+  s.lastSendMs = nowMs;
+  sentAny_ = true;
+  lastSendMs_ = nowMs;
+  a.kind = Action::Kind::Send;
+  a.server = static_cast<uint8_t>(best);
   return a;
 }
 
@@ -174,7 +212,7 @@ void Session::onDns(uint8_t server, bool ok, uint32_t addr, uint32_t nowMs) {
   if (ok && addr != 0) {
     s.dns = Dns::Resolved;
     s.addr = addr;
-    // Due now if its first turn has passed (nextSendMs is in the past): poll() sends at once.
+    // Due now if its first turn has passed and the spacing allows: poll() sends at once.
   } else {
     s.dns = Dns::Failed;
     s.dnsAtMs = nowMs;
@@ -192,6 +230,7 @@ void Session::onSent(uint8_t server, uint64_t cookie, uint64_t t1Us, bool ok) {
   Sent& slot = s.sent[s.sends % kMaxSends];
   slot.cookie = cookie;
   slot.t1Us = t1Us;
+  if (s.sends < kLoggedSends) s.sentAtMs[s.sends] = s.lastSendMs - startMs_;
   if (s.sends < 255) ++s.sends;
   slot.seq = s.sends;
 }
@@ -200,57 +239,73 @@ Check Session::onReply(uint32_t srcAddr, uint16_t srcPort, const uint8_t* buf, s
                        uint32_t nowMs, int64_t* unixUs) {
   if (!running()) return Check::WrongOriginate;
   // The server(s) at that address (two names may share one).
-  bool known = false;
+  int first = -1;
   for (uint8_t i = 0; i < kServers; ++i) {
-    if (s_[i].dns == Dns::Resolved && s_[i].addr == srcAddr && srcPort == kPort) known = true;
+    if (s_[i].dns == Dns::Resolved && s_[i].addr == srcAddr && srcPort == kPort && first < 0) first = i;
   }
-  if (!known) return Check::WrongSource;
+  if (first < 0) return Check::WrongSource;
   Reply r = Reply();
   const Check c = checkReply(buf, len, &r);
-  for (uint8_t i = 0; i < kServers; ++i) {
-    Server& s = s_[i];
-    if (s.dns != Dns::Resolved || s.addr != srcAddr) continue;
-    if (c == Check::Short || c == Check::NotServer) {
-      // Nothing to match it with: counted for every server at that address.
+  if (c == Check::Short || c == Check::NotServer) {
+    // Nothing to match it with: counted for every server at that address.
+    for (uint8_t i = 0; i < kServers; ++i) {
+      Server& s = s_[i];
+      if (s.dns != Dns::Resolved || s.addr != srcAddr) continue;
       if (s.badReplies < 255) ++s.badReplies;
       s.lastBad = c;
-      continue;
     }
-    const uint8_t n = s.sends < kMaxSends ? s.sends : kMaxSends;
-    const Sent* match = nullptr;
-    for (uint8_t k = 0; k < n && r.originate != 0; ++k) {
-      if (s.sent[k].cookie == r.originate) match = &s.sent[k];
-    }
-    if (match == nullptr) {
-      if (s.badReplies < 255) ++s.badReplies;
-      s.lastBad = Check::WrongOriginate;
-      continue;
-    }
-    if (c == Check::KissOfDeath) {
-      s.kissed = true;
-      s.kissCode = r.kissCode;
-      return c;
-    }
-    if (c != Check::Ok) {
-      if (s.badReplies < 255) ++s.badReplies;
-      s.lastBad = c;
-      return c;
-    }
-    // Read too long after it was asked for: its time can't be trusted.
-    // (Unsigned: one read before its request went out is far over too.)
-    if (t4Us - match->t1Us > static_cast<uint64_t>(kMaxRoundTripMs) * 1000u) {
-      if (s.badReplies < 255) ++s.badReplies;
-      s.lastBad = Check::SlowRoundTrip;
-      return Check::SlowRoundTrip;
-    }
-    s.answered = true;
-    s.answeredSeq = match->seq;
-    answeredBy_ = static_cast<uint8_t>(i + 1);
-    answeredAfterMs_ = nowMs - startMs_;
-    if (unixUs != nullptr) *unixUs = unixUsAtReceive(r, match->t1Us, t4Us);
-    return Check::Ok;
+    return c;
   }
-  return (c == Check::Short || c == Check::NotServer) ? c : Check::WrongOriginate;
+  // The request it answers, under whichever name at that address sent it.
+  int mi = -1;
+  const Sent* match = nullptr;
+  for (uint8_t i = 0; i < kServers && match == nullptr; ++i) {
+    const Server& s = s_[i];
+    if (s.dns != Dns::Resolved || s.addr != srcAddr) continue;
+    const uint8_t n = s.sends < kMaxSends ? s.sends : kMaxSends;
+    for (uint8_t k = 0; k < n && r.originate != 0; ++k) {
+      if (s.sent[k].cookie == r.originate) {
+        match = &s.sent[k];
+        mi = i;
+      }
+    }
+  }
+  if (match == nullptr) {
+    // Answers none of them: counted once, against the first name at that address.
+    Server& s = s_[first];
+    if (s.badReplies < 255) ++s.badReplies;
+    s.lastBad = Check::WrongOriginate;
+    return Check::WrongOriginate;
+  }
+  Server& s = s_[mi];
+  if (c == Check::KissOfDeath) {
+    // It is the address that said stop: no name at it is asked again.
+    for (uint8_t i = 0; i < kServers; ++i) {
+      Server& o = s_[i];
+      if (o.dns != Dns::Resolved || o.addr != srcAddr) continue;
+      o.kissed = true;
+      o.kissCode = r.kissCode;
+    }
+    return c;
+  }
+  if (c != Check::Ok) {
+    if (s.badReplies < 255) ++s.badReplies;
+    s.lastBad = c;
+    return c;
+  }
+  // Read too long after it was asked for: its time can't be trusted.
+  // (Unsigned: one read before its request went out is far over too.)
+  if (t4Us - match->t1Us > static_cast<uint64_t>(kMaxRoundTripMs) * 1000u) {
+    if (s.badReplies < 255) ++s.badReplies;
+    s.lastBad = Check::SlowRoundTrip;
+    return Check::SlowRoundTrip;
+  }
+  s.answered = true;
+  s.answeredSeq = match->seq;
+  answeredBy_ = static_cast<uint8_t>(mi + 1);
+  answeredAfterMs_ = nowMs - startMs_;
+  if (unixUs != nullptr) *unixUs = unixUsAtReceive(r, match->t1Us, t4Us);
+  return Check::Ok;
 }
 
 uint32_t Session::requestsSent() const {
@@ -271,19 +326,37 @@ size_t Session::describe(uint8_t server, char* out, size_t cap) const {
     snprintf(extra, sizeof extra, ", %u bad %s (%s)", static_cast<unsigned>(s.badReplies),
              s.badReplies == 1 ? "reply" : "replies", checkText(s.lastBad));
   }
-  if (s.answered && s.sends == 1 && extra[0] == 0) {
-    w = snprintf(out, cap, "answered");
+  // "sent at 0, 2000, 4000 ms" (ms after start(); the first kLoggedSends, then "+N more").
+  char at[96];
+  at[0] = 0;
+  if (s.sends != 0) {
+    size_t used = clampWritten(snprintf(at, sizeof at, "sent at "), sizeof at);
+    const uint8_t listed = s.sends < kLoggedSends ? s.sends : kLoggedSends;
+    for (uint8_t k = 0; k < listed; ++k) {
+      used += clampWritten(snprintf(at + used, sizeof at - used, "%s%lu", k == 0 ? "" : ", ",
+                                    static_cast<unsigned long>(s.sentAtMs[k])),
+                           sizeof at - used);
+    }
+    if (s.sends > listed) {
+      used += clampWritten(snprintf(at + used, sizeof at - used, " ms +%u more", static_cast<unsigned>(s.sends - listed)),
+                           sizeof at - used);
+    } else {
+      used += clampWritten(snprintf(at + used, sizeof at - used, " ms"), sizeof at - used);
+    }
+  }
+  if (s.answered && s.sends == 1) {
+    w = snprintf(out, cap, "answered (%s)%s", at, extra);
   } else if (s.answered) {
-    w = snprintf(out, cap, "answered (request %u of %u)%s", static_cast<unsigned>(s.answeredSeq),
-                 static_cast<unsigned>(s.sends), extra);
+    w = snprintf(out, cap, "answered (request %u of %u; %s)%s", static_cast<unsigned>(s.answeredSeq),
+                 static_cast<unsigned>(s.sends), at, extra);
   } else if (s.kissed) {
     char k[5];
     kissText(s.kissCode, k);
-    w = snprintf(out, cap, "kiss-o'-death %s, not asked again (%u %s)%s", k, static_cast<unsigned>(s.sends),
-                 s.sends == 1 ? "request" : "requests", extra);
+    w = snprintf(out, cap, "kiss-o'-death %s, not asked again (%u %s%s%s)%s", k, static_cast<unsigned>(s.sends),
+                 s.sends == 1 ? "request" : "requests", s.sends != 0 ? ", " : "", at, extra);
   } else if (s.sends != 0) {
-    w = snprintf(out, cap, "asked, no answer (%u %s)%s", static_cast<unsigned>(s.sends),
-                 s.sends == 1 ? "request" : "requests", extra);
+    w = snprintf(out, cap, "asked, no answer (%u %s, %s)%s", static_cast<unsigned>(s.sends),
+                 s.sends == 1 ? "request" : "requests", at, extra);
   } else if (s.dns == Dns::Resolved) {
     w = snprintf(out, cap, "%s%s", s.sendFailures != 0 ? "not asked (sending failed)" : "not asked yet", extra);
   } else if (s.dnsFailures != 0) {

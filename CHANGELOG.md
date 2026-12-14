@@ -33,11 +33,14 @@ need this firmware.
   test) and
   `RXWIN` (replies paced in pieces for radios whose serial receive buffer holds 31 bytes) (§4 of
   [lua-link.md](docs/lua-link.md)).
-- **Its own NTP client.** All three servers are looked up at once and asked 1.5 s apart, each again every 2 s, and
-  the first valid reply read within 1 s sets the clock (corrected for the round trip). lwIP's SNTP client, used
+- **Its own NTP client.** All three servers are looked up at once and first asked 1.333 s apart, then one
+  request goes out every 0.667 s (each address at most every 2 s, ntpd's rate-limit guard time, also when two names
+  share an address), and the first valid reply read within 1 s sets the clock (corrected for the round trip). lwIP's SNTP client, used
   before, waited a random 0–5 s and then 15 s per server: one lost reply cost 15 s, two the whole 30 s attempt.
   Server order: `time.cloudflare.com`, `time.google.com`, `pool.ntp.org` (`pool.ntp.org` was first). `STATUS` names
-  the server that really answered (v0.1.0 could name another), and the USB log says what each server did when an answer was slow or none came.
+  the server that really answered (v0.1.0 could name another), and the USB log says what each server did when an
+  answer was slow or none came, with when each request went out. A reply from an address two server names share is
+  credited to the name whose request it answers (it was also counted as a bad reply against the other name).
 - **The Wi-Fi setup access point is now `TimeSync-Setup`** (v0.1.0: `TX16S-TimeSync`).
 - **Firmware updates over the link:** a new firmware's first boot waits for the radio's confirming request before
   it starts Wi-Fi (2 s at most), with Wi-Fi off, so the confirmation's flash write never meets a join; the tool's
@@ -51,6 +54,11 @@ need this firmware.
 - **The NMEA task runs above the Wi-Fi task** (priority 24, was 3), so a join can't hold the stream off long enough
   for EdgeTX to switch its GPS baud rate; the USB log reports each attempt's longest NMEA pause.
 - The USB log no longer leaves a line stuck in the ESP32 until the next one.
+- **Fixed: with the ESP32 on a computer's USB and its serial port closed, the firmware could stop for good** (Lua
+  link, sync, setup portal, until the port was opened again, which resets it): once about 256 bytes of log had piled
+  up with nobody reading, the next log line waited forever. A line now waits at most ~2 ms, then the log drops its
+  oldest lines until the computer reads again. The mechanism is in v0.1.0 too (not reproduced there). Not in a
+  radio: there the USB port has no host.
 
 ### Radio tool
 

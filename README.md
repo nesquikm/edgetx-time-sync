@@ -181,7 +181,7 @@ All at tag v2.12.6:
   and networks added from the radio are stored without a test join.
 - Lua link changes made while a sync attempt runs take effect at the next attempt (`pend` in the status).
 - A firmware update from the radio takes ~4 minutes on a colour radio (the radio's serial FIFO, not the baud rate,
-  is the limit: [docs/lua-link.md §7.6](docs/lua-link.md#76-why-not-faster)) and is 🟡 untested on hardware. It can't
+  is the limit: [docs/lua-link.md §7.6](docs/lua-link.md#76-why-not-faster)) and is 🟡 bench-tested on an ESP32-C3, not yet in a radio. It can't
   repair a firmware whose Lua link works but that misbehaves otherwise: that needs USB.
 
 ## Troubleshooting
@@ -204,7 +204,7 @@ All at tag v2.12.6:
 | Radio tool: "Garbled reply" (monochrome: *Garbled reply, 3 tries* or *Garbled reply: check the wiring*; colour: *Something answers, but garbled*) | The ESP32 answers, but its replies arrive damaged (three times in a row, or a reply that doesn't read as one): try again; if it stays, the same wiring checks as for *No answer*, and the port's baud rate (115200) |
 | Radio tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
 | Radio tool *Test*: "refused the login: wrong password?" | The access point rejected the handshake (Wi-Fi driver reasons 14, 23, 202): add the network again with the right password |
-| Radio tool *Test*: "didn't finish the login in time: weak signal, or a wrong password?" | The handshake timed out (driver reasons 15, 204): a weak signal does that with the right password too (reason 15 at −66 dBm on the bench). Move the ESP32 or the access point closer; if it repeats at a good signal, add the network again with the right password. (Before 2026-12-13 these said "wrong password?" as well) |
+| Radio tool *Test*: "didn't finish the login in time: weak signal, or a wrong password?" | The handshake timed out (driver reasons 15, 204): a weak signal does that with the right password too (reason 15 at −66 dBm on the bench). Move the ESP32 or the access point closer; if it repeats at a good signal, add the network again with the right password. (v0.1.0 said "wrong password?" for these as well) |
 | Radio tool: "No reply yet" (… busy) | Normal for up to ~11 s while a sync attempt starts (after *Sync now*, power-up, adding the first network, and 30 s after a failed attempt): the tool asks again by itself. A change (*Up*, *Forget* ...) that got "No reply yet ... may still do it" may have been done: check the list before repeating it |
 | Radio tool *Test*: the difference stays over 20 s | *Adjust RTC* ON (the tool warns when the saved settings say OFF); on one connector switch the port back to GPS and wait 2–3 minutes; on two connectors the GPS port = GPS and its RX wire from GPIO21; EdgeTX checks at most once a minute and not in the first minute after power-on |
 | Radio tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off. *Add from scan* ("waiting to scan") and *Update* ("retrying") wait by themselves |

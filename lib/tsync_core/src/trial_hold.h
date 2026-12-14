@@ -26,7 +26,7 @@
 // restart): the radio tool's update.lua sends its first HELLO 0.2 s after
 // UAPPLY's OK (it usually falls into the boot, and is lost or answered at
 // once) and then one every 1 s (its link timeout), so the second HELLO arrives
-// at ~1.2 s, the third at ~2.2 s (the update.lua used until 2026-12-13:
+// at ~1.2 s, the third at ~2.2 s (the update.lua of v0.1.0:
 // first at 1 s). The ESP32 restarts ~0.03 s after the OK (the reply's flush).
 // So 2 s from setup() covers the 0.2 s and the 1.2 s HELLO of the current tool
 // and the 1 s HELLO of the older one, with ~0.8 s to spare for a radio whose

@@ -161,7 +161,7 @@ local function poll(now)
   if cur.again then
     if now >= cur.again then cur.again = nil xmit(now) end
   elseif now >= cur.dl then
-    -- a firmware that paced OK STARTED (before 2026-12): its 24 bytes lack only the LF
+    -- a firmware that paced OK STARTED (0.2.0 development builds): its 24 bytes lack only the LF
     if part and cur.cmd == "SYNC" and handle(rxbuf, now) then return end
     -- bytes, but no reply: damaged, or cut (the ESP32 restarted: no window); or a "+" unanswered
     -- for longer than any hold-up lasts (lost on the wire, or the piece expired)

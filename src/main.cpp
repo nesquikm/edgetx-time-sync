@@ -471,12 +471,13 @@ void crsfTask(void*) {
 // not help (it re-arms nothing while `connected` is true).
 // kickUsbLog() does what releases them, write()'s flush of the TX FIFO and
 // then the enable (:436-437), when the ring has held bytes at two checks in a
-// row (tsync::UsbLogKick). Register writes and a lock taken with timeout 0
-// (availableForWrite(), which reads 0 when the lock is busy: at worst one
-// kick too many): it can never hold up loop() or the NMEA task. (flush() is
-// no fix: with setTxTimeoutMs(0) it declares the host gone and empties the
-// ring, :507/:519-521.) Without a host (in the radio) isPlugged() is false
-// and this does nothing. The kicks are counted and logged at most every 30 s
+// row (tsync::UsbLogKick). Register writes and the TX lock taken with the
+// TX timeout, 1 ms (availableForWrite(), which reads 0 when the lock stays
+// busy: at worst one kick too many); loop() only, never the NMEA task.
+// (flush() is no fix: once it sees no progress for the TX timeout it
+// declares the host gone and empties the ring, :507/:519-521.) Without a
+// host (in the radio) isPlugged() is false and this does nothing. The kicks
+// are counted and logged at most every 30 s
 // (with the interrupt's enable and raw bits seen at the last kick), so the
 // bench can tell whether the kick or the next line released a stuck one.
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
@@ -515,8 +516,9 @@ void kickUsbLog() {
 // delay(100) lost the rollback's line on the bench (it sat in the TX ring, like
 // the stuck lines kickUsbLog() releases). This kicks the same way and waits
 // until the ring is empty, 300 ms at most, then a moment for the last packet.
-// Not HWCDC::flush(): with the TX timeout at 0 (setup()) it empties the ring
-// instead (above), and so it does whenever the core thinks the host is gone.
+// Not HWCDC::flush(): with the TX timeout at 1 ms (setup()) it gives up after
+// 1 ms without progress and empties the ring instead (above), and so it does
+// whenever the core thinks the host is gone.
 // No host (in the radio): nothing to wait for. Link builds only (UAPPLY and
 // the trial's rollback are the restarts it serves).
 #if TSYNC_LUA_LINK
@@ -700,7 +702,7 @@ void ntpServersText(char* out, size_t size) {
       a.addr = g_ntp.address(i);
       ip4addr_ntoa_r(&a, addr, sizeof addr);
     }
-    char what[112];
+    char what[192];
     g_ntp.describe(i, what, sizeof what);
     const int w = snprintf(out + used, size - used, "%s%s%s%s: %s", i == 0 ? "" : "; ", kNtpServers[i],
                            addr[0] != 0 ? " " : "", addr, what);
@@ -1080,14 +1082,14 @@ void EspSyncHal::onEvent(SyncEvent e) {
           t.day, t.hour, t.minute, t.second, by != 0 ? kNtpServers[by - 1] : "(server unknown)");
       // Not the first request's quick answer: how long it took, and every server.
       if (g_ntp.requestsSent() > 1 || g_ntp.answeredAfterMs() > tsync::ntp::kStaggerMs) {
-        char servers[400];
+        char servers[640];
         ntpServersText(servers, sizeof servers);
         LOG("[ntp] answered after %lu ms: %s\n", static_cast<unsigned long>(g_ntp.answeredAfterMs()), servers);
       }
       break;
     }
     case SyncEvent::NtpTimeout: {
-      char servers[400];
+      char servers[640];
       ntpServersText(servers, sizeof servers);
       LOG("[ntp] timeout after %u s: %s\n", TSYNC_NTP_TIMEOUT_S, servers);
       break;
@@ -2415,12 +2417,29 @@ extern "C" bool verifyRollbackLater() { return true; }
 
 void setup() {
   Serial.begin(115200);
-  // Never block on the USB log: with a host attached but not reading, a
-  // write could otherwise stall the NMEA/CRSF task for 100+ ms. The price: a
-  // log line written while another task holds the USB TX lock is dropped
-  // silently (HWCDC::write gives up at once), and so may a line that doesn't
-  // fit the TX buffer. (A line the core parks without sending: kickUsbLog().)
-  Serial.setTxTimeoutMs(0);
+  // The USB log must never block for long. With a host attached but not
+  // reading (a computer with the port closed), HWCDC::write() (arduino-esp32
+  // 2.0.17 cores/esp32/HWCDC.cpp:411-480) waits for ring space while the
+  // core thinks the host is there: with the default timeout (100 ms) it
+  // would stall a task 100 ms per line. Timeout 0 was worse: write()'s
+  // no-progress counter starts at 0 and wraps (`tries--`, :440/:459/:465;
+  // xRingbufferSend() of 0 bytes succeeds at once), so the first line
+  // that didn't fit the 256-byte ring blocked loop() FOREVER, and with it
+  // the Lua link, the sync and the portal (bench, 2026-12-13: no link answer
+  // once ~256 bytes had been logged into the closed port, loop() parked;
+  // the mechanism is in v0.1.0 too). With 1 ms, one write that finds no room waits about
+  // 1-2 ms (the lock: 1 tick, delay(1)), then marks the host gone
+  // (`connected` false), and every later write drops the oldest bytes
+  // without waiting until the host reads again (the core's IN-empty
+  // interrupt sets `connected` again). Taking the TX lock now waits up to
+  // 1 tick (1 ms) too. Writers: loop() (almost all lines, WiFiManager's
+  // too), the CRSF task's two baud lines (between frames, never inside
+  // crsfSend()); the NMEA task and the LED task write nothing, no ISR or
+  // lwIP callback logs. So no timing-critical section can be held up by
+  // more than ~2 ms, once per spell without a reading host. Lines written
+  // while no host reads are lost (oldest first), as before. (A line the
+  // core parks without sending: kickUsbLog().)
+  Serial.setTxTimeoutMs(1);
 #if TSYNC_LED_PIN >= 0
   pinMode(TSYNC_LED_PIN, OUTPUT);
   ledWrite(false);

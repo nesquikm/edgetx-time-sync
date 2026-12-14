@@ -2,6 +2,7 @@
 // attempt's schedule (lookups, the staggered and repeated requests, the
 // reply that ends it), driven the way src/main.cpp drives it.
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <unity.h>
 
@@ -181,23 +182,25 @@ static void test_schedule() {
   d.run(0);
   for (uint8_t i = 0; i < 3; ++i) TEST_ASSERT_EQUAL_UINT8(1, d.resolves[i]);
   d.resolveAll(0);
-  for (uint32_t t = 0; t < 30000; t += 10) d.run(t);
-  const uint32_t first[3] = {0, 1500, 3000};
+  for (uint32_t t = 0; t < 30000; t += 1) d.run(t);
+  const uint32_t first[3] = {0, 1333, 2666};
   for (uint8_t i = 0; i < 3; ++i) {
     TEST_ASSERT_EQUAL_UINT32(first[i], d.sends[i][0]);
     for (uint8_t n = 1; n < d.sendCount[i]; ++n) TEST_ASSERT_EQUAL_UINT32(first[i] + 2000u * n, d.sends[i][n]);
     TEST_ASSERT_EQUAL_UINT8(1, d.resolves[i]);  // no lookup again once resolved
   }
   TEST_ASSERT_EQUAL_UINT8(15, d.sendCount[0]);  // 0, 2, ..., 28 s
-  TEST_ASSERT_EQUAL_UINT8(15, d.sendCount[1]);  // 1.5 ... 29.5 s
-  TEST_ASSERT_EQUAL_UINT8(14, d.sendCount[2]);  // 3 ... 29 s
+  TEST_ASSERT_EQUAL_UINT8(15, d.sendCount[1]);  // 1.333 ... 29.333 s
+  TEST_ASSERT_EQUAL_UINT8(14, d.sendCount[2]);  // 2.666 ... 28.666 s
   TEST_ASSERT_EQUAL_UINT32(44, d.s.requestsSent());
   TEST_ASSERT_TRUE(d.s.running());
   TEST_ASSERT_EQUAL_UINT8(0, d.s.answeredBy());
-  // The [ntp] timeout line's words for each.
-  char t[80];
+  // The [ntp] timeout line's words for each: the first 8 send times.
+  char t[160];
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("asked, no answer (15 requests)", t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (15 requests, sent at 0, 2000, 4000, 6000, 8000, 10000, 12000, 14000 ms +7 more)", t);
+  d.s.describe(2, t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (14 requests, sent at 2666, 4666, 6666, 8666, 10666, 12666, 14666, 16666 ms +6 more)", t);
   // The attempt ends (Wi-Fi off): nothing more to do, nothing accepted.
   d.s.stop();
   TEST_ASSERT_FALSE(d.s.running());
@@ -216,17 +219,18 @@ static void test_first_good_reply_wins() {
   d.s.start(1000);
   d.run(1000);
   d.resolveAll(1020);
-  for (uint32_t t = 1020; t <= 2570; t += 10) d.run(t);  // server 1 at 1.02 s, server 2 at 2.5 s
+  for (uint32_t t = 1020; t <= 2570; t += 1) d.run(t);  // server 1 at 1.02 s, server 2 at 2.333 s
   TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
   TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[1]);
-  // Server 2 answers its request (sent at 2500 ms) 76 ms later.
+  TEST_ASSERT_EQUAL_UINT32(2333, d.sends[1][0]);
+  // Server 2 answers its request (sent at 2333 ms) 76 ms later.
   uint8_t b[48];
   reply(b, Driver::cookie(1, 0));
   int64_t u = 0;
-  TEST_ASSERT_TRUE(d.s.onReply(kAddr[1], 123, b, 48, 2576000, 2576, &u) == Check::Ok);
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[1], 123, b, 48, 2409000, 2409, &u) == Check::Ok);
   TEST_ASSERT_TRUE(u == kUnix * 1000000 + 38000);
   TEST_ASSERT_EQUAL_UINT8(2, d.s.answeredBy());
-  TEST_ASSERT_EQUAL_UINT32(1576, d.s.answeredAfterMs());
+  TEST_ASSERT_EQUAL_UINT32(1409, d.s.answeredAfterMs());
   TEST_ASSERT_FALSE(d.s.running());
   TEST_ASSERT_TRUE(d.s.poll(5000).kind == Kind::None);  // no more requests
   // A second answer (server 1 after all) changes nothing.
@@ -235,9 +239,9 @@ static void test_first_good_reply_wins() {
   TEST_ASSERT_EQUAL_UINT8(2, d.s.answeredBy());
   char t[80];
   d.s.describe(1, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("answered", t);
+  TEST_ASSERT_EQUAL_STRING("answered (sent at 1333 ms)", t);  // ms after start(): the "connected" line
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("asked, no answer (1 request)", t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (1 request, sent at 20 ms)", t);
   d.s.describe(2, t, sizeof t);
   TEST_ASSERT_EQUAL_STRING("not asked yet", t);
 }
@@ -250,7 +254,7 @@ static void test_late_answer_to_an_earlier_request() {
   d.s.start(0);
   d.run(0);
   d.resolveAll(0);
-  for (uint32_t t = 0; t <= 4000; t += 10) d.run(t);  // server 1: 0, 2, 4 s
+  for (uint32_t t = 0; t <= 4000; t += 1) d.run(t);  // server 1: 0, 2, 4 s
   TEST_ASSERT_EQUAL_UINT8(3, d.sendCount[0]);
   uint8_t b[48];
   reply(b, Driver::cookie(0, 1));  // the one sent at 2 s, read at 4.1 s: 2.1 s round trip
@@ -259,15 +263,16 @@ static void test_late_answer_to_an_earlier_request() {
   TEST_ASSERT_EQUAL_INT64(0, u);
   TEST_ASSERT_TRUE(d.s.running());
   TEST_ASSERT_EQUAL_UINT8(0, d.s.answeredBy());
-  char t[96];
+  char t[128];
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("asked, no answer (3 requests), 1 bad reply (round trip over 1 s)", t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (3 requests, sent at 0, 2000, 4000 ms), 1 bad reply (round trip over 1 s)",
+                           t);
   // The one sent at 4 s, read 1 s later (the limit itself): it counts.
   reply(b, Driver::cookie(0, 2));
   TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 5000000, 5000, &u) == Check::Ok);
   TEST_ASSERT_TRUE(u == kUnix * 1000000 + 500000);
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("answered (request 3 of 3), 1 bad reply (round trip over 1 s)", t);
+  TEST_ASSERT_EQUAL_STRING("answered (request 3 of 3; sent at 0, 2000, 4000 ms), 1 bad reply (round trip over 1 s)", t);
 }
 
 // A reply with a zero originate answers nothing, even if a request had gone
@@ -308,7 +313,7 @@ static void test_round_trip_limit() {
       TEST_ASSERT_TRUE(d.s.running());
     } else {
       // Read 1 us before its request went out.
-      for (uint32_t t = 0; t <= 2000; t += 10) d.run(t);  // second request at 2 s, t1 = 2000000
+      for (uint32_t t = 0; t <= 2000; t += 1) d.run(t);  // second request at 2 s, t1 = 2000000
       reply(b, Driver::cookie(0, 1));
       TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 1999999, 2000, &u) == Check::SlowRoundTrip);
       TEST_ASSERT_TRUE(d.s.running());
@@ -352,19 +357,19 @@ static void test_bad_replies_are_ignored() {
   TEST_ASSERT_TRUE(d.s.running());
   TEST_ASSERT_EQUAL_UINT8(0, d.s.answeredBy());
   TEST_ASSERT_TRUE(u == 0);
-  char t[96];
+  char t[128];
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("asked, no answer (1 request), 7 bad replies (no transmit time)", t);
+  TEST_ASSERT_EQUAL_STRING("asked, no answer (1 request, sent at 0 ms), 7 bad replies (no transmit time)", t);
   d.s.describe(1, t, sizeof t);
   TEST_ASSERT_EQUAL_STRING("not asked yet, 1 bad reply (not an answer to our request)", t);
   // Still asking, and a good reply still wins.
-  for (uint32_t t2 = 10; t2 <= 2000; t2 += 10) d.run(t2);
+  for (uint32_t t2 = 10; t2 <= 2000; t2 += 1) d.run(t2);
   TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[0]);
   reply(b, Driver::cookie(0, 1));
   TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 2050000, 2050, &u) == Check::Ok);
   TEST_ASSERT_EQUAL_UINT8(1, d.s.answeredBy());
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("answered (request 2 of 2), 7 bad replies (no transmit time)", t);
+  TEST_ASSERT_EQUAL_STRING("answered (request 2 of 2; sent at 0, 2000 ms), 7 bad replies (no transmit time)", t);
 }
 
 // A kiss-o'-death (that answers our request): that server is not asked
@@ -382,13 +387,13 @@ static void test_kiss_of_death() {
   reply(b, Driver::cookie(0, 0), 0, 0, 0, 3);
   TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 60000, 60, &u) == Check::KissOfDeath);
   TEST_ASSERT_TRUE(d.s.running());
-  for (uint32_t t = 10; t < 30000; t += 10) d.run(t);
+  for (uint32_t t = 10; t < 30000; t += 1) d.run(t);
   TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
   TEST_ASSERT_EQUAL_UINT8(15, d.sendCount[1]);
-  char t[96];
+  char t[128];
   d.s.describe(0, t, sizeof t);
-  TEST_ASSERT_EQUAL_STRING("kiss-o'-death RATE, not asked again (1 request), 1 bad reply (not an answer to our request)",
-                           t);
+  TEST_ASSERT_EQUAL_STRING(
+      "kiss-o'-death RATE, not asked again (1 request, sent at 0 ms), 1 bad reply (not an answer to our request)", t);
 }
 
 // Lookups: a failed one is asked again 1 s later, one without a result
@@ -406,7 +411,7 @@ static void test_dns_failures() {
   d.s.onDns(2, true, 0, 100);   // an "answer" without an address is a failure too
   d.s.describe(0, t, sizeof t);
   TEST_ASSERT_EQUAL_STRING("no address (DNS failed 1 time)", t);
-  for (uint32_t now = 100; now < 1100; now += 10) d.run(now);
+  for (uint32_t now = 100; now < 1100; now += 1) d.run(now);
   TEST_ASSERT_EQUAL_UINT8(1, d.resolves[0]);
   TEST_ASSERT_EQUAL_UINT8(0, d.sendCount[0]);
   d.run(1100);
@@ -414,14 +419,15 @@ static void test_dns_failures() {
   TEST_ASSERT_EQUAL_UINT8(2, d.resolves[2]);
   d.s.describe(0, t, sizeof t);
   TEST_ASSERT_EQUAL_STRING("no address (DNS failed 1 time, asked again)", t);
-  for (uint32_t now = 1110; now < 2200; now += 10) d.run(now);
+  for (uint32_t now = 1110; now < 2200; now += 1) d.run(now);
   d.s.onDns(0, true, kAddr[0], 2200);
-  d.run(2200);
-  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);  // its turn (0 s) has passed: at once
-  TEST_ASSERT_EQUAL_UINT32(2200, d.sends[0][0]);
-  TEST_ASSERT_EQUAL_UINT32(1500, d.sends[1][0]);  // server 2 on time
+  for (uint32_t now = 2200; now <= 2333; now += 1) d.run(now);
+  // Its turn (0 s) has passed: as soon as the spacing allows, 1 s (two addresses) after server 2's.
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT32(2333, d.sends[0][0]);
+  TEST_ASSERT_EQUAL_UINT32(1333, d.sends[1][0]);  // server 2 on time
   // Server 3's second lookup never comes back: asked again 10 s later.
-  for (uint32_t now = 2200; now < 11100; now += 10) d.run(now);
+  for (uint32_t now = 2334; now < 11100; now += 1) d.run(now);
   TEST_ASSERT_EQUAL_UINT8(2, d.resolves[2]);
   d.run(11100);
   TEST_ASSERT_EQUAL_UINT8(3, d.resolves[2]);
@@ -476,7 +482,7 @@ static void test_send_failure() {
   d.s.describe(0, t, sizeof t);
   TEST_ASSERT_EQUAL_STRING("not asked (sending failed)", t);
   d.sendOk = true;
-  for (uint32_t now = 10; now <= 2000; now += 10) d.run(now);
+  for (uint32_t now = 10; now <= 2000; now += 1) d.run(now);
   TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
   TEST_ASSERT_EQUAL_UINT32(2000, d.sends[0][0]);
 }
@@ -488,12 +494,176 @@ static void test_shared_address() {
   d.s.start(0);
   d.run(0);
   for (uint8_t i = 0; i < 3; ++i) d.s.onDns(i, true, kAddr[0], 0);
-  for (uint32_t now = 0; now <= 1500; now += 10) d.run(now);
+  for (uint32_t now = 0; now <= 2000; now += 1) d.run(now);
+  // One address: asked at 0 (server 1) and 2 s (server 2, never asked before), not at 1.333 s.
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[1]);
+  TEST_ASSERT_EQUAL_UINT32(2000, d.sends[1][0]);
   uint8_t b[48];
   reply(b, Driver::cookie(1, 0));
   int64_t u = 0;
-  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 1600000, 1600, &u) == Check::Ok);
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 2100000, 2100, &u) == Check::Ok);
   TEST_ASSERT_EQUAL_UINT8(2, d.s.answeredBy());
+}
+
+// Bug from the bench (2026-12-13): a reply to server 3's request, from the
+// address it shares with server 1, was counted as a bad reply ("not an
+// answer to our request") against server 1. It is matched across the names
+// first; one that answers none of them counts once.
+static void test_shared_address_reply_not_blamed_on_the_other_name() {
+  Driver d;
+  d.s.start(0);
+  d.run(0);
+  d.s.onDns(0, true, kAddr[0], 0);
+  d.s.onDns(1, true, kAddr[1], 0);
+  d.s.onDns(2, true, kAddr[0], 0);  // pool.ntp.org gave cloudflare's address
+  for (uint32_t now = 0; now <= 4400; now += 1) d.run(now);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[2]);  // server 3 asked once, at 4.333 s (its address's turn)
+  TEST_ASSERT_EQUAL_UINT32(4333, d.sends[2][0]);
+  uint8_t b[48];
+  int64_t u = 0;
+  // A stray first: counted once, on server 1 (the first name at that address), not on server 3.
+  reply(b, 0x5151);
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 4340000, 4340, &u) == Check::WrongOriginate);
+  char t[128];
+  d.s.describe(2, t, sizeof t);
+  TEST_ASSERT_NULL(strstr(t, "bad"));
+  d.s.describe(0, t, sizeof t);
+  TEST_ASSERT_NOT_NULL(strstr(t, "1 bad reply (not an answer to our request)"));
+  // Server 3's answer: no bad reply for server 1 because of it.
+  reply(b, Driver::cookie(2, 0));
+  const uint32_t at = d.sends[2][0] + 50;
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, at * 1000ull, at, &u) == Check::Ok);
+  TEST_ASSERT_EQUAL_UINT8(3, d.s.answeredBy());
+  d.s.describe(0, t, sizeof t);
+  TEST_ASSERT_NOT_NULL(strstr(t, "1 bad reply"));  // still only the stray
+  d.s.describe(2, t, sizeof t);
+  TEST_ASSERT_NULL(strstr(t, "bad"));
+}
+
+// A kiss-o'-death stops the address, under every name that has it.
+static void test_kiss_of_death_shared_address() {
+  Driver d;
+  d.s.start(0);
+  d.run(0);
+  d.s.onDns(0, true, kAddr[0], 0);
+  d.s.onDns(1, true, kAddr[1], 0);
+  d.s.onDns(2, true, kAddr[0], 0);
+  d.run(0);
+  uint8_t b[48];
+  int64_t u = 0;
+  reply(b, Driver::cookie(0, 0), 0, 0, 0, 3);
+  TEST_ASSERT_TRUE(d.s.onReply(kAddr[0], 123, b, 48, 50000, 50, &u) == Check::KissOfDeath);
+  for (uint32_t now = 1; now < 30000; now += 1) d.run(now);
+  TEST_ASSERT_EQUAL_UINT8(1, d.sendCount[0]);
+  TEST_ASSERT_EQUAL_UINT8(0, d.sendCount[2]);
+  TEST_ASSERT_EQUAL_UINT8(14, d.sendCount[1]);  // the other address alone: every 2 s (2 ... 28 s)
+  TEST_ASSERT_EQUAL_UINT32(2000, d.sends[1][0]);  // 2 s after the last request, server 1's
+  char t[128];
+  d.s.describe(2, t, sizeof t);
+  TEST_ASSERT_EQUAL_STRING("kiss-o'-death RATE, not asked again (0 requests)", t);
+}
+
+// Every request, in time order, as (ms, server).
+struct SendLog {
+  uint32_t at[128];
+  uint8_t server[128];
+  uint32_t n = 0;
+  void collect(const Driver& d) {
+    n = 0;
+    uint8_t k[3] = {0, 0, 0};
+    for (;;) {
+      int best = -1;
+      for (uint8_t i = 0; i < 3; ++i) {
+        if (k[i] < d.sendCount[i] && (best < 0 || d.sends[i][k[i]] < d.sends[best][k[best]])) best = i;
+      }
+      if (best < 0 || n >= 128) return;
+      at[n] = d.sends[best][k[best]];
+      server[n++] = static_cast<uint8_t>(best);
+      ++k[best];
+    }
+  }
+};
+
+// Server load: no address is asked more often than every 2 s (ntpd's default
+// rate-limit guard time), whichever names share it, and the attempt's
+// requests stay bounded (44 in 30 s at most, as before), for random lookup
+// delays, failures and address sharing.
+static void test_rate_limits_hold() {
+  uint32_t seed = 777;
+  auto rnd = [&seed](uint32_t m) {
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 8) % m;
+  };
+  for (int k = 0; k < 300; ++k) {
+    Driver d;
+    d.s.start(0);
+    uint32_t addr[3], dnsAt[3];
+    bool fails[3];
+    for (uint8_t i = 0; i < 3; ++i) {
+      addr[i] = kAddr[rnd(3)];
+      dnsAt[i] = rnd(4) == 0 ? rnd(12000) : rnd(300);
+      fails[i] = rnd(6) == 0;
+    }
+    for (uint32_t now = 0; now < 30000; now += 2) {
+      for (uint8_t i = 0; i < 3; ++i) {
+        if (now == (dnsAt[i] & ~1u)) d.s.onDns(i, !fails[i], addr[i], now);
+      }
+      d.run(now);
+    }
+    SendLog l;
+    l.collect(d);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(44, l.n);
+    for (uint32_t x = 0; x < l.n; ++x) {
+      for (uint32_t y = x + 1; y < l.n; ++y) {
+        if (addr[l.server[x]] == addr[l.server[y]]) TEST_ASSERT_GREATER_OR_EQUAL_UINT32(2000, l.at[y] - l.at[x]);
+      }
+    }
+  }
+}
+
+// The bench (2026-12-13) saw losses in bursts right after joining: every
+// request in the first 0-4 s lost, the first one after answered. Here every
+// request sent before T is lost and every later one answered after 76 ms,
+// for T = 0..10 s: the answer comes from the first request at or after T,
+// which goes out at most 1.333 s after T in the first 1.333 s and at most
+// 0.667 s after T from then on (the previous schedule: 1.5 s, then 1 s).
+// Also with two names at one address (two addresses: at most 1 s after 1.333 s).
+static void test_burst_loss() {
+  for (int shared = 0; shared < 2; ++shared) {
+    for (uint32_t T = 0; T <= 10000; T += 50) {
+      Driver d;
+      d.s.start(0);
+      d.run(0);
+      d.s.onDns(0, true, kAddr[0], 0);
+      d.s.onDns(1, true, kAddr[1], 0);
+      d.s.onDns(2, true, shared ? kAddr[0] : kAddr[2], 0);
+      uint32_t answered = 0;
+      for (uint32_t now = 0; now < 30000 && answered == 0; now += 2) {
+        d.run(now);
+        for (uint8_t i = 0; i < 3 && answered == 0; ++i) {
+          for (uint8_t n = 0; n < d.sendCount[i] && answered == 0; ++n) {
+            if (d.sends[i][n] < T || d.sends[i][n] + 76 != now) continue;
+            uint8_t b[48];
+            reply(b, Driver::cookie(i, n));
+            int64_t u;
+            const uint32_t at = shared && i == 2 ? kAddr[0] : kAddr[i];
+            if (d.s.onReply(at, 123, b, 48, now * 1000ull, now, &u) == Check::Ok) answered = now;
+          }
+        }
+      }
+      TEST_ASSERT_NOT_EQUAL(0, answered);
+      uint32_t bound;
+      if (!shared) {
+        bound = T <= 1334 ? 1334 : 668;
+      } else {
+        bound = T <= 1334 ? 1334 : 1000;
+      }
+      char msg[48];
+      snprintf(msg, sizeof msg, "T=%lu shared=%d", static_cast<unsigned long>(T), shared);
+      TEST_ASSERT_LESS_OR_EQUAL_UINT32_MESSAGE(T + bound + 76, answered, msg);
+    }
+  }
 }
 
 // Only the latest 16 requests per server are remembered.
@@ -502,7 +672,7 @@ static void test_request_ring() {
   d.s.start(0);
   d.run(0);
   d.resolveAll(0);
-  for (uint32_t now = 0; now <= 34000; now += 10) d.run(now);  // past 30 s: the firmware stops at 30 s
+  for (uint32_t now = 0; now <= 34000; now += 1) d.run(now);  // past 30 s: the firmware stops at 30 s
   TEST_ASSERT_EQUAL_UINT8(18, d.sendCount[0]);
   uint8_t b[48];
   int64_t u = 0;
@@ -545,11 +715,14 @@ static void test_millis_wrap() {
   d.s.start(t0);
   d.run(t0);
   d.resolveAll(t0);
-  for (uint32_t k = 0; k <= 5000; k += 10) d.run(t0 + k);
+  for (uint32_t k = 0; k <= 5000; k += 1) d.run(t0 + k);
   TEST_ASSERT_EQUAL_UINT8(3, d.sendCount[0]);
   TEST_ASSERT_EQUAL_UINT32(t0 + 2000, d.sends[0][1]);
   TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[1]);
-  TEST_ASSERT_EQUAL_UINT32(t0 + 1500, d.sends[1][0]);
+  TEST_ASSERT_EQUAL_UINT32(t0 + 1333, d.sends[1][0]);
+  TEST_ASSERT_EQUAL_UINT32(t0 + 3333, d.sends[1][1]);
+  TEST_ASSERT_EQUAL_UINT8(2, d.sendCount[2]);
+  TEST_ASSERT_EQUAL_UINT32(t0 + 2666, d.sends[2][0]);
 }
 
 // The point of it all: with 1 exchange in 8 lost on every server (more than
@@ -607,7 +780,7 @@ static void test_describe_truncates() {
   d.s.start(0);
   d.run(0);
   d.resolveAll(0);
-  for (uint32_t now = 0; now <= 4000; now += 10) d.run(now);
+  for (uint32_t now = 0; now <= 4000; now += 1) d.run(now);
   char t[12];
   memset(t, 'x', sizeof t);
   const size_t w = d.s.describe(0, t, 8);
@@ -637,6 +810,10 @@ int main(int, char**) {
   RUN_TEST(test_dns_fails_repeatedly);
   RUN_TEST(test_send_failure);
   RUN_TEST(test_shared_address);
+  RUN_TEST(test_shared_address_reply_not_blamed_on_the_other_name);
+  RUN_TEST(test_kiss_of_death_shared_address);
+  RUN_TEST(test_rate_limits_hold);
+  RUN_TEST(test_burst_loss);
   RUN_TEST(test_request_ring);
   RUN_TEST(test_restart);
   RUN_TEST(test_millis_wrap);

@@ -8,7 +8,7 @@ fix quality 0 and RMC, 10 pairs a second at 9600 8N1, but with a time that is
 --offset seconds away from this computer's UTC clock (default +30 s), so a
 correction is easy to see on the radio:
 
-    python3 tools/send_nmea.py /dev/cu.usbmodemflip_XXX1         # needs: pip install pyserial
+    python3 tools/send_nmea.py /dev/cu.usbmodemflip_XXXX1         # needs: pip install pyserial
     python3 tools/send_nmea.py /dev/ttyUSB0 --offset -45 --seconds 300
     python3 tools/send_nmea.py --self-test
 

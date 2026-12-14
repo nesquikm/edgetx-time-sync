@@ -16,7 +16,7 @@
 //     join's start (--join-hold-ms, 350); bytes queue meanwhile (the 2048-byte RX buffer: the UART driver keeps
 //     receiving) and the handler is told (StallWatch, resumed()), as src/main.cpp does; then CONNECT for
 //     --join-ms, NTP for --ntp-ms, DONE. A trial boot holds its attempt until the confirming request
-//     (TrialSyncHold, 2 s at most), as src/main.cpp does since 2026-12-13. SCAN runs --link-scan-ms in the
+//     (TrialSyncHold, 2 s at most), as src/main.cpp does since 0.2.0. SCAN runs --link-scan-ms in the
 //     background (its start blocks ~0.3 s) and finds a fixed list of networks.
 // Not modelled: real Wi-Fi and NTP (the clock is this computer's, always "synced"), the portal, flash wear.
 //

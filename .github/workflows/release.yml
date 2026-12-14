@@ -247,5 +247,5 @@ jobs:
           assets=()
           while read -r _ name; do assets+=("$name"); done < SHA256SUMS
           gh release create "$TAG" --repo "$REPO" --prerelease --verify-tag \
-            --title "TimeSync $VERSION (pre-release, untested on hardware)" \
+            --title "TimeSync $VERSION (pre-release, not yet tested in a radio)" \
             --notes-file release-notes.md "${assets[@]}" SHA256SUMS
