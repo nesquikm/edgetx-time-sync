@@ -3,6 +3,20 @@
 What changed between releases. Every release's files and how to install them are on its
 [release page](https://github.com/nesquikm/edgetx-time-sync/releases).
 
+## 0.2.2
+
+Changes since v0.2.1: one fix in the setup portal, found on an iPad. The radio scripts are unchanged.
+
+### Firmware
+
+- Every setup-portal page you reach from the menu ends with a **Back** button to the menu: *Saved networks* (both
+  with and without a setup password), *Configure WiFi* and the *Trying to join* page had none. The sign-in window
+  that iPhones and iPads open for the portal has no browser Back button, so they were dead ends there.
+
+### Documentation
+
+- Wi-Fi setup: the Back button on every portal page, and why.
+
 ## 0.2.1
 
 Changes since v0.2.0: small fixes and corrections, no new features. The radio scripts are unchanged; updating the

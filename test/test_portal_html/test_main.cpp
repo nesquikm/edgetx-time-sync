@@ -151,10 +151,11 @@ static void test_networks_page_locked_list() {
   const std::string q = renderNetworksBody(empty, nullptr, 0, true, false);
   TEST_ASSERT_FALSE(has(q, "newer firmware"));
   TEST_ASSERT_FALSE(has(q, "value='forgetall'"));
-  // Open first-setup access point: said, but no button.
+  // Open first-setup access point: said, but no button that changes anything.
   const std::string r = renderNetworksBody(empty, nullptr, 0, false, true);
   TEST_ASSERT_TRUE(has(r, "newer firmware"));
-  TEST_ASSERT_FALSE(has(r, "<button"));
+  TEST_ASSERT_FALSE(has(r, "POST"));
+  TEST_ASSERT_EQUAL_UINT32(1, count(r, "<button"));
   TEST_ASSERT_FALSE(has(renderNetworksBody(empty, nullptr, 0, false, false), "newer firmware"));
 }
 
@@ -341,8 +342,10 @@ static void test_networks_body_not_editable() {
   TEST_ASSERT_FALSE(has(p, "secret-home"));
   TEST_ASSERT_FALSE(has(p, "builtin-net"));
   TEST_ASSERT_FALSE(has(p, "script"));
-  TEST_ASSERT_FALSE(has(p, "<form"));
-  TEST_ASSERT_FALSE(has(p, "<button"));
+  // Only the way back to the menu: nothing to submit, nothing to change.
+  TEST_ASSERT_FALSE(has(p, "POST"));
+  TEST_ASSERT_EQUAL_UINT32(1, count(p, "<form"));
+  TEST_ASSERT_EQUAL_UINT32(1, count(p, "<button"));
   TEST_ASSERT_FALSE(has(p, "<input"));
   TEST_ASSERT_TRUE(has(p, "2 saved in the portal, 1 built in"));
 }
@@ -419,6 +422,55 @@ static void test_networks_body_builtin_listed_first() {
   TEST_ASSERT_TRUE(has(p, "after the built-in ones"));
 }
 
+// --- a way back from every page ---
+
+// The iOS/iPadOS captive sign-in window has no browser Back button: a page
+// without its own way to the menu is a dead end there.
+static const char kBackToMenu[] = "<form action='/' method='get'><button>Back</button></form>";
+
+// The last thing on the page, and outside every other form.
+static void assertEndsWithBack(const std::string& p) {
+  const size_t at = p.rfind(kBackToMenu);
+  TEST_ASSERT_TRUE_MESSAGE(at != std::string::npos, "no Back to the menu");
+  TEST_ASSERT_EQUAL_UINT32(p.size(), at + strlen(kBackToMenu));
+  const std::string before = p.substr(0, at);
+  TEST_ASSERT_EQUAL_UINT32(count(before, "<form"), count(before, "</form>"));
+}
+
+static void test_networks_page_has_back_editable() {
+  NetworkList l;
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, true));        // empty
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, true, true));  // locked
+  const NetworkRef b[] = {{"builtin-net", nullptr}};
+  l.save("x", "");
+  l.save("y", "");
+  assertEndsWithBack(renderNetworksBody(l, b, 1, true));
+  for (size_t i = 2; i < kPortalMaxNetworks; ++i) l.save(("n" + std::to_string(i)).c_str(), "password1");
+  TEST_ASSERT_TRUE(l.full());
+  assertEndsWithBack(renderNetworksBody(l, b, 1, true));
+}
+
+static void test_networks_page_has_back_first_setup() {
+  NetworkList l;
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, false));
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, false, true));  // locked
+  for (size_t i = 0; i < kPortalMaxNetworks; ++i) l.save(("n" + std::to_string(i)).c_str(), "password1");
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, false));  // full
+  assertEndsWithBack(renderNetworksBody(l, nullptr, 0, false, true));
+}
+
+static void test_result_page_has_back() {
+  assertEndsWithBack(renderResultBody("Done."));
+  assertEndsWithBack(renderResultBody(nullptr));
+}
+
+// After a failed join the access point comes back and the page is still
+// open: Back is how to try again.
+static void test_joining_page_has_back() {
+  assertEndsWithBack(renderJoiningBody("home"));
+  assertEndsWithBack(renderJoiningBody(nullptr));
+}
+
 // --- result and joining pages ---
 
 static void test_result_body_escapes() {
@@ -478,5 +530,9 @@ int main(int, char**) {
   RUN_TEST(test_result_body_escapes);
   RUN_TEST(test_joining_body_escapes);
   RUN_TEST(test_index_with_colon_is_invalid);
+  RUN_TEST(test_networks_page_has_back_editable);
+  RUN_TEST(test_networks_page_has_back_first_setup);
+  RUN_TEST(test_result_page_has_back);
+  RUN_TEST(test_joining_page_has_back);
   return UNITY_END();
 }

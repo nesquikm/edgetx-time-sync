@@ -2110,6 +2110,15 @@ bool portalHostOk(WiFiManager& wm, const char* what) {
   return false;
 }
 
+// WiFiManager with the Back button on its own pages (Configure WiFi; the
+// others it adds it to are replaced or blocked here). It has no setter for
+// it, only the protected flag. The iOS/iPadOS captive sign-in window has no
+// browser Back button: without this, Configure WiFi is a dead end there.
+class PortalManager : public WiFiManager {
+ public:
+  PortalManager() { _showBack = true; }
+};
+
 const char kMenuNetworks[] = "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
 
 // POST /wifisave, in place of WiFiManager's: checks everything (SSID,
@@ -2300,7 +2309,7 @@ void runPortal() {
       : auth == tsync::PortalAuth::Stored ? "password set in the portal"
                                           : "OPEN: first setup, saving a network sets the password",
       TSYNC_PORTAL_TIMEOUT_S, 2 * TSYNC_PORTAL_TIMEOUT_S);
-  WiFiManager wm;
+  PortalManager wm;
   // Its destructor would otherwise switch WiFi.persistent back on.
   wm.setRestorePersistent(false);
   // Start the radio at low power as a station first (it doesn't transmit

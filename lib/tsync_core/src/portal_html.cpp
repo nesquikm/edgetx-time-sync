@@ -114,6 +114,10 @@ const char kFullFirstSetupText[] =
     "here. Set the setup password, or forget a network, with the radio's TimeSync tool (Lua link); or use the "
     "BOOT reset, which also erases the saved networks.";
 
+// Every page we render ends with this: the iOS/iPadOS captive sign-in window
+// has no browser Back button, so a page without it is a dead end there.
+const char kBackToMenuHtml[] = "<br/><form action='/' method='get'><button>Back</button></form>";
+
 }  // namespace
 
 NetAction parseNetAction(const char* a, size_t alen, const char* i, size_t ilen) {
@@ -168,6 +172,7 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
          "first (Configure WiFi).</p>";
     if (listLocked) p += std::string("<p>") + kLockedListText + "</p>";
     if (list.full()) p += std::string("<p>") + kFullFirstSetupText + "</p>";
+    p += kBackToMenuHtml;
     return p;
   }
   p += "<h3>Built in</h3>";
@@ -202,6 +207,7 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
     p += kRouteNetworks;
     p += "'><button name='a' value='forgetall' class='D'>Forget all saved networks</button></form>";
   }
+  p += kBackToMenuHtml;
   return p;
 }
 
@@ -217,15 +223,16 @@ std::string renderResultBody(const char* message) {
   std::string p = "<p>" + htmlEscape(message) + "</p>";
   p += "<form action='";
   p += kRouteNetworks;
-  p += "' method='get'><button>Saved networks</button></form><br/>"
-       "<form action='/' method='get'><button>Back</button></form>";
+  p += "' method='get'><button>Saved networks</button></form>";
+  p += kBackToMenuHtml;
   return p;
 }
 
 std::string renderJoiningBody(const char* ssid) {
   return "<p>Trying to join <b>" + htmlEscape(ssid) +
          "</b> (up to 20 s). If that works, it is saved and the ESP32 restarts: this access point disappears. If "
-         "not, nothing is saved and the access point comes back: reconnect to it and try again.</p>";
+         "not, nothing is saved and the access point comes back: reconnect to it and try again.</p>" +
+         kBackToMenuHtml;
 }
 
 }  // namespace tsync
