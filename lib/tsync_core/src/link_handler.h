@@ -222,9 +222,14 @@ class Handler {
   // link_pin.h HeldOutput) and nothing is read until it is out. If that line
   // was a request, its copies that queue up meanwhile (a client's re-sends)
   // get no reply of their own: the next resumed() takes it as the request
-  // answered just before its backlog. Forgotten at the next byte read
-  // outside a backlog.
+  // answered just before its backlog. The poll that sends the held reply
+  // calls resumed() even when the hold was too short to count as a stall
+  // (what arrived meanwhile is a backlog all the same), so this never
+  // outlives the hold. Forgotten at the next byte read outside a backlog.
   void replyHeld() { dupCarry_ = lastLine_ == LineKind::Request; }
+  // The held reply was dropped (HeldOutput::stale()): its request's copies
+  // are the only way left to answer it.
+  void replyDropped() { dupCarry_ = false; }
   // The pin went back to NMEA (link_pin.h, the hold time ran out): the next
   // client may want whole replies. Back to the power-up state: window 0,
   // nothing pending.

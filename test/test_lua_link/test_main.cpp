@@ -1478,16 +1478,21 @@ struct HeldPollModel {
     }
     sent.push_back(std::string(rig.h.reply(), n));
   }
+  bool justSent = false;  // flushHeldOutput()'s *sent
   bool flush() {  // flushHeldOutput(): true while still held
+    justSent = false;
     if (!held) return false;
     if (rig.host.now < readyAt) return true;
     held = false;
     sent.push_back(std::string(rig.h.reply(), heldN));
+    justSent = true;
     return false;
   }
   void stall() {
     const uint32_t gap = watch.begin(rig.host.now);
-    if (gap > 0) {
+    // linkPoll(): the poll that sends a held reply tells the handler even
+    // when the hold was no stall (gap 0).
+    if (gap > 0 || (fixed && justSent)) {
       ++resumedCalls;
       rig.h.resumed(gap, queued());
     }
@@ -1652,6 +1657,68 @@ static void test_held_status_copies_deduped() {
     q.runUntil(q.readyAt + 100);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(2, q.sent.size(), what);
   }
+}
+
+// A reply held only briefly (the pin came within kStallMs of the hold's
+// start, so no stall is reported): its request must not carry over to a
+// later backlog. The STATUS reply went out; a stall later, a copy of STATUS
+// (the client re-sent it: its reply came damaged) is queued and gets its
+// reply, as it would without the hold. Until the poll that sent the held
+// reply called resumed() itself, the carry waited for the next stall and
+// swallowed that copy. And a held reply that is dropped (HeldOutput::stale())
+// leaves its request's queued copies to be answered.
+static void test_brief_hold_carries_nothing_over() {
+  HeldPollModel p(true);
+  p.rig.host.now = 10000;
+  p.rig.send(withCrc("TS1 0100 RXWIN 24"));
+  p.watch.end(p.rig.host.now);
+  const std::string status = withCrc("TS1 0102 STATUS");
+  p.rx.push_back(std::make_pair(10020u, status));
+  p.readyAt = 10020 + kLinkPinWaitMs + 100;  // held for ~100 ms
+  p.runUntil(10600);
+  TEST_ASSERT_EQUAL_UINT(1, p.sent.size());
+  TEST_ASSERT_EQUAL_INT(1, p.resumedCalls);  // the flush's poll, gap 0
+  p.rx.push_back(std::make_pair(10700u, status));
+  p.rig.host.now = 12000;  // loop() blocked from 10600 to 12000: a stall
+  p.poll();
+  TEST_ASSERT_EQUAL_UINT(2, p.sent.size());
+  TEST_ASSERT_EQUAL_UINT(24, p.sent[1].size());
+  TEST_ASSERT_EQUAL_STRING(p.sent[0].substr(0, 12).c_str(), p.sent[1].substr(0, 12).c_str());  // "TS1 0102 OK "
+
+  // Dropped: replyHeld(), then replyDropped(); the copy behind it is answered.
+  Rig rig;
+  rig.host.now = 10000;
+  rig.send(withCrc("TS1 0100 RXWIN 24"));
+  rig.host.now = 10020;
+  TEST_ASSERT_TRUE(rig.send(status).size() > 0);
+  rig.h.replyHeld();
+  rig.h.replyDropped();
+  rig.host.now = 25100;
+  rig.h.resumed(15000, status.size());
+  TEST_ASSERT_EQUAL_UINT(24, rig.send(status).size());
+  // The control: not dropped, the copy is the held reply's.
+  Rig c;
+  c.host.now = 10000;
+  c.send(withCrc("TS1 0100 RXWIN 24"));
+  c.host.now = 10020;
+  c.send(status);
+  c.h.replyHeld();
+  c.host.now = 12000;
+  c.h.resumed(1980, status.size());
+  TEST_ASSERT_EQUAL_UINT(0, c.send(status).size());
+  // Held output that answered no request (a "+" piece): nothing carries over,
+  // a copy of the earlier request behind it is answered.
+  Rig q;
+  q.host.now = 10000;
+  q.send(withCrc("TS1 0100 RXWIN 24"));
+  q.host.now = 10020;
+  q.send(status);
+  q.host.now = 10200;
+  TEST_ASSERT_TRUE(q.send("+24\n").size() > 0);
+  q.h.replyHeld();
+  q.host.now = 12000;
+  q.h.resumed(1800, status.size());
+  TEST_ASSERT_EQUAL_UINT(24, q.send(status).size());
 }
 
 // StallWatch: > kStallMs since the end of the previous poll is a stall, and
@@ -3283,6 +3350,7 @@ int main(int, char**) {
   RUN_TEST(test_stall_add_to_empty_list_resent);
   RUN_TEST(test_boot_backlog_deduped);
   RUN_TEST(test_held_status_copies_deduped);
+  RUN_TEST(test_brief_hold_carries_nothing_over);
   RUN_TEST(test_stall_watch);
   RUN_TEST(test_held_reply_is_one_stall);
   RUN_TEST(test_reset_window);

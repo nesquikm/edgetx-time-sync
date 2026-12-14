@@ -1738,8 +1738,9 @@ void linkSendReady(size_t n, bool waitedForPin) {
 }
 
 // From linkPoll(): held output goes out once the pin is ready. True while it
-// is still held.
-bool flushHeldOutput() {
+// is still held. *sent: it went out at this call.
+bool flushHeldOutput(bool* sent) {
+  *sent = false;
   if (!g_heldOut.held()) return false;
   const uint32_t now = millis();
   if (g_autoPin.linkReady()) {
@@ -1747,12 +1748,14 @@ bool flushHeldOutput() {
     const uint32_t ms = g_heldOut.heldMs(now);
     g_heldOut.clear();
     linkSendReady(n, true);
+    *sent = true;
     LOG("[link] the held reply went out %lu ms after the request (the pin hand-over came late)\n",
         static_cast<unsigned long>(ms + tsync::link::kLinkPinWaitMs));
     return false;
   }
   if (g_heldOut.stale(now)) {
     g_heldOut.clear();
+    g_link->replyDropped();  // the request's queued copies may answer it now
     LOG("[link] GPIO%d still not handed over after %u s: held reply dropped\n", TSYNC_LINK_TX_PIN,
         static_cast<unsigned>(tsync::link::kLinkHeldMaxMs / 1000));
     return false;
@@ -1814,10 +1817,16 @@ void linkPoll() {
   // reply's piece stamp went seconds into the future: a re-send of a held
   // ADD missed the cache, the rest of a held paced reply was dropped
   // (test_lua_link test_held_reply_is_one_stall).
-  if (flushHeldOutput()) return;
+  bool heldSent = false;
+  if (flushHeldOutput(&heldSent)) return;
+#else
+  const bool heldSent = false;
 #endif
+  // What arrived during a hold is a backlog even if the hold was too short
+  // to be a stall: resumed() (gap 0) tells the handler, so a held reply's
+  // request never carries over to a later backlog (Handler::replyHeld()).
   const uint32_t gap = g_linkStall.begin(millis());
-  if (gap > 0) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
+  if (gap > 0 || heldSent) g_link->resumed(gap, static_cast<size_t>(LinkSerial.available()));
   // After UAPPLY's OK nothing more is read: loop() restarts next.
   for (int budget = 512; budget > 0 && !g_restartAfterReply && LinkSerial.available() > 0; --budget) {
     const size_t n = g_link->feed(static_cast<uint8_t>(LinkSerial.read()));
