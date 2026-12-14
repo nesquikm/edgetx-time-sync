@@ -59,6 +59,10 @@ jobs:
         run: |
           tools/check_dns_override.sh xiao_esp32c3 supermini_esp32c3 \
                                       xiao_esp32c3_crsf supermini_esp32c3_crsf
+      - name: WiFiManager's strings are the pinned version's, status line blanked
+        run: |
+          python3 tools/check_wm_strings.py --firmware xiao_esp32c3 supermini_esp32c3 \
+                                                       xiao_esp32c3_crsf supermini_esp32c3_crsf
       # merged-<env>.bin: the first install over USB (0x0); update-<env>.bin: an update over
       # USB that keeps the settings (0xe000); firmware-<env>.bin: the app image for an update
       # over the Lua link (docs/lua-link.md §7).

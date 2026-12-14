@@ -5,13 +5,15 @@ What changed between releases. Every release's files and how to install them are
 
 ## 0.2.2
 
-Changes since v0.2.1: one fix in the setup portal, found on an iPad. The radio scripts are unchanged.
+Changes since v0.2.1: two fixes in the setup portal, found on an iPad. The radio scripts are unchanged.
 
 ### Firmware
 
 - Every setup-portal page you reach from the menu, except *Exit*, has a **Back** button to the menu: *Saved
   networks* (both with and without a setup password), *Configure WiFi* and the *Trying to join* page had none. The
   sign-in window that iPhones and iPads open for the portal has no browser Back button, so they were dead ends there.
+- The setup portal's menu and *Configure WiFi* pages no longer end in a misleading **No AP set** (a WiFiManager status
+  line about a network this firmware never keeps in the Wi-Fi driver).
 
 ### Documentation
 

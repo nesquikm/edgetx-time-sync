@@ -1998,6 +1998,16 @@ bool portalGuardHolds() {
   return true;
 }
 
+// WiFiManager must use our copy of its strings (the status line blanked), and
+// that copy must come from the audited version: re-copy it when the version
+// changes (include/tsync_wm_strings_en.h).
+#ifndef TSYNC_WM_STRINGS_FROM
+#error "WiFiManager uses its own strings: WM_STRINGS_FILE must name tsync_wm_strings_en.h (platformio.ini)"
+#else
+static_assert(tsync::sameText(TSYNC_WM_STRINGS_FROM, tsync::kAuditedWifiManagerVersion),
+              "include/tsync_wm_strings_en.h is not copied from the audited WiFiManager version");
+#endif
+
 // Our own routes never reopen a blocked one.
 static_assert(!tsync::isBlockedPortalRoute(tsync::kRouteNetworks) && !tsync::isBlockedPortalRoute(tsync::kRouteSave),
               "an own portal route is on the blocked list");

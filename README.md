@@ -264,13 +264,14 @@ tools/            check_nmea.py bench checker, send_nmea.py fake GPS, lua_link.p
                   updates the firmware, runs the sync test), merge_bin.sh (merged, update + app images),
                   package_release.sh (the release set), fw_version.py (git commit into the version),
                   lua_bench.py (the radio's real Lua tool and update against an ESP32 or the emulator),
-                  check_dns_override.sh, check_cxx11.sh
+                  check_dns_override.sh, check_cxx11.sh, check_wm_strings.py
 .github/          CI (ci.yml), tagged pre-releases (release.yml, release-notes.md), Dependabot
                   (dependabot.yml: the workflows' pinned actions)
 docs/             the pages above, and the wiring drawings (wiring-*.svg)
 ```
 
-How the build makes sure WiFiManager uses `lib/DNSServer`: [firmware.md](docs/firmware.md#checking-the-dns-override).
+How the build makes sure WiFiManager uses `lib/DNSServer`: [firmware.md](docs/firmware.md#checking-the-dns-override);
+and its own strings with the status line blanked: [firmware.md](docs/firmware.md#wifimanagers-strings).
 
 ## Credits and references
 

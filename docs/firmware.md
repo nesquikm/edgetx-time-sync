@@ -142,3 +142,15 @@ plain `pio run -v` fails at the image step with this platform version). Three ch
 WiFiManager wasn't compiled against `lib/DNSServer/src/DNSServer.h`, or if the firmware contains any `DNSServer::`
 function that `lib/DNSServer` doesn't declare (it reads `.pio/build`, or `$PLATFORMIO_BUILD_DIR` if set); and CI runs that script for all four environments. The parser itself is
 `lib/tsync_core/src/captive_dns.*`, unit-tested and fuzzed under AddressSanitizer/UBSan in `test/test_dns`.
+
+## WiFiManager's strings
+
+WiFiManager ends the portal pages it draws itself (the menu, *Configure WiFi*) with a status line about the network
+the Wi-Fi driver holds. This firmware keeps its own network list and the driver holds none, so the line always
+read *No AP set*. `platformio.ini` sets WiFiManager's `WM_STRINGS_FILE` to `include/tsync_wm_strings_en.h`: a copy
+of the pinned version's `wm_strings_en.h` with that line's three variants (`HTTP_STATUS_ON`, `HTTP_STATUS_OFF`,
+`HTTP_STATUS_NONE`) empty; its header says why. When the WiFiManager pin changes, the copy must be made again:
+`src/main.cpp` fails to compile if WiFiManager doesn't use the copy or the copy names a version other than the
+audited one, and after a build `tools/check_wm_strings.py --firmware <env>...` fails if the copy differs from any
+WiFiManager in `.pio/libdeps` in any other line, isn't from the pinned version, or if a built image still contains
+a status line or lacks WiFiManager's menu. CI runs it for all four environments.
