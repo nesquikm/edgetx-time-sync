@@ -190,7 +190,7 @@ The firmware keeps the power demand low on purpose:
 - **Wi-Fi is switched off** as soon as NTP has answered, normally a few seconds after power-up. After that the ESP32
   only runs a UART. The chip draws 23–28 mA at 160 MHz with Wi-Fi clock-gated (✅ ESP32-C3 datasheet v2.5, Table 5-8,
   modem-sleep); it can be higher during flash access (footnote 3 of the same table quotes 10 mA for SPI 2-line
-  flash); allow about 25–45 mA for the whole board (🟡).
+  flash); allow about 25–45 mA for the whole board (🟡). Measured: 19.8 mA for a whole XIAO, see below.
 - If the first attempt fails (no join within 30 s, or no NTP answer within 30 s), it makes a second attempt 30 s
   after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
@@ -198,6 +198,22 @@ The firmware keeps the power demand low on purpose:
   (3 s + 150 s, plus up to ~10 s for a blocking scan to return: 6.8–7.8 s measured on the bench, 2026-12-13; the
   Arduino core waits 10 s at most). The setup portal, which only opens on request, is
   separate.
+
+**Measured current** (✅ XIAO ESP32-C3, firmware 0.2.2, at its 5 V input through a POWER-Z KM003C USB meter at 1000
+samples/s, 2026-12-14; powered over USB with the data lines connected to a computer, which the radio doesn't do; the
+meter averages over 1 ms, so the shortest Wi-Fi transmit spikes are higher than the maxima shown):
+
+| State | Mean | Max (1 ms) | How long |
+|---|---|---|---|
+| Idle: Wi-Fi off, NMEA every 100 ms | **19.8 mA** (0.10 W) | 23 mA | all the time after the sync |
+| A sync (scan, join, NTP), 3 runs | ≈ 0.17 mAh above idle per sync | 176–187 mA | Wi-Fi on for 9–11 s |
+| Power-up or restart, then the sync, 2 runs | ≈ 0.17 mAh above idle | **215–218 mA** | ~10 s |
+| Lua link busy (81 `STATUS` requests in 25 s) | 19.8 mA | 30 mA | as long as the tool runs |
+| Setup portal open (access point on) | **88 mA** | 189 mA | only while someone sets it up (10 min at most) |
+
+So the ESP32 costs about **0.1 W** for as long as the radio is on: one sync per power-up (the default
+`TSYNC_RESYNC_HOURS 0`) adds a fraction of a milliamp-hour. Plan the supply for peaks of about **250 mA** (a margin over
+the 218 mA seen), and 335 mA if you raise the transmit power cap.
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
 supply turns out to be weak (symptom: the ESP32 resets in a loop, with "brownout" in the USB log).
