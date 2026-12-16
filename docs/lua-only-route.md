@@ -27,7 +27,7 @@ The path in EdgeTX 2.12.6 (✅ source, `radio/src/`):
   `UNIT_DATETIME` is below it (`dataconstants.h:339`);
 - a `UNIT_DATETIME` value calls `rtcAdjust()` when the radio has a real-time clock and *Adjust RTC* is on
   (`telemetry/telemetry_sensors.cpp:139-158`);
-- `rtcAdjust()` corrects the clock (`rtc.cpp:450-494`).
+- `rtcAdjust()` corrects the clock (`rtc.cpp:450-495`).
 
 No receiver and no telemetry link are needed: nothing in that path checks for one.
 
@@ -74,8 +74,10 @@ the script does ([radio-tools.md](radio-tools.md)).
 
 ## When the clock gets corrected
 
-EdgeTX's `rtcAdjust()` decides, not the script (`rtc.cpp:450-494` ✅):
-- **Only when the clock is more than 20 s off.** A drift of 20 s or less is never corrected. After a correction the
+EdgeTX's `rtcAdjust()` decides, not the script (`rtc.cpp:450-495` ✅; the same in 3.0.0-rc1 and main at `29673f6`,
+checked 2026-12-16):
+- **Only when the clock is more than 20 s off** (`diff > 20`, whole seconds, either way). 21 s is the smallest
+  offset it fixes; a drift of 20 s or less is never corrected. After a correction the
   error is the link's delay plus up to a second of truncation.
 - **At most once a minute.** Each evaluated push uses up the 60 s window, even one that changes nothing.
 - **Never in the first 60 s after the radio powers on.** The window starts closed at boot.

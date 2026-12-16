@@ -2,6 +2,10 @@
 > and datasheets, unit-tested, built by CI, bench-tested on an ESP32-C3; please report results. Read the [hardware warnings]({{REPO_URL}}/blob/{{TAG}}/docs/electrical.md#measure-before-you-plug-in)
 > and [installing it in the radio]({{REPO_URL}}/blob/{{TAG}}/docs/install.md) before you open the radio. Which radios
 > and routes: [radios.md]({{REPO_URL}}/blob/{{TAG}}/docs/radios.md).
+>
+> **What to expect:** EdgeTX corrects its clock only when it is **more than 20 s off** (21 s is the smallest offset
+> it fixes), never in the first minute after power-on, then at most once a minute, and only with *Adjust RTC* ON.
+> The clock ends up right to within 20 s, not to the second: [what to expect]({{REPO_URL}}/blob/{{TAG}}/README.md#what-to-expect).
 
 TimeSync **{{VERSION}}**: CI build of commit `{{COMMIT}}` (the tag `{{TAG}}`). The TimeSync tool and the USB log
 show this firmware as **`{{VERSION}}+{{COMMIT}}`**.

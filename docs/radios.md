@@ -45,8 +45,10 @@ Some facts hold for every radio:
 - **Release builds have Bluetooth off**, except where the target forces it on: X10/X10S, X10 Express and X12S
   (`targets/horus/CMakeLists.txt:55,145,153` ✅). `tools/build-common.sh` never passes `BLUETOOTH` ✅. A Bluetooth
   build takes an AUX port away on most radios (noted per radio below).
-- **The clock is corrected only when it is more than 20 s off, at most once a minute, never in the first 60 s after
-  power-on** (`rtc.cpp:450-494` ✅). That holds for all three routes.
+- **The clock is corrected only when it is more than 20 s off (21 s is the smallest offset fixed), at most once a
+  minute, never in the first 60 s after power-on** (`rtc.cpp:450-495` ✅; unchanged in 3.0.0-rc1 and main at
+  `29673f6`, `rtc.cpp:446-491` ✅ 2026-12-16). That holds for all three routes. See
+  [what to expect](../README.md#what-to-expect).
 - **Without a backup cell the clock is lost at every power-off.** EdgeTX reads the cell as *RTC Batt* in the
   hardware screen (`gui/colorlcd/radio/radio_hardware.cpp:140`, `gui/common/stdlcd/radio_hardware.cpp:489-491` ✅).
   Then this project sets the clock again a minute or two after each power-on.
@@ -106,7 +108,7 @@ does not cover that.
 
 The **LUA-only** route is proven in EdgeTX 2.12.6's own test build for the X10 and the Boxer (simulated, not on
 hardware; `test/edgetx/run.sh`). Its code path is the same on every target (`lua/api_general.cpp:2071-2109` →
-`telemetry/telemetry_sensors.cpp:139-158` → `rtc.cpp:458-492` ✅). So "✅ fw" means: the firmware can do it, and
+`telemetry/telemetry_sensors.cpp:139-158` → `rtc.cpp:458-495` ✅). So "✅ fw" means: the firmware can do it, and
 what is left is the wiring.
 
 On radios that have both, prefer the **GPS port route**: it needs no per-model setup. With one 4-wire cable the same

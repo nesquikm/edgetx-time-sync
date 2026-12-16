@@ -9,6 +9,12 @@ offers: [radios.md](radios.md). Why the wiring is what it is: [electrical.md](el
 > **Safety.** Take the **battery out** before opening the radio, and keep it out while soldering. Work on an ESD mat
 > or touch grounded metal first. LiPo/Li-ion packs can burn: never let a loose wire touch battery leads.
 
+> **What to expect, on every route:** EdgeTX corrects its clock only when it is **more than 20 s off** (21 s is the
+> smallest offset it fixes), never in the first minute after power-on, and then at most once a minute. *Adjust RTC*
+> must be ON (off by default). So the clock ends up right to within 20 s, about 1–2 minutes after power-on on the
+> GPS port route, and a clock 20 s off or less is left as it is. The same in EdgeTX 2.12.6, 3.0.0-rc1 and `main`.
+> Details: [what to expect](../README.md#what-to-expect).
+
 ## 1. Choose the route and the port
 
 Look up your radio in [radios.md](radios.md):
@@ -37,8 +43,10 @@ much there is to set up and keep working.
 the CRSF route's GPS-time frame reaches the same sensor code. It takes whole seconds, checks at most once a minute and corrects only when the
 clock is more than 20 s off. Each correction goes through `rtcSetTime()`, which is what 3.0's drift learning
 ([PR #7763](https://github.com/EdgeTX/edgetx/pull/7763)) learns from, under the same rules for every route: at least a
-day since the last reference, and under 200 ppm (see [Why](../README.md#why)). ✅ read in EdgeTX `main` at commit
-`aeed03f` (`rtc.cpp`, `gps_nmea.cpp`, `telemetry_sensors.cpp`), checked 2026-12-13; untested on a radio.
+day since the last reference, and under 200 ppm (see [Why](../README.md#why)). ✅ read in EdgeTX v2.12.6 and `main`
+at commit `29673f6` (`rtc.cpp`, `gps_nmea.cpp`, `telemetry_sensors.cpp`, `telemetry/crossfire.cpp`), checked
+2026-12-16: `rtcAdjust()` and the code that reaches it from each route (the NMEA parser, the *Date* sensor, CRSF's
+GPS-time frame) are the same in both, and 3.0.0-rc1 and the `3.0` branch match `main`. Drift learning is untested on a radio.
 
 The radio never shows a fake position on the GPS route: the ESP32's GGA sentence always says *no fix*, and only
 RMC's status `A` (the time is valid) lets `rtcAdjust()` run.
@@ -135,7 +143,8 @@ radio setup page (`gui/128x64/radio_setup.cpp:689-705`, `gui/212x64/radio_setup.
 - **Adjust RTC: ON**. It is off by default (`edgetx.cpp:330` @v2.12.6 ✅).
 
 **GPS port route:** **SYS → Hardware**, *Serial port* section: the port = **`GPS`**, and its **Port power ON** if it
-has that toggle. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s).
+has that toggle. Power-cycle the radio. After about 1–2 minutes the clock is right (within 20 s). To see it work,
+set the clock a minute or more wrong first: EdgeTX leaves 20 s or less alone.
 
 **LUA-only route:** the port = **`LUA`**, then follow [lua-only-route.md](lua-only-route.md).
 

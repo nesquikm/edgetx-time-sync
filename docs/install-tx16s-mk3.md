@@ -160,13 +160,18 @@ the radio's: the ESP32's TX goes to the header's RX.
 2. **SYS → Radio Settings → GPS** sub-page (the GPS sub-page's header reads *Radio Setup / GPS*):
    - **Time zone**: your offset from UTC. EdgeTX has no automatic daylight-saving switching, so change it yourself
      twice a year if your region uses DST.
-   - **Adjust RTC: ON**.
+   - **Adjust RTC: ON**. It is off by default.
 3. Copy the radio's scripts to the SD card ([radio tools](radio-tools.md#install-the-scripts)).
 4. For the tool: AUX1 = **`LUA`**, then *SYS → Apps → TimeSync*. Back to **`GPS`** when you are done. Only one port
    can be in GPS mode, and only one in LUA mode.
 
 To test: set the radio clock deliberately 1 minute wrong, reboot the radio, and wait 2 minutes. Or use the tool's
 **Test**.
+
+What to expect: EdgeTX corrects the clock only when it is **more than 20 s off** (21 s is the smallest offset it
+fixes), never in the first minute after power-on, and then at most once a minute. So the clock ends up right to
+within 20 s, and a clock set only a few seconds wrong is left as it is: that is EdgeTX, not a fault
+([what to expect](../README.md#what-to-expect)).
 
 ## Alternative: two connectors
 

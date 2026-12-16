@@ -47,7 +47,7 @@
 --    io.open/read/close: top-level timezone/timezoneMinutes (offset = h*3600 + m*15*60,
 --    strhelpers.cpp:1335), adjustRTC, and the serialPort block (yaml_datastructs_tx16smk3.cpp:367,
 --    391, 392, 437; yaml_datastructs_funcs.cpp:2571-2626). EdgeTX corrects its clock from the GPS
---    at most once a minute and only beyond 20 s (rtc.cpp:450-491): the Test watches for that.
+--    at most once a minute and only beyond 20 s (rtc.cpp:450-495): the Test watches for that.
 --    getTxGPS() is not used: this firmware's GGA always says fix 0, and EdgeTX takes fix and
 --    satellites from GGA only (gps_nmea.cpp:255-257), so it reads the same with or without a GPS.
 --    It only tells whether the radio has GPS mode at all: it returns nil without INTERNAL_GPS

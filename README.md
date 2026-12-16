@@ -16,6 +16,36 @@ and poses as a CRSF module. EdgeTX then corrects its own clock, exactly as it wo
 *A XIAO ESP32-C3 on a 4-wire pigtail, plugged into the UART5 header of an open TX16S MK3: the first test inside a
 radio, 2026-12-14. How to build it: [installing it in a TX16S MK3](docs/install-tx16s-mk3.md).*
 
+## What to expect
+
+EdgeTX decides when its clock gets corrected, not this device. The rules below are the same on every route and in
+every EdgeTX version from 2.12.6 on:
+
+- **Right to within 20 s, not to the second.** EdgeTX corrects the clock only when it is **more than 20 s off**,
+  counted in whole seconds, too fast or too slow. **21 s is the smallest offset it fixes.** A clock that is 20 s off
+  or less is left alone, however long you wait. Once corrected, it is right to within about 1 s; it is corrected
+  again only after it drifts more than 20 s.
+- **Nothing in the first minute after power-on, then at most once a minute.** Expect the right time **1–2 minutes
+  after power-on** on the GPS port route, a few minutes on the LUA-only route
+  ([why](docs/lua-only-route.md#when-the-clock-gets-corrected)), and about 2 minutes with the clock-sync model
+  selected on the CRSF bay route.
+- **Adjust RTC must be ON**, and it is off by default. EdgeTX adds your *Time zone* setting to the UTC it receives.
+  It does no daylight saving: change the time zone yourself.
+- **Not at 00:00 or 23:59 UTC.** EdgeTX skips those two minutes.
+- **No message, no sound.** EdgeTX does not tell you when it corrects the clock. On the AUX-port routes the radio
+  tool's *Test* (*Test clock* on monochrome radios) shows the difference ([radio-tools.md](docs/radio-tools.md)).
+  The CRSF bay route has no radio tool: check the clock by hand.
+- **To test it,** set the radio clock a minute or more wrong, then power-cycle and wait 2–3 minutes on the GPS port
+  route, a few minutes on the LUA-only route; on the CRSF bay route, select the clock-sync model for about 2
+  minutes. Setting it a few seconds wrong tests nothing: EdgeTX leaves it alone.
+
+All of this is EdgeTX's `rtcAdjust()`: `RTC_ADJUST_TRESHOLD` 20 s (the comparison is `diff > 20`) and
+`RTC_ADJUST_PERIOD` 60 s. It is the same code in [v2.12.6](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/rtc.cpp#L450-L495)
+(also the `2.12` branch and the 2.12.7 backport branch), v3.0.0-rc1, the `3.0` branch and
+[`main`](https://github.com/EdgeTX/edgetx/blob/29673f6cd09825fce5222fd304079a5e7b3bbd7f/radio/src/rtc.cpp#L446-L491)
+at `29673f6` (✅ read 2026-12-16). EdgeTX 3.0's drift learning ([below](#why)) changes how well the clock keeps
+time between corrections, not these rules.
+
 ## Why
 
 Radio real-time clocks drift. One TX16S MK3 owner measured **+289 ppm ≈ +25 s per day** with the radio powered off
@@ -106,7 +136,8 @@ NMEA on one, the Lua link on the other.
 7. **Radio settings**: *Adjust RTC* **ON** and your *Time zone* (SYS → Radio Settings → GPS on colour radios, the
    GPS section of the radio setup page on monochrome ones), and the port's mode (SYS → Hardware). The LUA-only route also needs its script and a sensor per model.
 8. **Test**: set the radio clock 1 minute wrong, reboot the radio, and wait 2–3 minutes. Or use the radio tool's
-   *Test*.
+   *Test*. EdgeTX leaves a clock that is 20 s off or less alone, so a few seconds wrong tests nothing
+   ([what to expect](#what-to-expect)).
 
 ![One connector to an AUX port](docs/wiring-one-connector.svg)
 
@@ -157,7 +188,7 @@ All at tag v2.12.6:
 | NMEA has a **2-digit year**; EdgeTX adds 2000 | An ESP32 that hasn't synced reads 1970, which would become **2070**. We send status `V` until NTP has synced and the year is 2024–2099 | `gps_nmea.cpp`, `rtc.cpp` |
 | A Lua script can feed a *Date* sensor with `setTelemetryValue(..., UNIT_DATETIME)`, and that sensor calls `rtcAdjust()` too | The LUA-only route, on stock firmware | [`api_general.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/lua/api_general.cpp) lines 2071–2109, [`telemetry_sensors.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/telemetry/telemetry_sensors.cpp) lines 139–158 |
 | Monochrome radios read an AUX port through a **32-byte** buffer, colour radios 512 | Short replies for monochrome radios ([lua-link.md](docs/lua-link.md)) | [`aux_ports.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/boards/generic_stm32/aux_ports.cpp) lines 32–37 |
-| `rtcAdjust()` does nothing in the **first ~60 s** after the radio boots, then checks at most **once per 60 s**, and only corrects errors **> 20 s** | The clock is right (to within 20 s) about 1–2 minutes after power-on | [`rtc.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/rtc.cpp) `rtcAdjust` |
+| `rtcAdjust()` does nothing in the **first ~60 s** after the radio boots, then checks at most **once per 60 s** (every check uses up the minute, even one that changes nothing), and only corrects errors **> 20 s** (whole seconds, either way). Unchanged in 3.0.0-rc1 and `main` | The clock is right (to within 20 s) about 1–2 minutes after power-on ([what to expect](#what-to-expect)) | [`rtc.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/rtc.cpp#L450-L495) lines 450–495 |
 | It skips the minutes **00:00 and 23:59** (UTC) but still uses up its 60 s window | We send `V` during those two minutes | `rtc.cpp` |
 | *Adjust RTC* is **off by default** | Every install has to switch it on once | [`edgetx.cpp`](https://github.com/EdgeTX/edgetx/blob/v2.12.6/radio/src/edgetx.cpp) line 330 |
 | The checksum must be **uppercase** hex | Uppercase it is | `gps_nmea.cpp` |
@@ -165,8 +196,8 @@ All at tag v2.12.6:
 
 ## Limitations
 
-- After a sync the radio clock can still be **up to 20 s off**: EdgeTX only corrects errors over 20 s. For
-  second-exact time, use the CLI `set rtc` over USB.
+- After a sync the radio clock can still be **up to 20 s off**: EdgeTX only corrects errors over 20 s (21 s and up;
+  [what to expect](#what-to-expect)). For second-exact time, use the CLI `set rtc` over USB.
 - **Nothing happens in the first ~60 s** after the radio boots. After that the radio checks once a minute. The
   LUA-only route can take a few minutes after power-on ([why](docs/lua-only-route.md#when-the-clock-gets-corrected)).
 - No Wi-Fi known at the field and no phone hotspot means no sync.

@@ -257,7 +257,9 @@ same way.
 4. From now on, **on the ground only**: select this model for about 2 minutes whenever you want the clock fixed.
    If the *Date* sensor stops updating, select the model again (or restart the radio): see the cut-off reply case
    under [Limits](#limits-that-make-this-the-second-choice). Remember that `rtcAdjust`
-   does nothing in the first ~60 s after the radio boots.
+   does nothing in the first ~60 s after the radio boots, checks at most once a minute after that, and corrects
+   the clock only when it is **more than 20 s off** (21 s is the smallest offset it fixes): a clock 20 s off or
+   less stays as it is ([what to expect](../README.md#what-to-expect)).
 
 ## Build
 
