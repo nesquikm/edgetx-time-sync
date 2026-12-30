@@ -21,7 +21,7 @@ record kind it doesn't know:
 | Side | Code | Tests |
 |---|---|---|
 | ESP32 | `lib/tsync_core/src/lua_link.*` (framing), `link_handler.*` (commands), `link_pin.h` (auto mode, §1.1), glue in `src/main.cpp` | `test/test_lua_link`, `test/test_link_pin` (native) |
-| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua`, a launcher: the colour tool `color.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) or the monochrome tool `mono.lua` (+ `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`); the LUA-only route's background clock `radio/SCRIPTS/FUNCTIONS/tsync.lua` (`TIME` only); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 ([bench-test.md (d)](bench-test.md)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API); `tsync.lua` also inside EdgeTX 2.12.6's own test build (`test/edgetx/run.sh`, §6.3); on the bench against a real ESP32 (or `test/hw/esp32_emu.cpp`): `update.lua` + `link.lua` from a host Lua (`tools/lua_bench.py`) and from EdgeTX's own (`test/edgetx/bridge.sh`), `tsync.lua` too ([bench-test.md (f)](bench-test.md)) |
+| Radio | `radio/SCRIPTS/TOOLS/TimeSync/main.lua`, a launcher: the colour tool `color.lua` (+ `link.lua`, `selftest.lua`, `update.lua`) or the monochrome tool `mono.lua` (+ `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`, `monolate.lua`, `monohelp.lua`); the LUA-only route's background clock `radio/SCRIPTS/FUNCTIONS/tsync.lua` (`TIME` only); on the bench also in EdgeTX Companion's simulator, with its LUA port mapped to a USB-UART adapter wired to a real ESP32 ([bench-test.md (d)](bench-test.md)) | `test/lua/run.sh` (host Lua 5.3, mocked EdgeTX API); `tsync.lua` also inside EdgeTX 2.12.6's own test build (`test/edgetx/run.sh`, §6.3); on the bench against a real ESP32 (or `test/hw/esp32_emu.cpp`): `update.lua` + `link.lua` from a host Lua (`tools/lua_bench.py`) and from EdgeTX's own (`test/edgetx/bridge.sh`), `tsync.lua` too ([bench-test.md (f)](bench-test.md)) |
 | Host | `tools/lua_link.py` (any serial port: USB-UART adapter, Flipper Zero), a client like the radio's tool: it needs a real ESP32 | `tools/lua_link.py --self-test`, `test/python/` |
 
 ## 1. Physical layer
@@ -190,14 +190,14 @@ client refuses a reply that breaks this as malformed, as it refuses a word that 
 7. **While the Wi-Fi setup portal runs:** every request gets `ER PORTAL` (nothing done). The ESP32 restarts when the
    portal closes.
    Any request that gets past this step confirms a freshly updated firmware that is still on trial (§7.4).
-8. **Repeats:** a request that **changes** something (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`)
-   with the same id and CRC as the previous executed one, within 5 s of it, is **not executed again**: the ESP32
+8. **Repeats:** a request that **changes** something (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `RETRYSET`,
+   `WIPE`) with the same id and CRC as the previous executed one, within 5 s of it, is **not executed again**: the ESP32
    re-sends the reply it sent then. So a retry after a lost reply never moves a network twice. Every other command
    is naturally repeatable.
 9. **Flash pacing:** a changing request less than 500 ms after the previous one gets `ER WAIT` (nothing done; retry
    after 0.5 s). Writes to flash briefly stop every task on the single-core ESP32-C3; this keeps them apart.
 10. **During a firmware update** (from `UBEGIN` until the session ends, §7): `ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`,
-    `PPWCLR`, `WIPE`, `SYNC`, `SCAN` and `PORTAL` get `ER BUSY` (nothing done). The update commands themselves are
+    `PPWCLR`, `RETRYSET`, `WIPE`, `SYNC`, `SCAN` and `PORTAL` get `ER BUSY` (nothing done). The update commands themselves are
     not "changing" commands in the sense of steps 8 and 9: no replay cache, no flash pacing (§7 makes each of them
     safe to repeat).
 11. Otherwise the command runs (§4, §7).
@@ -240,7 +240,7 @@ are longer. So a client may ask the ESP32 to hand replies out in pieces:
 5. `+` lines are **exempt from the rate limit** (a 200-byte reply needs 8 more pieces at w = 24) and never count
    as requests (§1.1).
 6. **Exempt from pacing:** every reply of **at most 30 bytes** (LF included) goes out whole, whatever the window:
-   it fits a 31-byte ring. That covers the replies to `TIME` and `RXWIN` (always ≤ 30 bytes, `OK` or `ER`), and
+   it fits a 31-byte ring. That covers the replies to `TIME`, `RXWIN`, `RETRY` and `RETRYSET` (always ≤ 30 bytes, `OK` or `ER`), and
    also the short replies of commands that start something or change the list (`SYNC`'s `OK STARTED`, `ADD`'s
    `OK ADDED 0`, ...) and most `ER` replies, damaged lines'
    included. Only longer replies follow the window. A client must take a whole reply after one request (this was
@@ -262,7 +262,7 @@ timeouts (§6.2; since 0.2.0).
 | `RATE`, `WAIT` | Too many requests / too soon after a flash write | after 1 s / 0.5 s |
 | `BUSY` | Wi-Fi is busy (a sync attempt or a scan runs) | later |
 | `PORTAL` | The setup portal is open | after the ESP32 restarts |
-| `RANGE` | Index past the end of the list | no |
+| `RANGE` | Index past the end of the list; for `RETRYSET`, the interval or the hard cap outside its limits | no |
 | `NOSCAN` / `SCAN` | No scan made yet / the scan failed | `SCAN` again |
 | `NONETS` | No network known: nothing to sync with | no |
 | `SSID` / `PASS` | SSID not 1–31 bytes / password not empty, 8–63 bytes or 64 hex digits | no |
@@ -272,7 +272,7 @@ timeouts (§6.2; since 0.2.0).
 | `PPWLEN` / `PPWCHARS` | Portal password not 8–63 characters / not printable ASCII | no |
 | `FIXED` | The portal password is compiled in (`TSYNC_PORTAL_PASSWORD`): can't be changed here | no |
 | `STORE` | Flash write failed: nothing changed | maybe |
-| `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`); also any list change while the stored list has an unknown (newer) format, until the portal's *Forget all* or `WIPE` | no |
+| `UNAVAIL` | Saved settings unreadable at boot: nothing can be changed (recovery: `WIPE`); also any list change while the stored list has an unknown (newer) format, until the portal's *Forget all* or `WIPE` (`RETRYSET` still works then). If only the late retry's settings are unreadable, only `RETRYSET` gets it | no |
 | `NOPORTAL` | The setup portal can't run (stored portal password unusable, or a firmware self-check failed) | no |
 | `INTERNAL` | A reply didn't fit (a bug) | no |
 | `NOOTA`, `SIZE`, `NOSESS`, `GAP`, `IMAGE`, `FLASH`, `HASH`, `VERIFY`, `STATE` | Firmware update errors (§7.3) | see there |
@@ -303,7 +303,7 @@ effect at the next attempt (`STATUS` `pend` = 1 until then).
 | `synced` | `1` once NTP has set the ESP32's clock since power-up |
 | `utc` | the ESP32's UTC time, Unix seconds; `0` until synced |
 | `last` | when the last NTP sync happened, Unix seconds; `0` if never |
-| `state` | the sync schedule: `IDLE` (an attempt is due), `CONNECT` (scan/join), `NTP` (waiting for NTP), `DONE`, `GAVEUP`, `NONETS` (no network known) |
+| `state` | the sync schedule: `IDLE` (an attempt is due), `CONNECT` (scan/join), `NTP` (waiting for NTP), `DONE`, `GAVEUP` (also while a late retry is scheduled, see `RETRY`), `NONETS` (no network known) |
 | `wifi` | `OFF`, `SYNC` (on for a sync attempt) or `SCAN` (on for a `SCAN`) |
 | `ppw` | portal password: `COMPILED`, `SET`, `OPEN` (none: the next portal is an **open** first setup), `LOCKED` (unreadable, or set once and since lost: the portal refuses to open) |
 | `src` | the network of the last successful sync or the current join: `S` (secrets.h), `P` (portal list) or `-` |
@@ -328,14 +328,14 @@ it gets `ER PORTAL` like everything else).
 | Field | Meaning |
 |---|---|
 | `utc` | the ESP32's UTC time, Unix seconds, **read from its clock as the reply goes out**, rounded to the nearest second; **`0` when it has none the radio may use**: no NTP sync since power-up, or a year outside 2024–2099 (the range in which the NMEA stream calls its time valid), or past 2038-01-19 (the 32-bit field) |
-| `age` | with `utc` ≠ 0: whole hours since the last NTP sync, **0–9** (9 = nine or more). With `utc` = 0: **`0` = the ESP32 is still trying** (a sync window is open: an attempt runs or is due, `STATUS` `IDLE`, `CONNECT` or `NTP`), **`1` = it gave up for this power-up** (`GAVEUP`, `NONETS`, or `DONE` with a time the radio may not use). Gave up ends with `SYNC` (§4), a change to the network list after `GAVEUP` or `NONETS` that leaves a network on it (`ADD`, `FORGET`, `UP`, `DOWN`; see `ADD`), or a restart (the portal ends in one). Firmware before 0.2.0 (v0.1.0) always sends `0` with `utc` = 0 (as if still trying), so a client that follows this table asks as often as it always did there. |
+| `age` | with `utc` ≠ 0: whole hours since the last NTP sync, **0–9** (9 = nine or more). With `utc` = 0: **`0` = the ESP32 is still trying** (a sync window is open: an attempt runs or is due, `STATUS` `IDLE`, `CONNECT` or `NTP`; or it gave up but a late retry is scheduled, see `RETRY`: `STATUS` then says `GAVEUP`), **`1` = it gave up for this power-up** and nothing is due (`GAVEUP` with the late retry off, `NONETS`, or `DONE` with a time the radio may not use). Gave up ends with `SYNC` (§4), the late retry switched on (`RETRYSET`) after `GAVEUP`, a change to the network list after `GAVEUP` or `NONETS` that leaves a network on it (`ADD`, `FORGET`, `UP`, `DOWN`; see `ADD`), or a restart (the portal ends in one). Firmware before 0.2.0 (v0.1.0) always sends `0` with `utc` = 0 (as if still trying), so a client that follows this table asks as often as it always did there. |
 
 The whole reply is at most **30 bytes** (`TS1 FFFF OK 2147483647 9*XXXX` and its LF), so it fits a monochrome
 radio's 31-byte ring without pacing, and it is never paced (§3.1). `TIME` needs no `RXWIN` first.
 
 **The radio's rule:** push the time into the radio's clock **only when `utc` ≠ 0**. With `utc` = 0 (the ESP32 is
 not synced) the radio leaves its clock alone: never a stale or unsynced time. It asks again in ~20 s while `age`
-is 0 (still trying), and only at its hourly check when `age` is 1 (gave up). A decoder rejects `utc` = 0 with
+is 0 (still trying, or a late retry is scheduled), and only at its hourly check when `age` is 1 (gave up). A decoder rejects `utc` = 0 with
 `age` 2–9 as malformed. Otherwise it treats `utc` as it
 would a GPS time (EdgeTX's `rtcAdjust` keeps the clock unless it is more than 20 s off, so the read's latency of
 up to ~0.1 s does not matter). `age` is for display; the ESP32's clock drifts a few seconds a day, far inside
@@ -438,13 +438,13 @@ that predates it answers `ER UNKNOWN`.
 
 | Field | Value |
 |---|---|
-| `win` | sync windows opened since power-up (power-up, `SYNC`, the periodic re-sync, the first network added, a list change after `GAVEUP`); `0`: none yet |
+| `win` | sync windows opened since power-up (power-up, `SYNC`, the periodic re-sync, the first network added, a list change after `GAVEUP`, each late retry); `0`: none yet |
 | `res` | the newest window: `-` (none yet), `RUN` (open: an attempt runs or is due), `OK` (NTP set the clock in it), `FAIL` (it ended without a sync; also when the schedule parked because the last network was forgotten) |
-| `att`, `max` | attempts started in the newest window, and the most a window makes (`TSYNC_MAX_ATTEMPTS`). A window that synced keeps the attempt that did it |
+| `att`, `max` | attempts started in the newest window, and the most that window makes: `TSYNC_MAX_ATTEMPTS`, or `1` for a late retry (`RETRY`). A window that synced keeps the attempt that did it |
 | `cand`, `ncand` | the network being joined (or last joined) in the current attempt, counted from 1, and how many known networks its scan heard (at or above `TSYNC_WIFI_MIN_RSSI`); both `0` before the scan's result and when it heard none |
 | `prio` | that network's place in the order the ESP32 tries (1 = top; the `NET` list with duplicates dropped); `0` if none |
 | `rssi`, `ssid` | its signal at the scan (dBm) and SSID (hex); `0` and `-` if none |
-| `fail` | why the newest window's latest failed attempt failed: `-` (none failed yet), `RADIO` (Wi-Fi didn't start, or the transmit power cap couldn't be set or confirmed: nothing was sent), `NONE` (the scan heard none of the known networks), `JOIN` (every network it heard failed to join), `NTP` (joined, but no NTP answer in time), `WINDOW` (the window's time ran out during the attempt) |
+| `fail` | why the newest window's latest failed attempt failed: `-` (none failed yet), `RADIO` (Wi-Fi didn't start, or the transmit power cap couldn't be set or confirmed: nothing was sent), `NONE` (the scan heard none of the known networks), `JOIN` (every network it heard failed to join), `NTP` (joined, but no NTP answer in time), `WINDOW` (the window's time ran out during the attempt; for a late retry that is its hard cap) |
 | `why` | for `JOIN`, how the last failed join ended: `PASS` (the handshake failed: a wrong password, or with `code` 15 or 204 a handshake that timed out, which a weak signal also causes), `NOAP` (the access point was no longer found), `TIMEOUT` (no result within the join timeout), `OTHER`; `-` otherwise |
 | `code` | the Wi-Fi driver's reason for that join's disconnect (ESP-IDF `wifi_err_reason_t`, e.g. `15` = 4-way handshake timeout), `0` if none |
 
@@ -481,10 +481,53 @@ old one (nothing reachable over Wi-Fi can).
 - `PPWCLR` → `OK`; `ER FIXED`, `STORE`, `UNAVAIL`. **After a clear the next portal session is an OPEN first setup**:
   anyone in range who saves a network first also chooses the new password. Set a new one instead when you can.
 
+### `RETRY`, `RETRYSET <on> <min> <cap>`: the late retry
+
+After the power-up window gave up (`GAVEUP`), the ESP32 can try again by itself every `min` minutes until the first
+successful sync: the **late retry**. ⚠️ **A retry can switch Wi-Fi on in flight; a small telemetry loss is possible.**
+It is **off by default**. 🟡 Unit-tested, not yet run on hardware.
+
+- `RETRY` → `OK <on> <min> <cap>`: the settings. Read-only, repeatable, allowed at any time (also during a firmware
+  update). Any field: `ER ARGS`.
+- `RETRYSET <on> <min> <cap>` → `OK <on> <min> <cap>`, the new settings; or `ER ARGS`, `RANGE`, `STORE` (nothing
+  changed), `UNAVAIL`. A changing command (§3 steps 8–10): replay cache, flash pacing, `ER BUSY` during a firmware
+  update, the write timed as in §5. The settings it already has: `OK` without a flash write, and a running interval
+  goes on.
+
+| Field | Value | Compile-time default |
+|---|---|---|
+| `on` | `0` = off, `1` = on; anything else: `ER ARGS` | `0` (`TSYNC_LATE_RETRY`) |
+| `min` | the interval, minutes, `5`–`240`; another number: `ER RANGE`, also with `on` = 0 | `30` (`TSYNC_LATE_RETRY_MIN`) |
+| `cap` | the hard cap of one retry, seconds, `30`–`150`; another number: `ER RANGE`, also with `on` = 0 | `90` (`TSYNC_LATE_RETRY_CAP_S`) |
+
+A wrong number of fields, or a `min` or `cap` that isn't a non-negative integer of §2 (`-30`, `030`), is `ER ARGS`.
+A decoder rejects an `OK` whose fields break this table as malformed. A firmware that predates the late retry answers
+both with `ER UNKNOWN`: a client then says that the ESP32's firmware needs an update.
+
+What the schedule does with it:
+- It applies only in the state `GAVEUP` and only while **no sync has succeeded since power-up**. The first success
+  ends it until the next power-up; `NONETS` never retries.
+- The interval counts from the moment the ESP32 gave up, or from a change of these settings made while it is in
+  `GAVEUP` (any change, also of `cap` alone). A failed retry gives up again, and the next interval starts then.
+- A retry is a window of its own with **one** attempt (`DIAG` `max` = 1). Wi-Fi is forced off `cap` seconds after it
+  started, instead of `TSYNC_WIFI_WINDOW_S`; as with that limit, a scan still running then can take up to ~10 s more.
+- `SYNC`, a list change after `GAVEUP` and the power-up window keep their full window and all their attempts. If such
+  a window fails too, the interval starts again from there.
+- Switching it off cancels a scheduled retry. A running one goes on as it started, whatever is changed.
+- One that comes due during a `SCAN` or a firmware update waits for its end, then runs. None runs while the setup
+  portal is open, and the portal ends in a restart (a new power-up window).
+- Between retries `STATUS` says `GAVEUP`, and `TIME` with `utc` = 0 has `age` 0. While a retry starts, the ESP32
+  can't answer (§5), as with any sync attempt.
+
+The settings are kept in flash, with a version and a checksum. Never set: the compile-time defaults. Unreadable,
+damaged, of another version or out of range: **off**; also off after a `WIPE` that failed (`ER STORE`). The setup portal edits the same settings
+([wifi-setup.md](wifi-setup.md#late-retry)).
+
 ### `WIPE ERASE`: forget the portal list and the portal password
 
 The same as holding BOOT for 10 s: the portal list and the portal password are erased (`secrets.h` and a compiled-in
-password stay); the next portal is an open first setup. The literal `ERASE` is required (`ER ARGS` without it).
+password stay), and the late retry goes back to its compile-time defaults (`RETRY`); the next portal is an open first
+setup. The literal `ERASE` is required (`ER ARGS` without it).
 → `OK`; `ER STORE`.
 
 ### `PORTAL OPEN`: open the Wi-Fi setup portal now
@@ -564,7 +607,8 @@ USB port-open reset, a crash or a brownout still wait for it, and the quick-powe
   (`answered (sent at 1333 ms)`, `asked, no answer (2 requests, sent at 0, 2000 ms)`, `no address (DNS failed N
   times)`, bad replies such as `round trip over 1 s`, a kiss-o'-death).
 - **Wi-Fi.** `SCAN` and `SYNC` switch Wi-Fi on outside the power-up window, at the same capped transmit power, only
-  when you ask for it from the radio. Don't run them in flight.
+  when you ask for it from the radio. Don't run them in flight. The late retry (§4 `RETRY`), if you switch it on, does
+  so by itself, possibly in flight; the periodic re-sync (`TSYNC_RESYNC_HOURS`) too. Both are off by default.
 
 ### When the ESP32 can't answer
 
@@ -583,7 +627,7 @@ marked, else from the code:
 
 | When | Silent for | Why |
 |---|---|---|
-| **A sync attempt starts**: right after `SYNC`; after power-up and every restart (after `UAPPLY` only once the confirming request and the radio's follow-up are answered, or 2 s after `setup()` with no request); after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; and again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one | **7.1–7.6 s** measured on the link after `SYNC` (bench, 2026-12-13: 7.09 / 7.57 s; an earlier run that day measured 3.1–4.4 s, when about half the scans were fast); up to **~8.2 s** with the slowest scan seen; at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (bench, 2026-12-13: **6.8–7.8 s** on all 29 sync scans and 3 link scans, in 0.2 s steps; bench, 2026-12-13: 3.0 s on 3 of 7 boots; the Arduino core waits ≤ 10 s for it), then the join's start, which holds `loop()` another **0.32–0.38 s** (bench, 2026-12-13) |
+| **A sync attempt starts**: right after `SYNC`; after power-up and every restart (after `UAPPLY` only once the confirming request and the radio's follow-up are answered, or 2 s after `setup()` with no request); after the first network is added to an empty list (`NONETS`, see `ADD`) or any list change after `GAVEUP`; again for the window's next attempt, `TSYNC_RETRY_INTERVAL_S` (30 s) after a failed one; and at each late retry, if it is on (§4 `RETRY`) | **7.1–7.6 s** measured on the link after `SYNC` (bench, 2026-12-13: 7.09 / 7.57 s; an earlier run that day measured 3.1–4.4 s, when about half the scans were fast); up to **~8.2 s** with the slowest scan seen; at most **~11 s** | the attempt's start runs in one go: Wi-Fi on and the wait for the driver (≤ 1 s), the blocking scan (bench, 2026-12-13: **6.8–7.8 s** on all 29 sync scans and 3 link scans, in 0.2 s steps; bench, 2026-12-13: 3.0 s on 3 of 7 boots; the Arduino core waits ≤ 10 s for it), then the join's start, which holds `loop()` another **0.32–0.38 s** (bench, 2026-12-13) |
 | After a restart | the boot: **~3.4 s** measured to the first reply after a USB port-open reset (3.39 s, twice). After a software restart (`UAPPLY`, the portal's end) the 3 s button window is skipped: **0.59 s** measured from `UAPPLY`'s `OK` to the first reply, for a request that came within ~0.5 s (bench, 2026-12-13); a request after that waited out the boot's sync attempt (above), so the radio tool, whose first `HELLO` went 1 s after the `OK`, had its answer (reboot → `UINFO`) 8.45–8.85 s after it (bench, 2026-12-13). Since 0.2.0 a trial boot holds that attempt until the confirming request is answered (2 s at most) and the radio's follow-up with it (1 s without a request ends it, 3 s at most), and the tool sends its first `HELLO` 0.2 s after the `OK`, then every second: reboot → `UINFO` within ~1.5 s is expected (est.: 1.35 s on the emulator with a 0.3 s boot; not yet measured on the board). A backlog queued during the boot is answered in order, at most **10 requests a second** (§3 step 6, counted when answered): the bench's port-open boot answered 13 queued `TIME`s with 10 `OK` and 3 `ER RATE` | `setup()` runs before `loop()`; at power-up it waits 3 s for the BOOT button |
 | `SCAN`'s own reply | ≤ ~1 s | Wi-Fi start before the scan; the scan itself runs in the background |
 | A join moving to the next candidate | ≤ 0.3 s | it waits for the previous join's disconnect |
@@ -596,12 +640,13 @@ marked, else from the code:
 What a client does:
 - **No reply is "busy", not "gone", for 15 s.** It re-sends as §3 says; after 3 tries it may send the request again
   (a new id) if the command is safe to run twice (`HELLO`, `STATUS`, `DIAG`, `TIME`, `NET`, `SCANR`, `SYNC`, `SCAN`,
-  `UINFO`, `UBEGIN`), and only after **15 s without any reply** in a row does it report that the ESP32 doesn't answer
+  `RETRY`, `UINFO`, `UBEGIN`), and only after **15 s without any reply** in a row does it report that the ESP32 doesn't answer
   (and show the wiring checklist). In particular after `SYNC`, after `ADD` to an empty list, and in the first ~15 s
   after the ESP32 was powered.
 - A changing command whose tries all went unanswered may still have run (late, from the buffer; its own re-sends
   then hit the repeat cache, §3 step 8): read the list again before sending it again. A repeat is harmless anyway:
-  `ADD` says `SAME`, and `FORGET`/`UP`/`DOWN` carry slot and SSID, so a stale one gets `ER NOSUCH`.
+  `ADD` says `SAME`, `RETRYSET` sets the same values, and `FORGET`/`UP`/`DOWN` carry slot and SSID, so a stale one
+  gets `ER NOSUCH`.
 - **Ignore late replies** to earlier ids (§3: a reply whose id isn't the request's is not its answer), and lines
   that don't parse: after a silence, late replies to different lines can arrive back to back, more than a
   monochrome radio's 32-byte ring holds, and its next reply may arrive damaged (a re-send follows). A monochrome
@@ -635,7 +680,8 @@ Screens:
 
 - **Status**: synced or not, the ESP32's UTC time and the last sync, the network and its signal, the NTP server,
   the Wi-Fi state, the portal-password state. Buttons: *Test*, *Sync now*, *Networks*, *Portal password*, *Open
-  portal* (confirmation), *Wipe*, *Update firmware*.
+  portal* (confirmation), *Late retry*, *Wipe*, *Update firmware*. When the schedule gave up without a sync it asks
+  `RETRY` once and says whether a late retry is on, and how often.
 - **Test**: runs a sync now (`SYNC`, then `DIAG` and `STATUS` about once a second) and shows each phase: scanning,
   joining a network (its place in the try order, its signal), waiting for NTP, an attempt that failed and why, then
   *synced* or *failed* with a reason and what to do. It then compares the clocks: the radio's clock is local time,
@@ -694,6 +740,9 @@ Screens:
   computer). While a save is in flight the fields and *Save* are inactive: the keyboard is not modal, and the reply
   rebuilds the page.
 - **Portal password**: set (typed twice) or clear (with a warning: the next portal is open first setup).
+- **Late retry**: reads the settings with `RETRY`; a switch, and the interval and the hard cap picked from lists; *Save*
+  sends `RETRYSET`; nothing changes before that. `ER UNKNOWN`: the firmware has no late retry, update it. A *Save*
+  without a usable reply may have worked, so the page reads the settings again.
 - **Update firmware**: the `*.bin` files in `/SCRIPTS/TOOLS/TimeSync/update/` with what they are, then the transfer
   with a progress bar and *Cancel*, and the result (§7).
 - **Wipe**: with a confirmation.
@@ -717,8 +766,8 @@ follows §5 (*When the ESP32 can't answer*), since 0.2.0:
   after 5 s of sending nothing (`link.lua` `heard`, `IDLE_GAP`): a page that asked nothing for a minute has not
   heard a minute of silence. A request whose 3 tries go
   unanswered is a busy ESP32 until 15 s passed without any reply: the commands safe to run twice (`HELLO`, `STATUS`,
-  `NET`, `SCAN`, `SCANR`, `SYNC`, `UINFO`) are sent again with a new id, and the pages show *No reply yet: the ESP32
-  may be busy*; a changing command (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `WIPE`, `PORTAL`) is not
+  `NET`, `RETRY`, `SCAN`, `SCANR`, `SYNC`, `UINFO`) are sent again with a new id, and the pages show *No reply yet: the ESP32
+  may be busy*; a changing command (`ADD`, `FORGET`, `UP`, `DOWN`, `PPWSET`, `PPWCLR`, `RETRYSET`, `WIPE`, `PORTAL`) is not
   sent again and says *No reply yet: the ESP32 is busy ... and may still do it*. Only then does the tool say *No
   answer from the ESP32* (and open *What to check* once, if `HELLO` was the request). (2026-12-13: before,
   the count started at the last reply, so the first silence after a minute on a page that sends nothing, e.g. the
@@ -738,11 +787,12 @@ follows §5 (*When the ESP32 can't answer*), since 0.2.0:
 
 128×64 and 212×64 screens, EdgeTX 2.12: `lcd.*` drawing and `EVT_VIRTUAL_*` keys only, the standard 6×8 font (21 or
 35 characters a line, 7 lines under the title). A menu: *Status*, *Test clock*, *Sync now*, *Networks*, *Setup
-portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV* scroll or move the cursor.
+portal*, *Setup check*, *Late retry*, *Help*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV* scroll or move the cursor.
 
 - **Memory.** `mono.lua` is the core (the link, the menu, drawing); each page group is its own file, loaded with
   `loadScript` when a page opens and dropped (and the heap collected) when the menu shows: `monostat.lua` (Status,
-  Sync now), `monoclk.lua` (Test clock), `monochk.lua` (Setup check), `mononet.lua` (Networks, Setup portal). It
+  Sync now), `monoclk.lua` (Test clock), `monochk.lua` (Setup check), `mononet.lua` (Networks, Setup portal),
+  `monolate.lua` (Late retry), `monohelp.lua` (Help). It
   doesn't load `link.lua`: it checks a reply's CRC, id and field count, and the page reads the fields it shows. On
   the host (LUA_32BITS, 64-bit pointers: an upper bound) the launcher, the core and the largest page keep 38 KB from
   source and 28 KB from stripped bytecode; compiling a page peaks at 47 KB.
@@ -782,7 +832,8 @@ portal*, *Setup check*; *ENTER* opens or acts, *RTN/EXIT* goes back, *NEXT/PREV*
 - **Status**: `HELLO` once, then `STATUS` every 2 s (*No reply yet: busy?* during a silence). **Sync now**: `SYNC`
   once, then `STATUS` every second until DONE, GAVEUP or NONETS after the window ran (the silence while the attempt
   starts is shown as *the ESP32 doesn't answer while it scans: waiting*; *stopped answering* only after 15 s without
-  a reply; give-up after 190 s). **Networks**: `NET 0, 1, ...`; on a portal entry *Up*, *Down*, *Forget* (asks first).
+  a reply; give-up after 190 s). *Status* also asks `RETRY` once when the schedule gave up without a
+  sync, and names the interval if a late retry is on. **Late retry**: `RETRY`, then `RETRYSET` on *Save*. **Networks**: `NET 0, 1, ...`; on a portal entry *Up*, *Down*, *Forget* (asks first).
   **Setup portal**: `PORTAL OPEN` after a confirmation.
 - **Test clock**: `TIME` against the radio's clock (`getRtcTime`, or `getDateTime`; local) minus the *Time zone*
   from `/RADIO/radio.yml`. *ENTER* with more than 20 s off: a fresh `TIME`, the two `tsync.lua` values (the *Date*
@@ -803,7 +854,7 @@ re-send, held off until 200 ms after a lone LF, §1.1), accepting the auto mode'
 more than 0.5 s after its deadline (it may have waited in the buffer while the script didn't run: the time pushed
 is never more than ~2.5 s old), and with `utc` ≠ 0 hands the date and then the time to EdgeTX on the *Date* sensor id `0x5453` ("TS", outside the FrSky ranges),
 subId 0, instance 1, as `UNIT_DATETIME`, built with integer operators only. It pushes nothing in the minutes EdgeTX
-skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0 with `age` 0 (the ESP32 still tries): asks again in 20 s; with `age` 1 (it gave up for this
+skips (00:00 and 23:59 UTC: it asks again at 00:01:01). `utc` = 0 with `age` 0 (the ESP32 still tries, or has a late retry scheduled): asks again in 20 s; with `age` 1 (it gave up for this
 power-up, §4): in an hour. `ER`: 65 s. No answer: it
 backs off (65, 130, ... s, at most 300 s). No serial port, or `serialRead` returning nothing: it just waits.
 **Confirmed:** right after each push it takes `d` = `getRtcTime()` (the radio's local clock, whole seconds) −

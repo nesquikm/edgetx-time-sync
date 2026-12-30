@@ -11,11 +11,12 @@ void SyncMachine::begin(bool haveNetworks) {
   }
 }
 
-void SyncMachine::openWindow(uint32_t now) {
+void SyncMachine::openWindow(uint32_t now, bool late) {
   ++windows_;
+  late_ = late;
   attempts_ = 0;
   nextAttemptMs_ = now;
-  windowEndMs_ = now + cfg_.windowMs;
+  windowEndMs_ = now + (late ? lateCapMs_ : cfg_.windowMs);
   resyncScheduled_ = false;
   setState(SyncState::Idle, now);
 }
@@ -68,7 +69,7 @@ void SyncMachine::finish(bool ok) {
     setState(SyncState::Done, now);
     resyncScheduled_ = cfg_.resyncMs > 0;
     nextAttemptMs_ = now + cfg_.resyncMs;
-  } else if (attempts_ >= cfg_.maxAttempts || reached(now, windowEndMs_)) {
+  } else if (attempts_ >= maxAttempts() || reached(now, windowEndMs_)) {
     if (synced_ && cfg_.resyncMs > 0) {
       setState(SyncState::Done, now);
       resyncScheduled_ = true;
@@ -76,6 +77,7 @@ void SyncMachine::finish(bool ok) {
       hal_.onEvent(SyncEvent::ResyncFailed);
     } else {
       setState(SyncState::GaveUp, now);
+      lateFromMs_ = now;
       hal_.onEvent(SyncEvent::GaveUp);
     }
   } else {
@@ -100,6 +102,14 @@ void SyncMachine::networksChanged(bool haveNetworks) {
   } else if (state_ == SyncState::NoNetworks || state_ == SyncState::GaveUp) {
     openWindow(now);  // new networks, or new passwords: worth another window
   }
+}
+
+void SyncMachine::setLateRetry(bool on, uint32_t intervalMs, uint32_t capMs) {
+  if (on == lateOn_ && intervalMs == lateIntervalMs_ && capMs == lateCapMs_) return;
+  lateOn_ = on;
+  lateIntervalMs_ = intervalMs;
+  lateCapMs_ = capMs;
+  lateFromMs_ = hal_.nowMs();  // finish() sets it again if an attempt runs now
 }
 
 void SyncMachine::step() {
@@ -153,6 +163,11 @@ void SyncMachine::step() {
       if (resyncScheduled_ && reached(now, nextAttemptMs_)) openWindow(now);
       break;
     case SyncState::GaveUp:
+      if (lateRetryDue() && now - lateFromMs_ >= lateIntervalMs_) {
+        openWindow(now, true);
+        startAttempt(now);  // at once: no settings change can come in between
+      }
+      break;
     case SyncState::NoNetworks:
       break;
   }

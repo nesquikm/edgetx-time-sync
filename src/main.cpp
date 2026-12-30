@@ -133,10 +133,10 @@ bool g_descOk = false;
 
 // ------------------------------------------------------- saved networks --
 // The portal's list and password live in NVS namespace "tsync_net" (list
-// blob "nets", password "ppw", its "a password was set" marker "pwset"; see
-// network_manager.h); the "imported the old driver network" flag
-// in "tsync" ("netmig"), so the BOOT recovery doesn't erase it. The Wi-Fi
-// driver itself keeps no network in flash any more: WiFi.persistent(false)
+// blob "nets", password "ppw", its "a password was set" marker "pwset", the
+// late retry's settings "retry"; see network_manager.h); the "imported the
+// old driver network" flag in "tsync" ("netmig"), so the BOOT recovery
+// doesn't erase it. The Wi-Fi driver itself keeps no network in flash any more: WiFi.persistent(false)
 // everywhere, and any network found there is imported once, then erased.
 // A namespace that didn't open (nvs_open failed: NVS full, or not
 // initialised) is retried on every use. A list unreadable at boot stays
@@ -151,17 +151,7 @@ class PrefsNetStore : public tsync::NetStore {
     if (!f) LOG("[wifi] could not open NVS namespace tsync: migration flag unavailable for now\n");
     return n && f;
   }
-  Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
-    if (!net()) return Read::Error;
-    if (!net_.isKey("nets")) return Read::Absent;
-    // 0 is a read error (Preferences returns 0 for one; a list is never
-    // stored empty), not an empty list.
-    const size_t n = net_.getBytesLength("nets");
-    if (n == 0) return Read::Error;
-    *len = n;
-    if (n > cap) return Read::Ok;  // too long to be valid: the manager rejects it unread
-    return net_.getBytes("nets", buf, cap) == n ? Read::Ok : Read::Error;
-  }
+  Read loadList(uint8_t* buf, size_t cap, size_t* len) override { return loadBlob("nets", buf, cap, len); }
   bool saveList(const uint8_t* buf, size_t len) override { return net() && net_.putBytes("nets", buf, len) == len; }
   Read loadPortalPassword(char* out, size_t cap) override {
     if (!net()) return Read::Error;
@@ -177,25 +167,42 @@ class PrefsNetStore : public tsync::NetStore {
   }
   bool setPwMarker() override { return net() && net_.putUChar("pwset", 1) == 1; }
   bool clearPwMarker() override { return net() && (!net_.isKey("pwset") || net_.remove("pwset")); }
+  Read loadLateRetry(uint8_t* buf, size_t cap, size_t* len) override { return loadBlob("retry", buf, cap, len); }
+  bool saveLateRetry(const uint8_t* buf, size_t len) override {
+    return net() && net_.putBytes("retry", buf, len) == len;
+  }
   // Unreadable reads as "not migrated": the import is then tried again, and
   // keeps the driver's copy until the flag can be set (migrateLegacy).
   bool migrated() override { return flags() && flags_.getBool("netmig", false); }
   bool setMigrated() override { return flags() && flags_.putBool("netmig", true) == 1; }
-  bool wipe() override { return net() && net_.clear(); }  // the marker too
+  bool wipe() override { return net() && net_.clear(); }  // the marker and "retry" too
 
  private:
   bool net() { return netOk_ || (netOk_ = net_.begin("tsync_net", false)); }
   bool flags() { return flagsOk_ || (flagsOk_ = flags_.begin("tsync", false)); }
+  Read loadBlob(const char* key, uint8_t* buf, size_t cap, size_t* len) {
+    if (!net()) return Read::Error;
+    if (!net_.isKey(key)) return Read::Absent;
+    // 0 is a read error (Preferences returns 0 for one; no blob is ever
+    // stored empty), not an empty one.
+    const size_t n = net_.getBytesLength(key);
+    if (n == 0) return Read::Error;
+    *len = n;
+    if (n > cap) return Read::Ok;  // too long to be valid: the manager rejects it unread
+    return net_.getBytes(key, buf, cap) == n ? Read::Ok : Read::Error;
+  }
 
   Preferences net_, flags_;
   bool netOk_ = false, flagsOk_ = false;
 };
 
 PrefsNetStore g_netStore;
+constexpr tsync::LateRetry kLateRetryDefault(TSYNC_LATE_RETRY != 0, TSYNC_LATE_RETRY_MIN, TSYNC_LATE_RETRY_CAP_S);
+static_assert(kLateRetryDefault.valid(), "TSYNC_LATE_RETRY_*: out of late_retry.h's ranges");
 #ifdef TSYNC_PORTAL_PASSWORD
-tsync::NetworkManager g_nets(g_netStore, TSYNC_PORTAL_PASSWORD);
+tsync::NetworkManager g_nets(g_netStore, TSYNC_PORTAL_PASSWORD, kLateRetryDefault);
 #else
-tsync::NetworkManager g_nets(g_netStore, nullptr);
+tsync::NetworkManager g_nets(g_netStore, nullptr, kLateRetryDefault);
 #endif
 
 // The secrets.h networks, in file order (their priority: before the portal's).
@@ -1072,7 +1079,8 @@ void EspSyncHal::onEvent(SyncEvent e) {
     case SyncEvent::AttemptStarted:
       g_nmeaGap.restart();
       g_attemptGapDue = true;
-      LOG("[wifi] attempt %u/%u\n", g_sync.attempts(), TSYNC_MAX_ATTEMPTS);
+      LOG("[wifi] attempt %u/%u%s\n", g_sync.attempts(), g_sync.maxAttempts(),
+          g_sync.lateWindow() ? " (late retry)" : "");
       break;
     case SyncEvent::RadioFailed:
       LOG("[wifi] TX power not within the cap: attempt ended\n");
@@ -1129,9 +1137,22 @@ void EspSyncHal::onEvent(SyncEvent e) {
       LOG("[wifi] re-sync failed, next try in %u h\n", TSYNC_RESYNC_HOURS);
       break;
     case SyncEvent::GaveUp:
-      LOG("[wifi] giving up until next power-up\n");
+      if (g_sync.lateRetryDue()) {
+        LOG("[wifi] giving up for now, late retry in %u min\n", static_cast<unsigned>(g_nets.lateRetry().minutes));
+      } else {
+        LOG("[wifi] giving up until next power-up\n");
+      }
       break;
   }
+}
+
+// Gives the late retry's settings to the schedule: at boot, and after a
+// change over the link (one made in the portal is followed by a restart).
+void applyLateRetry() {
+  const tsync::LateRetry& r = g_nets.lateRetry();
+  g_sync.setLateRetry(r.on, r.minutes * 60000UL, r.capS * 1000UL);
+  LOG("[wifi] late retry: %s (every %u min, %u s at most)\n", r.on ? "on" : "off", static_cast<unsigned>(r.minutes),
+      static_cast<unsigned>(r.capS));
 }
 
 // --------------------------------------------------------------- Lua link --
@@ -1547,7 +1568,7 @@ class EspLinkHost : public tsync::link::LinkHost {
   }
 
   void diag(tsync::link::Diag& d) override {
-    g_diag.report(d, g_sync.windows(), g_sync.windowOpen(), TSYNC_MAX_ATTEMPTS);
+    g_diag.report(d, g_sync.windows(), g_sync.windowOpen(), g_sync.maxAttempts());
   }
 
   // TIME: the system clock at this moment (NTP set it, then it runs on the
@@ -1559,7 +1580,7 @@ class EspLinkHost : public tsync::link::LinkHost {
     t.sec = static_cast<int64_t>(tv.tv_sec);
     t.usec = static_cast<uint32_t>(tv.tv_usec);
     t.lastSync = g_lastSyncUnix;
-    t.gaveUp = !g_sync.windowOpen();  // GAVEUP, NONETS (or DONE): no attempt runs or is due
+    t.gaveUp = !g_sync.stillTrying();  // GAVEUP, NONETS (or DONE): no attempt runs or is due, no late retry
   }
 
   tsync::link::ScanStart startScan() override {
@@ -1636,6 +1657,8 @@ class EspLinkHost : public tsync::link::LinkHost {
     g_netsDirty = true;
     applyNetworks();
   }
+
+  void lateRetryChanged() override { applyLateRetry(); }
 
   void beforeFlashWrite() override { waitForNmeaPair(); }
   // An update's sector writes are logged by EspOtaFlash, without the wait
@@ -1990,7 +2013,7 @@ bool portalGuardHolds() {
   }
   for (const char* route : {R_root, R_wifi, R_wifinoscan, R_info, R_param, R_paramsave, R_restart, R_exit, R_close,
                             R_erase, R_status, R_update, R_updatedone}) {
-    if (strcmp(route, tsync::kRouteNetworks) == 0) {
+    if (strcmp(route, tsync::kRouteNetworks) == 0 || strcmp(route, tsync::kRouteRetry) == 0) {
       LOG("[portal] WiFiManager already has %s: portal disabled\n", route);
       return false;
     }
@@ -2009,7 +2032,8 @@ static_assert(tsync::sameText(TSYNC_WM_STRINGS_FROM, tsync::kAuditedWifiManagerV
 #endif
 
 // Our own routes never reopen a blocked one.
-static_assert(!tsync::isBlockedPortalRoute(tsync::kRouteNetworks) && !tsync::isBlockedPortalRoute(tsync::kRouteSave),
+static_assert(!tsync::isBlockedPortalRoute(tsync::kRouteNetworks) && !tsync::isBlockedPortalRoute(tsync::kRouteSave) &&
+                  !tsync::isBlockedPortalRoute(tsync::kRouteRetry),
               "an own portal route is on the blocked list");
 
 #ifdef TSYNC_PORTAL_PASSWORD
@@ -2132,10 +2156,12 @@ class PortalManager : public WiFiManager {
 // The menu's "custom" slot sits right after Configure WiFi, so its first line is a hint for that button:
 // WiFiManager scans before it sends /wifi (blocking, ~3-10 s with many networks around; cached for a while), and
 // the page stays blank meanwhile.
-const char kMenuNetworks[] =
+const char kMenuCustom[] =
     "<p style='margin-top:4px;font-size:.85em'>Configure WiFi first scans for networks: give it a few seconds (up to "
     "~10 s with many networks around).</p>"
-    "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n";
+    "<form action='/tsync/networks' method='get'><button>Saved networks</button></form><br/>\n"
+    "<form action='/tsync/retry' method='get'><button>Late retry</button></form><br/>\n"
+    "<p style='font-size:.85em'>Firmware " TSYNC_FW_VERSION_FULL " (" TSYNC_BOARD_WORD ")</p>\n";
 
 // POST /wifisave, in place of WiFiManager's: checks everything (SSID,
 // password, room in the list, the setup password on first setup) BEFORE
@@ -2227,6 +2253,42 @@ void handleNetworks(WiFiManager& wm) {
   sendPage(wm, r == tsync::NetResult::Ok ? 200 : 400, "Saved networks", tsync::renderResultBody(text));
 }
 
+// GET: the late retry's settings. POST: saves them (used after the restart
+// that ends the portal). Read-only on an open first-setup access point, as
+// the networks page.
+void handleRetry(WiFiManager& wm) {
+  WebServer& s = *wm.server;
+  const bool editable = g_nets.portalAuth() != tsync::PortalAuth::OpenFirstSetup;
+  if (s.method() == HTTP_GET) {
+    sendPage(wm, 200, "Late retry", tsync::renderRetryBody(g_nets.lateRetry(), editable));
+    return;
+  }
+  if (s.method() != HTTP_POST) {
+    sendPage(wm, 405, "Late retry", tsync::renderRetryResultBody("Not allowed."));
+    return;
+  }
+  if (!portalHostOk(wm, "late retry change")) return;
+  if (!editable) {
+    sendPage(wm, 403, "Late retry", tsync::renderRetryResultBody("Set a setup password first (save a network)."));
+    return;
+  }
+  const String on = s.arg("on");
+  const String min = s.arg("min");
+  const String cap = s.arg("cap");
+  tsync::LateRetry next;
+  const tsync::RetryForm form = tsync::parseRetryForm(on.c_str(), on.length(), min.c_str(), min.length(),
+                                                      cap.c_str(), cap.length(), next);
+  bool ok = false;
+  const char* text = tsync::retryFormText(form);
+  if (form == tsync::RetryForm::Ok) {
+    const tsync::NetResult r = g_nets.setLateRetry(next);
+    ok = r == tsync::NetResult::Ok || r == tsync::NetResult::Unchanged;
+    text = tsync::retryResultText(r);
+  }
+  LOG("[portal] late retry: %s\n", text);
+  sendPage(wm, ok ? 200 : 400, "Late retry", tsync::renderRetryResultBody(text));
+}
+
 // Runs inside WiFiManager::setupHTTPServer, after it creates the web server
 // and BEFORE it registers its own pages. The ESP32 WebServer hands a request
 // to the first handler whose method and exact path match, so these win:
@@ -2244,6 +2306,7 @@ void blockPortalRoutes(WiFiManager& wm) {
 void addOwnRoutes(WiFiManager& wm) {
   wm.server->on(tsync::kRouteSave, HTTP_ANY, [&wm]() { handleSave(wm); });
   wm.server->on(tsync::kRouteNetworks, HTTP_ANY, [&wm]() { handleNetworks(wm); });
+  wm.server->on(tsync::kRouteRetry, HTTP_ANY, [&wm]() { handleRetry(wm); });
 }
 
 // Logs the networks the next boots will use (SSIDs only). Anyone who knows
@@ -2361,12 +2424,12 @@ void runPortal() {
   wm.setConfigPortalTimeout(TSYNC_PORTAL_TIMEOUT_S);
   wm.setConfigPortalBlocking(false);
   wm.setTitle("TimeSync setup");
-  // Wi-Fi setup, our saved-networks page, Exit; no upload/erase buttons on
-  // the info page. Hiding is cosmetic: blockPortalRoutes() makes those pages
-  // unreachable.
+  // Wi-Fi setup, our own pages (saved networks, late retry), Exit; no
+  // upload/erase buttons on the info page. Hiding is cosmetic:
+  // blockPortalRoutes() makes those pages unreachable.
   const char* menu[] = {"wifi", "custom", "exit"};
   wm.setMenu(menu, sizeof menu / sizeof menu[0]);
-  wm.setCustomMenuHTML(kMenuNetworks);
+  wm.setCustomMenuHTML(kMenuCustom);
   wm.setShowInfoUpdate(false);
   wm.setShowInfoErase(false);
   // First setup: the setup-password fields on the Wi-Fi form (custom HTML
@@ -2672,6 +2735,7 @@ void setup() {
   if (g_trial && WiFi.getMode() != WIFI_OFF) wifiOff();
 #endif
   if (g_prioCount == 0) LOG("[wifi] no networks configured: add include/secrets.h or use the portal\n");
+  applyLateRetry();
   g_sync.begin(g_prioCount > 0);
 }
 
@@ -2697,9 +2761,9 @@ void loop() {
   pollLinkScan();
   applyNetworks();
   // While the link's scan has Wi-Fi, the schedule waits (a scan is only
-  // started while no window is open, so this only delays a periodic re-sync),
-  // and so it does during a firmware update (UBEGIN needs Wi-Fi off; no
-  // window opens until the session ends).
+  // started while no window is open, so this only delays a periodic re-sync
+  // or a late retry), and so it does during a firmware update (UBEGIN needs
+  // Wi-Fi off; no window opens until the session ends).
   // On a trial boot it also waits for the confirmation, and while a reply is
   // held for the link's pin (syncHeld()).
   if (!g_linkScanning && !updating() && !syncHeld()) {

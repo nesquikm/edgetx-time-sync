@@ -7,13 +7,16 @@ and an NMEA build of the firmware (the CRSF builds have no link).
 ## Install the scripts
 
 Unzip a release's `TimeSync-lua-<version>.zip` onto the **root** of the SD card, or copy `radio/SCRIPTS/` from the
-repository there. Replace older files when asked.
+repository there. Replace older files when asked. If the tool still looks like the old one afterwards, delete the `*.luac`
+files in `/SCRIPTS/TOOLS/TimeSync/` and `/SCRIPTS/FUNCTIONS/tsync.luac`: EdgeTX keeps compiled copies of the scripts and
+makes new ones by itself. Delete them too when you go back to an older version, or when the scripts on the card were
+copied from the repository.
 
 | On the SD card | What it is |
 |---|---|
 | `/SCRIPTS/TOOLS/TimeSync/main.lua` | The tool's entry (*TimeSync* in the tools list): it loads `color.lua` on a colour radio (where the `lvgl` module exists), `mono.lua` on a monochrome one |
 | `/SCRIPTS/TOOLS/TimeSync/` `color.lua`, `link.lua`, `selftest.lua`, `update.lua`, and an empty `update/` folder | The colour-screen tool |
-| `/SCRIPTS/TOOLS/TimeSync/` `mono.lua`, `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua` | The monochrome-screen tool (one page file loaded at a time) |
+| `/SCRIPTS/TOOLS/TimeSync/` `mono.lua`, `monostat.lua`, `monoclk.lua`, `monochk.lua`, `mononet.lua`, `monolate.lua`, `monohelp.lua` | The monochrome-screen tool (one page file loaded at a time) |
 | `/SCRIPTS/FUNCTIONS/tsync.lua` | The background clock of the [LUA-only route](lua-only-route.md) (a Global Function) |
 
 Both tools are one folder, so one zip serves every radio; a radio ignores the other tool's files. Open the tool from
@@ -34,8 +37,11 @@ each size and check that nothing overflows, ✅ simulated), and it reads from th
 in GPS mode and which in LUA mode, so its checks and hints name your ports. With a LUA port and **no** GPS port it
 takes you for the [LUA-only route](lua-only-route.md) and checks that route's settings instead (below).
 
-- **Status**: synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
+- **Buttons**: every button on the first page has a line that says what it does, and whether it switches Wi-Fi on
+  (then: not in flight). *Wipe* is the last one: it erases settings on the ESP32 only, and asks first.
+- **Status**: the ESP32's firmware version, synced or not, the ESP32's UTC time and the last sync, the network in use (and whether it came from
   `secrets.h` or the portal) with its signal, the NTP server that answered, Wi-Fi on/off, the portal-password state.
+  If the ESP32 gave up but a [late retry](wifi-setup.md#late-retry) is on, it says so, with the interval.
 - **Sync now**: opens a sync window at once, as at power-up. The ESP32 can't answer while the attempt starts (about
   3-8 s, at most ~11 s: Wi-Fi on and its scan): meanwhile the page says *Sync attempt starting...* and keeps asking.
   The same after the first network is added to an empty list (or any list change after the ESP32 gave up), which
@@ -65,7 +71,8 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   is in LUA mode). The tool keeps asking meanwhile and says when it finds the ESP32.
 - **The LUA-only route** (a port in LUA mode, none in GPS mode): the Test page reads the ESP32's time with `TIME` and
   says whether EdgeTX will correct the radio's clock (more than 20 s off) when `tsync` next sends it (every 65 s
-  until the clock is right, then hourly, and at every power-on or model change); it doesn't
+  until the clock is right, then hourly, and at every power-on or model change; an ESP32 without the time is asked
+  every 20 s, or hourly once it gave up with no late retry due); it doesn't
   watch a GPS port. If the clock is off, **Set the clock now** asks `TIME` again and hands that fresh value to EdgeTX
   exactly as `tsync.lua` would (the same *Date* sensor, date then time), then reads the clock 1.5 s later and says
   whether EdgeTX took it. That is safe while the tool is open: `tsync.lua` is paused then, and EdgeTX applies its
@@ -91,16 +98,22 @@ takes you for the [LUA-only route](lua-only-route.md) and checks that route's se
   Unlike the portal, a network added here is **not test-joined** first (it may be out of range): it is just stored,
   and tried at the next sync.
 - **Portal password**: set (typed twice) or clear. ⚠️ After a clear, the next portal is an **open first setup**.
-- **Open setup portal**, and **Wipe** (portal list and portal password, as the BOOT 10 s reset), each with a
-  confirmation. The Portal button replaces the power-toggle trick: the wire counts as physical access.
+- **Late retry** (off by default): what the ESP32 does when the sync after power-up gave up. On, it tries once more
+  every few minutes until it has the time. A switch, the interval (5 to 240 minutes) and the hard cap (Wi-Fi off after
+  30 to 150 seconds), then **Save**: nothing changes before that, and it counts at once, without a restart. The lists
+  offer common values; one between them, set in the portal, is shown and kept until you pick another. ⚠️ A retry can
+  switch Wi-Fi on in flight; a small telemetry loss is possible. A firmware without it: the page says to update it.
+  Details: [wifi-setup.md](wifi-setup.md#late-retry). 🟡 Not yet tried on a radio.
+- **Open setup portal**, and **Wipe** (portal list and portal password, and the late retry back to its default, as the
+  BOOT 10 s reset), each with a confirmation. The Portal button replaces the power-toggle trick: the wire counts as physical access.
 - **Update firmware**: installs a `firmware-<env>.bin` from the SD card ([below](#updating-the-firmware-from-the-radio)).
 
 ⚠️ EdgeTX has no password field: **what you type is visible on the radio's screen** (the tool says so). Passwords
 travel the wire as hex and are never sent back, shown in a list or written to the log. EdgeTX drops trailing spaces
 and its keyboard has no `^`, `` ` ``, `|` or `~`: set such passwords in the portal.
 
-**SCAN and Sync now switch Wi-Fi on** (at the same capped power, for a few seconds): only when you ask, and never
-in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts.
+**SCAN and Sync now switch Wi-Fi on** (at the same capped power, for a few seconds): only when you ask, so don't
+press them in flight. The *Late retry*, if you switch it on, does it by itself, possibly in flight. While the setup portal runs, the tool says the portal is open until the ESP32 restarts.
 
 The tool wants whole replies: before its first request it sends `RXWIN 0`, and again after a request whose time ran
 out on a reply cut short (the first piece of a paced reply), so a reply window left by a monochrome tool or a bench
@@ -113,7 +126,7 @@ For monochrome radios (128×64 and 212×64 screens), EdgeTX 2.12. 🟡 Simulated
 widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet run on a radio. A menu (*ENTER* opens,
 *RTN/EXIT* goes back, the wheel or +/- keys move) with:
 - **Status**: firmware, synced or not, the ESP32's UTC, the last sync, the sync state, the network with its signal,
-  the NTP server, Wi-Fi on/off. Read again every 2 s.
+  the NTP server, Wi-Fi on/off; the late retry's interval if the ESP32 gave up and one is on. Read again every 2 s.
 - **Test clock**: the ESP32's UTC (`TIME`) against the radio's clock (local time minus your *Time zone*, read from
   `/RADIO/radio.yml`), the difference, and whether EdgeTX will correct it (more than 20 s). *ENTER* sets the clock
   now, as on the colour tool, and says whether EdgeTX took it.
@@ -127,6 +140,10 @@ widths, a 32-byte receive ring, a fake ESP32 that paces its replies); not yet ru
 - **Setup check**: what the [LUA-only route](lua-only-route.md) needs: a port in LUA mode, *Adjust RTC*, the Global
   Function running `tsync` (and the radio's Global Functions not turned off), the *Date* sensor in this model
   (*ENTER* creates it on EdgeTX 3.0).
+- **Late retry** (off by default): *ENTER* switches it on or off, or takes the next interval or hard cap; then *Save*.
+  The same settings and the same warning as on the colour tool: a retry can switch Wi-Fi on in flight.
+- **Help**: what each of these entries does. It is the last entry, below the screen's edge: scroll down (the menu's
+  title counts the entries, `1/8`).
 
 It has **no text entry** (the monochrome Lua text input, `popupInput`, is compiled out: `ENABLE_LUA_POPUP_INPUT` is
 never defined, `lua/api_general.cpp:1862` @v2.12.6 ✅): add networks in the phone [setup portal](wifi-setup.md). It has

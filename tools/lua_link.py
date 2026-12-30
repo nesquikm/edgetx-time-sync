@@ -3,8 +3,8 @@
 
 Does from a computer what the radio's TimeSync tool does: show the sync status,
 list/add/forget/reorder the saved Wi-Fi networks, set or clear the portal
-password, wipe, install a new firmware. Useful on the bench, before the ESP32
-goes into the radio.
+password, set the late retry, wipe, install a new firmware. Useful on the bench,
+before the ESP32 goes into the radio.
 
 Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
   - an ESP32 running this firmware, powered from its own USB;
@@ -21,6 +21,7 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
     python3 tools/lua_link.py /dev/ttyUSB0 add "My Wi-Fi"   # asks for the password twice
     python3 tools/lua_link.py /dev/ttyUSB0 test          # sync now, narrated (like the radio's Test)
     python3 tools/lua_link.py /dev/ttyUSB0 diag          # why did the last attempt fail?
+    python3 tools/lua_link.py /dev/ttyUSB0 retry-set on --every 30 --cap 90   # keep trying after a failed sync
     python3 tools/lua_link.py /dev/ttyUSB0 update firmware-xiao_esp32c3.bin
     python3 tools/lua_link.py /dev/ttyUSB0 time          # the ESP32's UTC, minus this computer's clock
     python3 tools/lua_link.py --rxwin 24 /dev/ttyUSB0 status   # paced, like a monochrome radio
@@ -30,7 +31,15 @@ Wiring (3.3 V logic levels only, 115200 baud 8N1, no flow control):
 the ESP32's UTC, how long ago it synced, and this computer's clock minus the ESP32's
 (good to about +-0.5 s: the ESP32 rounds to the second). An ESP32 that has no time
 yet answers utc 0: a radio must then leave its clock alone (exit code 1). With utc 0
-it also says whether the ESP32 is still trying or gave up for this power-up.
+it also says whether the ESP32 is still trying (a late retry that is due later counts)
+or gave up.
+
+`retry` shows the late retry, `retry-set on|off [--every MIN] [--cap S]` changes it (what
+isn't given stays as it is). When the sync window after power-up gave up, the ESP32
+then tries again every MIN minutes (5..240), one attempt of at most S seconds
+(30..150) each time, until the first successful sync. Off by default: a retry can
+switch Wi-Fi on in flight, and a small telemetry loss is possible. A firmware without
+it answers ER UNKNOWN: it needs an update.
 
 --rxwin W (16..200) emulates a monochrome radio, whose LUA port buffers only 31
 bytes: the tool first sends RXWIN W, then reads every reply longer than W bytes
@@ -88,7 +97,8 @@ adapter), and in a line that doesn't parse they mask every run of hex digits.
 
 When the ESP32 can't answer (docs/lua-link.md section 5): while a sync attempt
 starts (~7-8 s, up to ~11 s: right after power-up, after SYNC, after the first ADD
-to an empty list, and 30 s later for a second attempt), and while it boots.
+to an empty list, 30 s later for a second attempt, and at every late retry), and while
+it boots.
 `sync`, `scan`, `test` and `update` wait such a silence out (up to 15 s without any
 reply, sending the request again meanwhile); a one-shot command (`hello`, `status`,
 `list`, `time`, ...) gives up after 3 tries (~3 s): run it again.
@@ -138,9 +148,9 @@ ER_TEXT = {
     "ARGS": "wrong number or form of fields",
     "RATE": "too many requests (more than 10 in a second)",
     "WAIT": "too soon after a flash write: retry after 0.5 s",
-    "BUSY": "Wi-Fi is busy (a sync attempt or a scan runs): try later",
+    "BUSY": "Wi-Fi is busy (a sync attempt or a scan runs), or a firmware update runs: try later",
     "PORTAL": "the setup portal is open: try again after the ESP32 restarts",
-    "RANGE": "index past the end of the list",
+    "RANGE": "index past the end of the list, or a value outside its limits",
     "NOSCAN": "no scan made yet: run scan first",
     "SCAN": "the scan failed: scan again",
     "NONETS": "no network known: nothing to sync with",
@@ -351,6 +361,10 @@ def _oneof(*words):
     return check
 
 
+# The late retry's limits (section 4): minutes between two retries, seconds one may take.
+RETRY_MIN = (5, 240)
+RETRY_CAP_S = (30, 150)
+
 BOARDS = ("XIAO", "SUPERMINI", "OTHER")
 VARIANTS = ("NMEA", "CRSF", "NOLINK")   # NOLINK: built without the Lua link
 
@@ -358,6 +372,7 @@ VARIANTS = ("NMEA", "CRSF", "NOLINK")   # NOLINK: built without the Lua link
 # Reply shapes per command (docs/lua-link.md section 4): a list of alternatives, each a
 # list of (key, converter) for the fields after OK; a "const" key is a literal word.
 _RUN = [("run", "RUN")]
+_RETRY = [("on", _flag), ("min", _range(*RETRY_MIN)), ("cap", _range(*RETRY_CAP_S))]
 REPLY_SHAPES = {
     "HELLO": [[("proto", _uint), ("fw", _any), ("board", _oneof(*BOARDS)), ("maxnets", _uint)]],
     "STATUS": [[("synced", _flag), ("utc", _int), ("last", _int),
@@ -378,6 +393,8 @@ REPLY_SHAPES = {
     "SYNC": [[("result", _oneof("STARTED", "RUNNING"))]],
     "PPWSET": [[]],
     "PPWCLR": [[]],
+    "RETRY": [_RETRY],
+    "RETRYSET": [_RETRY],
     "WIPE": [[]],
     "PORTAL": [[]],
     "DIAG": [[("win", _uint), ("res", _oneof("-", "RUN", "OK", "FAIL")), ("att", _uint), ("max", _uint),
@@ -393,7 +410,7 @@ REPLY_SHAPES = {
     "UAPPLY": [[]],
     "UABORT": [[]],
     # TIME (section 4): a usable utc and the hours since the sync (0..9), or utc 0 (no time the radio may
-    # use) and 0 (the ESP32 still tries) or 1 (it gave up for this power-up)
+    # use) and 0 (the ESP32 still tries, or a late retry is scheduled) or 1 (it gave up, nothing is due)
     "TIME": [[("utc", _range(1, 2147483647)), ("age", _range(0, 9))], [("utc", _range(0, 0)), ("age", _range(0, 1))]],
     "RXWIN": [[("w", _rxwin)]],
 }
@@ -1169,13 +1186,16 @@ def cmd_time(link, a, out):
     now = a.wallclock()              # right after the reply: the ESP32 read its clock just before
     utc, age = int(d["utc"]), int(d["age"])
     if utc == 0:
-        # age with utc 0 (section 4): 0 = a sync window is open, 1 = the ESP32 gave up for this power-up
+        # age with utc 0 (section 4): 0 = a sync window is open or a late retry is scheduled, 1 = the ESP32
+        # gave up and nothing is due
         if age == 1:
             out("ESP32 UTC:   none: no NTP sync since power-up, and the ESP32 gave up trying (until a power-up, "
-                "SYNC, or a change to the network list; `diag` says why). A radio must leave its clock alone")
+                "SYNC, or a change to the network list; `diag` says why, `retry-set on` makes it try again by "
+                "itself). A radio must leave its clock alone")
         else:
             out("ESP32 UTC:   none yet: not synced since power-up; the ESP32 is still trying (a sync attempt "
-                "runs or is due; firmware before 0.2.0 always says this). A radio must leave its clock alone")
+                "runs or is due, or a late retry comes later: `retry`; firmware before 0.2.0 always says this). "
+                "A radio must leave its clock alone")
         return 1
     out("ESP32 UTC:   %s (%d)" % (iso(utc), utc))
     out("last sync:   %s" % ("less than 1 h ago" if age == 0 else
@@ -1308,7 +1328,8 @@ def cmd_sync(link, a, out):
 # ---- DIAG: what the sync schedule is doing, and `test`, the bench twin of the radio's Test screen
 
 RES_TEXT = {"-": "none yet", "RUN": "running", "OK": "synced", "FAIL": "failed"}
-RETRY_S = 30              # TSYNC_RETRY_INTERVAL_S: the pause between two attempts of a window
+RETRY_S = 30              # TSYNC_RETRY_INTERVAL_S: the pause between two attempts of a window (a late retry
+                          # is a window of its own, with one attempt)
 TEST_LIMIT_S = 190.0      # the whole test: a window lasts at most 150 s (TSYNC_WIFI_WINDOW_S), plus margin
 TEST_SILENCE_S = SILENCE_S  # no reply for this long in a row: the ESP32 stopped answering
 TEST_POLL_S = 1.0
@@ -1598,9 +1619,57 @@ def cmd_ppw_clear(link, a, out):
     out("portal password cleared")
 
 
+NO_RETRY = "this firmware has no late retry: the ESP32 firmware needs an update"
+
+
+def _retry_line(d):
+    how = "every %s min, %s s at most each" % (d["min"], d["cap"])
+    return "late retry: on (%s)" % how if d["on"] == "1" else "late retry: off (when on: %s)" % how
+
+
+def _retry_call(link, tokens, out):
+    """RETRY or RETRYSET -> the decoded reply; None (and it says so) from a firmware without them."""
+    try:
+        return link.call(tokens)
+    except ErReply as e:
+        if e.err != "UNKNOWN":
+            raise
+        out(NO_RETRY)
+        return None
+
+
+def cmd_retry(link, a, out):
+    d = _retry_call(link, ["RETRY"], out)
+    if d is None:
+        return 1
+    out(_retry_line(d))
+    return 0
+
+
+def cmd_retry_set(link, a, out):
+    for name, v, (lo, hi) in (("--every", a.every, RETRY_MIN), ("--cap", a.cap, RETRY_CAP_S)):
+        if v is not None and not lo <= v <= hi:
+            raise UsageError("%s: %d..%d" % (name, lo, hi))
+    every, cap = a.every, a.cap
+    if every is None or cap is None:        # what isn't given stays as it is
+        d = _retry_call(link, ["RETRY"], out)
+        if d is None:
+            return 1
+        every = d["min"] if every is None else every
+        cap = d["cap"] if cap is None else cap
+    d = _retry_call(link, ["RETRYSET", "1" if a.state == "on" else "0", str(every), str(cap)], out)
+    if d is None:
+        return 1
+    out(_retry_line(d))
+    if d["on"] == "1":
+        out("note: a retry can switch Wi-Fi on in flight; a small telemetry loss is possible")
+    return 0
+
+
 def cmd_wipe(link, a, out):
     link.call(["WIPE", "ERASE"])
-    out("portal list and portal password erased (secrets.h networks stay)")
+    out("portal list and portal password erased, late retry back to the firmware's default "
+        "(secrets.h networks stay)")
 
 
 def cmd_portal(link, a, out):
@@ -1945,7 +2014,8 @@ def cmd_monitor(link, a, out):
 COMMANDS = {
     "hello": cmd_hello, "status": cmd_status, "list": cmd_list, "scan": cmd_scan, "add": cmd_add,
     "forget": _slot_cmd("FORGET"), "up": _slot_cmd("UP"), "down": _slot_cmd("DOWN"),
-    "sync": cmd_sync, "diag": cmd_diag, "test": cmd_test, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear, "wipe": cmd_wipe,
+    "sync": cmd_sync, "diag": cmd_diag, "test": cmd_test, "ppw-set": cmd_ppw_set, "ppw-clear": cmd_ppw_clear,
+    "retry": cmd_retry, "retry-set": cmd_retry_set, "wipe": cmd_wipe,
     "portal": cmd_portal, "update": cmd_update, "time": cmd_time,
     "raw": cmd_raw, "monitor": cmd_monitor,
 }
@@ -2000,7 +2070,15 @@ def build_parser():
     p.add_argument("--password-stdin", action="store_true", help="read the password as one line from stdin")
     p = sub.add_parser("ppw-clear", help="clear the portal password (next portal: OPEN first setup)")
     p.add_argument("--yes", action="store_true", help="required")
-    p = sub.add_parser("wipe", help="erase the portal list and the portal password")
+    sub.add_parser("retry", help="show the late retry (tries again after the power-up sync gave up)")
+    p = sub.add_parser("retry-set", help="switch the late retry on or off; it can switch Wi-Fi on in flight (a small "
+                                         "telemetry loss is possible), so it is off by default")
+    p.add_argument("state", choices=("on", "off"))
+    p.add_argument("--every", type=int, metavar="MIN", help="minutes between retries, %d..%d (default: unchanged)"
+                                                            % RETRY_MIN)
+    p.add_argument("--cap", type=int, metavar="S", help="seconds one retry may take, %d..%d (default: unchanged)"
+                                                        % RETRY_CAP_S)
+    p = sub.add_parser("wipe", help="erase the portal list and the portal password, reset the late retry")
     p.add_argument("--yes", action="store_true", help="required")
     p = sub.add_parser("portal", help="open the Wi-Fi setup portal now (the ESP32 restarts when it closes)")
     p.add_argument("--yes", action="store_true", help="required")

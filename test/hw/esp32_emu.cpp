@@ -18,11 +18,12 @@
 //     --join-ms, NTP for --ntp-ms, DONE. A trial boot holds its attempt until the confirming request
 //     (TrialSyncHold, 2 s at most), as src/main.cpp does since 0.2.0. SCAN runs --link-scan-ms in the
 //     background (its start blocks ~0.3 s) and finds a fixed list of networks.
-// Not modelled: real Wi-Fi and NTP (the clock is this computer's, always "synced"), the portal, flash wear.
+// Not modelled: real Wi-Fi and NTP (the clock is this computer's, always "synced"), the portal, flash wear, and
+// the late retry itself (RETRY and RETRYSET keep its settings, but no sync here ever gives up).
 //
 //   S=lib/tsync_core/src; c++ -std=gnu++17 -O1 -I$S test/hw/esp32_emu.cpp $S/{link_handler,lua_link,update_session,
-//     image_check,sha256,network_manager,network_priority,sync_diag,civil_time,sync_policy,wifi_sync,portal_networks}.cpp
-//     -o esp32_emu                                  (tools/lua_bench.py emu does this)
+//     image_check,sha256,network_manager,network_priority,sync_diag,civil_time,sync_policy,wifi_sync,portal_networks,
+//     late_retry}.cpp -o esp32_emu                  (tools/lua_bench.py emu does this)
 //   ./esp32_emu [--fw 0.2.0+emu] [--board XIAO] [--trial-s 300] [--boot-ms 1500] [--auto 1] [--new-dead]
 //               [--nets home,cafe] [--boot-sync 1] [--scan-ms 7000] [--join-hold-ms 350] [--join-ms 1500]
 //               [--ntp-ms 500] [--link-scan-ms 7000] [--hold 1]
@@ -108,9 +109,22 @@ class MemStore : public NetStore {
   bool clearPortalPassword() override { return true; }
   bool migrated() override { return true; }
   bool setMigrated() override { return true; }
+  std::vector<uint8_t> retry;  // empty: never set
+  Read loadLateRetry(uint8_t* buf, size_t cap, size_t* len) override {
+    if (retry.empty()) return Read::Absent;
+    if (retry.size() > cap) return Read::Error;
+    memcpy(buf, retry.data(), retry.size());
+    *len = retry.size();
+    return Read::Ok;
+  }
+  bool saveLateRetry(const uint8_t* b, size_t n) override {
+    retry.assign(b, b + n);
+    return true;
+  }
   bool wipe() override {
     hasList = false;
     blob.clear();
+    retry.clear();
     return true;
   }
 };

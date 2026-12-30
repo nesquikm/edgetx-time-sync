@@ -74,7 +74,7 @@ end
 local function fake_esp32()
   local E = {
     online = true, utc = 1765000000, last = 1764999000, synced = "1", state = "DONE", wifi = "OFF",
-    ppw = "SET", pend = "0",
+    ppw = "SET", pend = "0", late = { 0, 30, 90 },
     secrets = { { ssid = "home", pass = "homepassword" }, { ssid = "hotspot", pass = "" } },
     portal = { { ssid = "cafe", pass = "" }, { ssid = "home", pass = "homepassword" },
       { ssid = "work", pass = "workpassword" } },
@@ -217,6 +217,16 @@ local function fake_esp32()
       return { "OK", tostring(d.win), d.res, tostring(d.att), tostring(d.max), tostring(d.cand), tostring(d.ncand),
         tostring(d.prio), tostring(d.rssi), L.enc_text(d.ssid), d.fail, d.why, tostring(d.code) }
     end
+    if cmd == "RETRY" or cmd == "RETRYSET" then
+      if E.noretry then return { "ER", "UNKNOWN" } end
+      if cmd == "RETRYSET" then
+        local on, min, cap = L.dec_int(f[1] or "", 0, 1), L.dec_int(f[2] or "", 0), L.dec_int(f[3] or "", 0)
+        if #f ~= 3 or not on or not min or not cap then return { "ER", "ARGS" } end
+        if min < 5 or min > 240 or cap < 30 or cap > 150 then return { "ER", "RANGE" } end
+        E.late = { on, min, cap }
+      end
+      return { "OK", tostring(E.late[1]), tostring(E.late[2]), tostring(E.late[3]) }
+    end
     if cmd == "PORTAL" then
       if #f ~= 1 or f[1] ~= "OPEN" then return { "ER", "ARGS" } end
       E.portal_mode = true
@@ -233,6 +243,7 @@ local function fake_esp32()
       if f[1] ~= "ERASE" then return { "ER", "ARGS" } end
       E.portal = {}
       E.ppw = "OPEN"
+      E.late = { 0, 30, 90 }
       return { "OK" }
     end
     return { "ER", "UNKNOWN" }
@@ -1023,7 +1034,8 @@ count("ui: portal password")
 W.back() W.tick(2)
 W.press("Wipe")
 check(W.modal() and W.modal().kind == "confirm", "wipe: confirm")
-check(has(W.modal().p.message, "secrets.h stay") and has(W.modal().p.message, "OPEN first setup"), "wipe: warning text")
+check(has(W.modal().p.message, "secrets.h stay") and has(W.modal().p.message, "OPEN first setup") and
+  has(W.modal().p.message, "late retry goes back to its default"), "wipe: warning text")
 W.tick(5)
 eq(W.sent("^WIPE"), 0, "wipe: nothing before confirm")
 W.close_modal("cancel") W.tick(5)
@@ -1778,10 +1790,14 @@ do -- what the pages look like here
   local function row_of(text) local b = Lw.find("button", text) return b and b.parent end
   check(row_of("Test") ~= nil and row_of("Update firmware") ~= nil, "layout: status buttons shown")
   if WIDE then
-    check(row_of("Test") == row_of("Portal password") and row_of("Open setup portal") == row_of("Update firmware") and
-      row_of("Test") ~= row_of("Wipe"), "800x480: the status buttons in their two rows, as before")
-  else
-    check(row_of("Test") ~= row_of("Portal password"), "narrow: the status buttons wrap into more rows")
+    local r = row_of("Wipe")
+    check(r ~= row_of("Test") and #r.children == 2 and r.children[2].kind == "label", "wide: a button and its text share a row")
+  end
+  for name, text in pairs({ Test = "Syncs now", ["Sync now"] = "Gets the time from the internet",
+    Networks = "networks the ESP32 knows", ["Late retry"] = "try again every few minutes",
+    ["Open setup portal"] = "own Wi-Fi (TimeSync-Setup)", ["Portal password"] = "password of that setup Wi-Fi",
+    ["Update firmware"] = "from the SD card", Wipe = "Nothing on the radio changes" }) do
+    check(Lw.find("button", name) and has(Lw.screen_text(), text), "layout: " .. name .. " says what it does")
   end
   Lw.press("Networks") Lw.tick(15)
   local up = Lw.find("button", "Up")
@@ -2167,6 +2183,138 @@ do -- RXWIN 0: before the first request, and after a timeout that ended in a cut
   P.init() P.tick(10)
   check(has(P.screen_text(), "Setup portal open on the ESP32"), "rxwin: ER PORTAL to it ignored, HELLO's taken")
   count("silence")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 17. Late retry (RETRY, RETRYSET)
+
+do
+  local R = new_world({})
+  R.init() R.tick(45)
+  eq(R.sent("^RETRY"), 0, "late: Status doesn't ask while the sync is fine")
+  R.press("Late retry")
+  R.tick(5)
+  eq(R.roots[1].cur.subtitle, "Late retry", "late: page")
+  local s = R.screen_text()
+  check(has(s, "Late retry: off") and has(s, "Try again every 30 minutes") and has(s, "Wi-Fi off after 90 seconds"),
+    "late: the values")
+  check(has(s, "in flight") and has(s, "telemetry loss is possible") and has(s, "Off by default"), "late: the warning")
+  check(not has(s, "not saved yet"), "late: nothing changed yet")
+  local function change(k, i, n)
+    local b = {}
+    for _, o in ipairs(R.shown("button")) do if R.text_of(o) == "Change" then b[#b + 1] = o end end
+    eq(#b, 2, "late: two Change buttons")
+    R.mode = "callback" b[k].p.press() R.mode = "idle"
+    check(R.modal() and R.modal().kind == "menu", "late: a menu")
+    eq(#R.modal().p.values, n, "late: its choices")
+    local at = R.modal().p.get()
+    R.close_modal("set", i)
+    R.tick(1)
+    return at
+  end
+  local function toggle(v)
+    local tg = R.shown("toggle")[1]
+    R.mode = "callback" tg.p.set(v) R.mode = "idle"
+    R.tick(1)
+  end
+  toggle(1)
+  eq(change(1, 1, 11), 5, "late: the menu starts at the value now (30 min)")
+  eq(change(2, 9, 9), 5, "late: the menu starts at the value now (90 s)")
+  s = R.screen_text()
+  check(has(s, "Late retry: on") and has(s, "every 5 minutes") and has(s, "after 150 seconds") and has(s, "not saved yet"),
+    "late: changed on the page")
+  eq(R.sent("^RETRYSET"), 0, "late: nothing sent before Save")
+  -- refused: the values stay, unsaved; WAIT is ridden out
+  for _, x in ipairs({ { "BUSY", "firmware update" }, { "STORE", "nothing changed" }, { "UNAVAIL", "the late retry can't be changed" },
+    { "RANGE", "refused these values" }, { "UNKNOWN", "no late retry: update it" } }) do
+    R.esp.force.RETRYSET = { x[1] }
+    R.press("Save") R.tick(3)
+    s = R.screen_text()
+    check(has(s, x[2]) and has(s, "every 5 minutes") and has(s, "not saved yet"), "late: ER " .. x[1])
+  end
+  eq(R.esp.late[1], 0, "late: still off on the ESP32")
+  R.esp.force.RETRYSET = { "WAIT" }
+  local n0 = R.sent("^RETRYSET 1 5 150$")
+  R.press("Save") R.tick(1)
+  check(R.find("button", "Save").cur.active == false and R.shown("toggle")[1].cur.active == false, "late: inactive while saving")
+  R.tick(20)
+  eq(R.sent("^RETRYSET 1 5 150$") - n0, 2, "late: RETRYSET, again after ER WAIT")
+  s = R.screen_text()
+  check(has(s, "Saved: late retry on, every 5 min, 150 s at most.") and not has(s, "not saved yet"), "late: saved")
+  -- no reply: the ESP32's own values are read again
+  toggle(0)
+  R.esp.drop = 3
+  R.press("Save") R.tick(80)
+  s = R.screen_text()
+  check(has(s, "may still do it") and has(s, "Late retry: off") and not has(s, "not saved yet"), "late: no reply: read again")
+  eq(R.esp.log[#R.esp.log], "RETRY", "late: RETRY after the TIMEOUT")
+  R.press("Save") R.tick(5)
+  check(has(R.screen_text(), "Saved: late retry off."), "late: saved off")
+  -- left while saving: the reply touches no page, its result is said
+  toggle(1)
+  R.esp.drop = 1
+  R.press("Save") R.tick(1) R.press("Back") R.tick(30)
+  check(R.find("button", "Sync now") ~= nil and has(R.screen_text(), "Saved: late retry on"), "late: left while saving")
+  -- a value between two choices stays until another is picked
+  R.esp.late = { 1, 31, 149 }
+  R.press("Late retry") R.tick(5)
+  check(has(R.screen_text(), "every 31 minutes") and has(R.screen_text(), "after 149 seconds"), "late: 31, 149")
+  eq(change(1, 5, 11), 5, "late: the menu starts at the choice below")
+  R.press("Back") R.tick(3)
+  eq(R.esp.bad_requests, 0, "late: every line valid")
+  check(R.all_runs_zero(), "late: run() returned 0")
+  count("ui: late retry")
+end
+
+do -- an older firmware; no answer, then Try again
+  local R = new_world({})
+  R.esp.noretry = true
+  R.init() R.tick(45)
+  R.press("Late retry") R.tick(5)
+  check(has(R.screen_text(), "This ESP32 firmware has no late retry: update it."), "late: older firmware")
+  check(R.find("button", "Save") == nil and #R.shown("toggle") == 0, "late: older firmware: nothing to change")
+  R.esp.noretry, R.esp.online = nil, false
+  R.press("Try again") R.tick(200)
+  check(has(R.screen_text(), "Asking the ESP32") and has(R.screen_text(), "No reply yet"), "late: a silence is said")
+  R.tick(150)
+  check(has(R.screen_text(), "No answer from the ESP32."), "late: no answer")
+  R.esp.online = true
+  R.press("Try again") R.tick(5)
+  check(has(R.screen_text(), "Late retry: off") and R.find("button", "Save") ~= nil, "late: answers again")
+  count("ui: late retry")
+end
+
+do -- Status after it gave up: says whether a late retry follows, asks RETRY once
+  local function status(late, synced, noretry)
+    local R = new_world({})
+    R.esp.state, R.esp.synced, R.esp.late, R.esp.noretry = "GAVEUP", synced, late, noretry
+    R.init() R.tick(200)
+    return R, R.sent("^RETRY$"), has(R.screen_text(), "gave up for now, late retry every " .. late[2] .. " min"),
+      has(R.screen_text(), "gave up (no network answered)")
+  end
+  local R, asked, later, gave = status({ 1, 45, 90 }, "0")
+  check(asked == 1 and later and not gave, "status, GAVEUP: a late retry follows")
+  R.press("Wipe") R.close_modal("confirm") R.tick(100)
+  check(has(R.screen_text(), "gave up (no network answered)"), "status, GAVEUP: the wipe switched it off")
+  R, asked, later, gave = status({ 0, 45, 90 }, "0")
+  check(asked == 1 and not later and gave, "status, GAVEUP: late retry off")
+  R, asked, later, gave = status({ 1, 45, 90 }, "0", true)
+  check(asked == 1 and not later and gave, "status, GAVEUP: older firmware")
+  R, asked, later, gave = status({ 1, 45, 90 }, "1")
+  check(asked == 0 and not later and gave, "status, GAVEUP after a sync: no late retry")
+  -- an error isn't "no late retry": asked again, and STATUS goes on meanwhile
+  R = new_world({})
+  R.esp.state, R.esp.synced, R.esp.late, R.esp.force.RETRY = "GAVEUP", "0", { 1, 45, 90 }, {}
+  for i = 1, 200 do R.esp.force.RETRY[i] = "INTERNAL" end
+  R.init() R.tick(200)
+  local r0, s0 = R.sent("^RETRY$"), R.sent("^STATUS$")
+  R.tick(400)
+  local r1, s1 = R.sent("^RETRY$") - r0, R.sent("^STATUS$") - s0
+  check(r1 >= 1 and s1 >= r1 - 1 and s1 >= 1, "status, GAVEUP: RETRY refused: both go on: " .. r1 .. " " .. s1)
+  R.esp.force.RETRY = nil
+  R.tick(600)
+  check(has(R.screen_text(), "late retry every 45 min"), "status, GAVEUP: answered later: said")
+  count("ui: late retry")
 end
 
 print(string.format("  Lua heap high-water mark: %d KB (harness included)", C.mem_peak_kb // 1))

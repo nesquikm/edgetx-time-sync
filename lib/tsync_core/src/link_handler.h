@@ -103,8 +103,10 @@ struct TimeNow {
   uint32_t usec;     // ... and microseconds (0..999999)
   int64_t lastSync;  // Unix seconds of the last NTP sync, 0 if none
   // The sync schedule has stopped trying: no window is open (state GAVEUP,
-  // NONETS or DONE; no attempt runs or is due) until SYNC, a list change or
-  // a restart opens one. False while a window is open (IDLE, CONNECT, NTP).
+  // NONETS or DONE; no attempt runs or is due) and no late retry is
+  // scheduled, until SYNC, a list change or a restart opens one. False while
+  // a window is open (IDLE, CONNECT, NTP) or a late retry is scheduled
+  // (GAVEUP): SyncMachine::stillTrying().
   // TIME's age field says it when utc is 0.
   bool gaveUp;
 };
@@ -146,7 +148,8 @@ class LinkHost {
   // DIAG: what the sync schedule is doing (read-only).
   virtual void diag(Diag& d) = 0;
   // TIME: read the clock now. The default takes STATUS's data (whole
-  // seconds); the firmware reads the system clock.
+  // seconds; a late retry isn't known there); the firmware reads the system
+  // clock.
   virtual void timeNow(TimeNow& t);
   virtual ScanStart startScan() = 0;
   virtual ScanState scanState() = 0;
@@ -160,6 +163,9 @@ class LinkHost {
   // running attempt is over). Waking a schedule parked with no networks
   // (NoNetworks) is the firmware's job too.
   virtual void listChanged() = 0;
+  // The late retry's settings changed (RETRYSET, WIPE): give them to the
+  // schedule.
+  virtual void lateRetryChanged() {}
   // Right before a command that may write flash (the firmware waits for the
   // NMEA task's next sentence pair here), and the time it took.
   virtual void beforeFlashWrite() {}
@@ -283,7 +289,9 @@ class Handler {
     UApply,
     UAbort,
     Time,
-    RxWin
+    RxWin,
+    Retry,
+    RetrySet
   };
   static Cmd command(const Frame& f);
   static bool changes(Cmd c);
@@ -309,6 +317,8 @@ class Handler {
   size_t doAdd(const Frame& f);
   size_t doMove(Cmd c, const Frame& f);
   size_t doPpwSet(const Frame& f);
+  size_t doRetry(const Frame& f);
+  size_t doRetrySet(const Frame& f);
   size_t doUInfo(const Frame& f);
   size_t doUBegin(const Frame& f);
   size_t doUData(const Frame& f);

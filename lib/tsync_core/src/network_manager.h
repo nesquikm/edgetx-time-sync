@@ -28,6 +28,10 @@
 // and not overwritten: every list change is refused (Unavailable) except
 // forgetAll() and wipe(), so going back to an older firmware and forward
 // again loses nothing by accident.
+// The late retry's settings (late_retry.h) live here too, so wipe() resets
+// them with the rest: absent = the compile-time defaults, unreadable or
+// invalid = off. An invalid blob may be overwritten (there is nothing to
+// protect); a store that can't be read allows no change until wipe().
 // Every change is made on a copy, stored, and only then made current: if the
 // storage write fails, nothing changes (StoreFailed).
 #pragma once
@@ -35,6 +39,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "late_retry.h"
 #include "portal_networks.h"
 
 namespace tsync {
@@ -59,12 +64,16 @@ class NetStore {
   virtual Read loadPwMarker() { return Read::Absent; }
   virtual bool setPwMarker() { return true; }
   virtual bool clearPwMarker() { return true; }
+  // The late retry's settings blob, as loadList() / saveList(). The defaults
+  // are a store without it.
+  virtual Read loadLateRetry(uint8_t*, size_t, size_t*) { return Read::Absent; }
+  virtual bool saveLateRetry(const uint8_t*, size_t) { return false; }
   // "The Wi-Fi driver's single network was imported (or deliberately
   // dropped)": survives wipe(), so a wiped list is never refilled from it.
   virtual bool migrated() = 0;
   virtual bool setMigrated() = 0;
-  // Erases the list, the portal password and its marker (not the migrated
-  // flag).
+  // Erases the list, the portal password and its marker, and the late
+  // retry's settings (not the migrated flag).
   virtual bool wipe() = 0;
 };
 
@@ -92,7 +101,9 @@ enum class NetResult : uint8_t {
   StoreFailed,      // nothing changed
   Unavailable,      // storage unreadable at load: no changes allowed
   Unchanged,        // nothing written: addOrUpdate, saved with this password already;
-                    // commitSave, first setup and the SSID is saved already
+                    // commitSave, first setup and the SSID is saved already;
+                    // setLateRetry, the same settings
+  RetryRange,       // late retry: interval or hard cap out of range
 };
 
 // A short English description, for pages and logs.
@@ -111,10 +122,11 @@ enum class Migration : uint8_t {
 
 class NetworkManager {
  public:
-  // compiledPortalPw: TSYNC_PORTAL_PASSWORD, or nullptr.
-  NetworkManager(NetStore& store, const char* compiledPortalPw);
+  // compiledPortalPw: TSYNC_PORTAL_PASSWORD, or nullptr. lateDefault: the
+  // compile-time late retry settings.
+  NetworkManager(NetStore& store, const char* compiledPortalPw, const LateRetry& lateDefault = LateRetry());
 
-  // Reads the list and the password. The returned status is about the list:
+  // Reads the list, the password and the late retry's settings. The returned status is about the list:
   // Ok, Corrupt/UnknownVersion (list empty) or, with `unavailable`, unreadable.
   NetBlobStatus load(bool* unavailable = nullptr);
 
@@ -153,7 +165,14 @@ class NetworkManager {
   NetResult setPortalPassword(const char* a, size_t alen, const char* b, size_t blen);
   NetResult clearPortalPassword();
 
-  // Recovery: list and portal password gone, migration marked done.
+  // --- the late retry ---
+  const LateRetry& lateRetry() const { return late_; }
+  // Ok (stored), Unchanged (the same already: no flash write), RetryRange,
+  // StoreFailed or Unavailable.
+  NetResult setLateRetry(const LateRetry& r);
+
+  // Recovery: list and portal password gone, the late retry back to its
+  // defaults, migration marked done.
   NetResult wipe();
 
   // First boot of this firmware: the network the old firmware kept in the
@@ -173,6 +192,9 @@ class NetworkManager {
   bool unavailable_;
   bool locked_;
   char stored_[kPortalPwMax + 1];
+  const LateRetry lateDefault_;
+  LateRetry late_;
+  bool lateUnreadable_;
 };
 
 }  // namespace tsync

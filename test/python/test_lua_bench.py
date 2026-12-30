@@ -10,7 +10,12 @@ import importlib.util
 import os
 import pathlib
 import re
+import select
+import shlex
+import shutil
 import tempfile
+import time
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -151,6 +156,47 @@ class Tty(unittest.TestCase):
         finally:
             os.close(slave)
             os.close(master)
+
+
+CXX = shlex.split(os.environ.get("CXX", "c++"))[0]
+
+
+@unittest.skipUnless(shutil.which(CXX), "no C++ compiler")
+class Emulator(unittest.TestCase):
+    """test/hw/esp32_emu.cpp builds from EMU_SRC, and keeps the late retry's settings."""
+
+    def ask(self, fd, rid, *tokens):
+        os.write(fd, ll.encode_line(rid, list(tokens)))
+        head = b"TS1 %s " % ll.format_id(rid).encode()
+        got, end = b"", time.monotonic() + 5
+        while time.monotonic() < end:
+            if select.select([fd], [], [], 0.1)[0]:
+                got += os.read(fd, 512)
+            for line in got.split(b"\n")[:-1]:  # auto mode's junk comes before the first reply
+                if line.startswith(head):
+                    return line[len(head):].split(b"*")[0].decode()
+        self.fail("no reply to %s: %r" % (tokens[0], got[-200:]))
+
+    def test_late_retry_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(work=d, emu_fw="1.0+emu", trial_s=20, boot_ms=50)
+            p, port = lb.start_emu(a, os.path.join(d, "emu.log"))
+            try:
+                fd = lb.open_tty(port)
+                try:
+                    time.sleep(0.3)  # past its boot
+                    self.assertEqual(self.ask(fd, 1, "RETRY"), "OK 0 30 90")
+                    self.assertEqual(self.ask(fd, 2, "RETRYSET", "1", "31", "60"), "OK 1 31 60")
+                    self.assertEqual(self.ask(fd, 3, "RETRY"), "OK 1 31 60")
+                    time.sleep(0.6)  # the link's flash pacing (500 ms)
+                    self.assertTrue(self.ask(fd, 4, "WIPE", "ERASE").startswith("OK"))
+                    self.assertEqual(self.ask(fd, 5, "RETRY"), "OK 0 30 90")
+                finally:
+                    lb.close_tty(fd)
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+                p.stdout.close()
 
 
 if __name__ == "__main__":

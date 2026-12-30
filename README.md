@@ -71,7 +71,8 @@ from reading the v3.0.0-rc1 `rtc.cpp`, untested). Every route (GPS port, LUA-onl
 ```
 
 1. At power-up the ESP32 joins a known Wi-Fi network at **8.5 dBm** transmit power, asks NTP for the time, and
-   **switches Wi-Fi off**. That normally takes a few seconds.
+   **switches Wi-Fi off**. That normally takes a few seconds. If it fails, it tries once more and then leaves Wi-Fi off
+   until the next power-up, unless you switch the [late retry](docs/wifi-setup.md#late-retry) on.
 2. From then on it hands the radio UTC from its own clock: as an NMEA GPS (status `V` until it has synced, then `A`;
    GGA always carries fix quality 0, so the radio never shows a fake position), as an answer to a Lua script, or as
    a CRSF frame.
@@ -200,7 +201,9 @@ All at tag v2.12.6:
   [what to expect](#what-to-expect)). For second-exact time, use the CLI `set rtc` over USB.
 - **Nothing happens in the first ~60 s** after the radio boots. After that the radio checks once a minute. The
   LUA-only route can take a few minutes after power-on ([why](docs/lua-only-route.md#when-the-clock-gets-corrected)).
-- No Wi-Fi known at the field and no phone hotspot means no sync.
+- No Wi-Fi known at the field and no phone hotspot means no sync. A hotspot switched on after the two power-up
+  attempts (over after about a minute when no network is in range, est. from the code) is too late, unless you use *Sync now*, power-cycle, or have the
+  [late retry](docs/wifi-setup.md#late-retry) on.
 - The radio keeps whole seconds only, and the sentence takes ~0.1 s to arrive, so even a fresh correction lands
   up to about 1 s behind. That is irrelevant next to the 20 s threshold.
 - Time zone and DST are the radio's settings, not ours.
@@ -211,6 +214,9 @@ All at tag v2.12.6:
   measured; the Arduino core waits 10 s at most), at most 30 s of joins
   however many networks are known, and the 30 s NTP timeout). The setup portal, which only runs when you ask for
   it, is separate.
+- The **[late retry](docs/wifi-setup.md#late-retry)** (off by default) goes on after those 3 minutes: if the power-up
+  sync failed, one more attempt every 30 minutes (adjustable) until the first sync. A retry can switch Wi-Fi on in
+  flight; a small telemetry loss is possible.
 - At most **5 networks** in the portal (a full list refuses new ones), and up to 3 of the known networks in range get
   a full 10 s join per attempt (30 s budget).
 - NMEA years run 2000–2099. This build (Arduino-ESP32 2.x) uses a 32-bit `time_t`, so **any** build of it stops
@@ -239,7 +245,7 @@ All at tag v2.12.6:
 | Never connects | The SSID/password; it must be 2.4 GHz (the ESP32-C3 has no 5 GHz) and not hidden. The USB log shows the scan (`known in range`) and each network tried in order. `none of the known networks in range`: too weak (below `TSYNC_WIFI_MIN_RSSI`) or not there. Antenna inside the shell: try the XIAO's external antenna |
 | Joins the "wrong" network | Networks are tried in priority order, not by signal: `secrets.h` in file order, then the portal's (order on *Saved networks*, Up/Down) |
 | Portal says "The list is full" | Five networks saved: forget one on *Saved networks* first |
-| Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](docs/wifi-setup.md#forgot-the-portal-password)); erases the portal's networks too |
+| Forgot the portal password | Bench only: BOOT within 3 s of power-up, held 10 s ([details](docs/wifi-setup.md#forgot-the-portal-password)); erases the portal's networks too and resets the late retry |
 | `[portal] the stored setup password is unreadable, invalid or lost: portal disabled` | Flash damage or an old/odd value: do the BOOT 10 s reset |
 | `saved network list has an unknown (newer) format` | Written by a newer firmware: kept, but not used; *Forget all* (or the BOOT reset) clears it |
 | Can't open the portal in the radio | The radio tool's *Open setup portal*. The power-toggle trick needs a port with *Port power*, and the diode if the radio's TX is wired to the ESP32; toggle OFF→ON 3×, each OFF ≥ 2 s and each ON ≥ 1 s but under 2 s; measure that the 5 V really switches; SuperMini: try each OFF for 5 s; otherwise use BOOT on the bench ([wifi-setup.md](docs/wifi-setup.md#opening-the-portal)) |
@@ -248,7 +254,7 @@ All at tag v2.12.6:
 | Radio tool: "The Wi-Fi setup portal is open" | The setup portal is running (power trick, BOOT or the tool's button); the tool reconnects after the ESP32 restarts (≤ 10 min) |
 | Radio tool *Test*: "refused the login: wrong password?" | The access point rejected the handshake (Wi-Fi driver reasons 14, 23, 202): add the network again with the right password |
 | Radio tool *Test*: "didn't finish the login in time: weak signal, or a wrong password?" | The handshake timed out (driver reasons 15, 204): a weak signal does that with the right password too (reason 15 at −66 dBm on the bench). Move the ESP32 or the access point closer; if it repeats at a good signal, add the network again with the right password. (v0.1.0 said "wrong password?" for these as well) |
-| Radio tool: "No reply yet" (… busy) | Normal for up to ~11 s while a sync attempt starts (after *Sync now*, power-up, adding the first network, and 30 s after a failed attempt): the tool asks again by itself. A change (*Up*, *Forget* ...) that got "No reply yet ... may still do it" may have been done: check the list before repeating it |
+| Radio tool: "No reply yet" (… busy) | Normal for up to ~11 s while a sync attempt starts (after *Sync now*, power-up, adding the first network, 30 s after a failed attempt, and at a late retry if you switched it on): the tool asks again by itself. A change (*Up*, *Forget* ...) that got "No reply yet ... may still do it" may have been done: check the list before repeating it |
 | Radio tool *Test*: the difference stays over 20 s | *Adjust RTC* ON (the tool warns when the saved settings say OFF); on one connector switch the port back to GPS and wait 2–3 minutes; on two connectors the GPS port = GPS and its RX wire from GPIO21; EdgeTX checks at most once a minute and not in the first minute after power-on |
 | Radio tool: "Wi-Fi is busy" | A sync attempt or a scan is running: try again when the status shows Wi-Fi off. *Add from scan* ("waiting to scan") and *Update* ("retrying") wait by themselves |
 | Update: the file is greyed out | Its reason is shown: use `firmware-<env>.bin` for **your** board (not `merged-*.bin` or `update-*.bin`, which are for USB, not a CRSF build); a too-big or damaged file needs a fresh copy |

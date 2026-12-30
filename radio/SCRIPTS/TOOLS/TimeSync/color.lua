@@ -86,7 +86,7 @@ local SCAN_POLL = 50 -- ticks between SCANR 0 while the scan runs
 local SCAN_GIVEUP = 1500 -- ticks from SCAN's OK: the firmware ends a link scan after 12 s
 -- No reply at all for this long = "No answer from the ESP32" (spec §5, When the ESP32 can't
 -- answer): a sync attempt's start keeps the ESP32 silent for ~3-8 s, at most ~11 s, after SYNC,
--- after a network is added to an empty list, at power-up and 30 s after a failed attempt.
+-- after a network is added to an empty list, at power-up, 30 s after a failed attempt and at a late retry.
 local SILENCE = 1500
 
 local link, client, fatal
@@ -104,6 +104,7 @@ local S = {
   nets = nil, nets_n = 0, nets_loading = false, nets_restarts = 0, loading = nil, loading_n = 0,
   scan = nil, add = nil, gen = 0, saving = false,
   upd = nil, xfer = nil, ask_cancel = false,
+  late = nil, retry = nil, -- the Late retry page; RETRY's last answer (false: that firmware has none)
   test = nil, garbled = false, howto_shown = false, howto = nil, howto_found = nil, howto_last = nil,
 }
 -- Secrets being typed: locals, set by the textEdit callbacks, cleared right after sending or
@@ -258,7 +259,7 @@ end
 -- setup portal is open (then every request gets ER PORTAL until it restarts).
 -- No reply is "busy", not "gone", until SILENCE ticks passed without any reply (client.heard):
 -- only then S.noanswer (the "No answer" hints, What to check). patient = true (commands safe to
--- run twice: HELLO, STATUS, NET, SCAN, SCANR, SYNC, UINFO): a TIMEOUT before that sends the
+-- run twice: HELLO, STATUS, NET, RETRY, SCAN, SCANR, SYNC, UINFO): a TIMEOUT before that sends the
 -- request again (a new id) instead of reaching cb.
 local send
 send = function(cmd, fields, cb, patient)
@@ -312,7 +313,7 @@ end
 -- reply: send), the What-to-check page opens by itself (once per session; later from its button).
 local function on_hello(res)
   if res.ok == "1" then
-    S.hello = res
+    S.hello, S.retry = res, nil -- (the settings may have changed in the setup portal)
   elseif res.err == "TIMEOUT" and S.noanswer and not S.howto_shown and S.screen == "status" then
     S.howto_shown = true
     go("howto")
@@ -325,7 +326,15 @@ local function poll_status(now)
   S.last_poll = now
   if not S.hello then
     send("HELLO", {}, on_hello, true)
+  elseif S.retry == nil and not S.retry_later and S.status and S.status.state == "GAVEUP" and S.status.synced == "0" then
+    -- gave up without a sync: is a late retry on? (asked until it is answered)
+    send("RETRY", {}, function(res)
+      if res.ok == "1" then S.retry = res elseif res.err == "UNKNOWN" or res.err == "BADREPLY" then S.retry = false
+      else S.retry_later = true end -- not answered: STATUS first, then ask again
+      if S.retry ~= nil then S.last_poll = nil end
+    end, true)
   else
+    S.retry_later = nil
     send("STATUS", {}, on_status, true)
   end
 end
@@ -391,7 +400,12 @@ local STATUS_ROWS = {
     if ago >= 0 then s = s .. string.format(" (%d min ago)", ago // 60) end
     return s
   end,
-  function() return "Sync schedule: " .. (STATE_TEXT[st("state") or ""] or "-") end,
+  function()
+    if S.retry and S.retry.on == "1" and st("state") == "GAVEUP" and st("synced") == "0" then
+      return "Sync schedule: gave up for now, late retry every " .. S.retry.min .. " min"
+    end
+    return "Sync schedule: " .. (STATE_TEXT[st("state") or ""] or "-")
+  end,
   function()
     local src = st("src")
     if not src or src == "-" then return "Network: none" end
@@ -435,12 +449,13 @@ local function do_wipe()
   lvgl.confirm({
     title = "Wipe",
     message = "Erase the portal's network list and the portal password? Networks from " ..
-      "secrets.h stay. The next portal session is an OPEN first setup: whoever saves a " ..
-      "network first chooses the password.",
+      "secrets.h stay. The late retry goes back to its default. The next portal session is an " ..
+      "OPEN first setup: whoever saves a network first chooses the password.",
     confirm = function()
       send("WIPE", { "ERASE" }, function(res)
-        S.msg = res.ok == "1" and "Wiped: portal list and portal password erased." or err_text(res)
-        S.last_poll = nil
+        S.msg = res.ok == "1" and "Wiped: portal list and portal password erased, late retry at its default." or
+          err_text(res)
+        S.last_poll, S.retry = nil, nil
       end)
     end,
   })
@@ -478,6 +493,35 @@ local function msg_label(pg)
   pg:label({ text = function() return S.msg end, w = W, color = COLOR_THEME_WARNING })
 end
 
+-- A button with what it does in grey: beside it, or above it on a narrow screen (with keys only, the
+-- page scrolls just far enough to show the button, so a text below it could stay hidden).
+local function action(pg, name, text, press)
+  local b = { text = name, w = 250, press = function() press() return 0 end }
+  if NARROW then
+    pg:label({ w = W, color = COLOR_THEME_DISABLED, text = name .. ": " .. text })
+    pg:button(b)
+  else
+    rows(pg, { { "button", b }, { "label", { w = IW - lvgl.PAD_MEDIUM - 250, color = COLOR_THEME_DISABLED, text = text } } })
+  end
+end
+
+-- The Status page's buttons, Wipe last. Those that switch Wi-Fi on say so.
+local ACTIONS = {
+  { "Test", "Syncs now, shows every step, then checks the radio's clock. Switches Wi-Fi on: not in flight.",
+    function() go("test") end },
+  { "Sync now", "Gets the time from the internet now. Switches Wi-Fi on: not in flight.", do_sync },
+  { "Networks", "The Wi-Fi networks the ESP32 knows: add, forget, change their order. A scan switches Wi-Fi on, " ..
+    "and so can a change to the list: not in flight.", function() go("nets") end },
+  { "Late retry", "If the sync after power-up failed, try again every few minutes. Off by default.",
+    function() go("late") end },
+  { "Open setup portal", "Switches on the ESP32's own Wi-Fi (TimeSync-Setup), to set it up from a phone. Not in flight.", do_portal },
+  { "Portal password", "The password of that setup Wi-Fi.", function() go("ppw") end },
+  { "Update firmware", "Installs new ESP32 firmware from the SD card. Takes about 4 minutes.",
+    function() go("update") end },
+  { "Wipe", "Erases the ESP32's saved networks and portal password and resets the late retry. Asks first. " ..
+    "Nothing on the radio changes.", do_wipe },
+}
+
 local function build_status()
   local pg = lvgl.page({
     title = "TimeSync",
@@ -501,17 +545,7 @@ local function build_status()
     visible = function() return not S.noanswer and not S.portal_open end })
   for _, f in ipairs(STATUS_ROWS) do data:label({ text = f, w = IW }) end
   msg_label(pg)
-  rows(pg, {
-    { "button", { text = "Test", w = 110, press = function() go("test") return 0 end } },
-    { "button", { text = "Sync now", w = 160, press = function() do_sync() return 0 end } },
-    { "button", { text = "Networks", w = 160, press = function() go("nets") return 0 end } },
-    { "button", { text = "Portal password", w = 200, press = function() go("ppw") return 0 end } },
-  })
-  rows(pg, {
-    { "button", { text = "Open setup portal", w = 250, press = function() do_portal() return 0 end } },
-    { "button", { text = "Wipe", w = 170, press = function() do_wipe() return 0 end } },
-    { "button", { text = "Update firmware", w = 240, press = function() go("update") return 0 end } },
-  })
+  for _, a in ipairs(ACTIONS) do action(pg, a[1], a[2], a[3]) end
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -628,6 +662,15 @@ local function build_nets()
       rows(pg, items, { pad = lvgl.PAD_SMALL })
     end
   end
+  -- above the buttons: with keys only, the page scrolls no further than the last button
+  pg:label({ w = W, color = COLOR_THEME_DISABLED,
+    text = "The ESP32 tries the networks in range from the top: Up and Down change the order." })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED,
+    text = "Add from scan: switches Wi-Fi on for a few seconds and lists the networks in range. " ..
+      "Add by name: type the name, for a network that isn't in range now. " ..
+      "After a failed sync, or with no network saved before, a change starts a sync (Wi-Fi on)." })
+  pg:label({ w = W, color = COLOR_THEME_DISABLED,
+    text = "Networks from secrets.h are compiled into the firmware: change them there." })
   msg_label(pg)
   rows(pg, {
     { "button", { text = "Add from scan", w = 200, press = function() go("scan") return 0 end } },
@@ -638,8 +681,6 @@ local function build_nets()
     end } },
     { "button", { text = "Reload", w = 140, press = function() load_nets() return 0 end } },
   })
-  pg:label({ w = W, color = COLOR_THEME_DISABLED,
-    text = "Networks from secrets.h are compiled into the firmware: change them there." })
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -907,6 +948,122 @@ local function build_ppw()
     { "button", { text = "Clear password", w = 200, press = function() do_ppw_clear() return 0 end } },
   }, { w = IW })
   msg_label(pg)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Late retry: RETRY reads the settings, RETRYSET saves them.
+
+-- The choices; a value between them (set in the setup portal) is shown and kept until another is picked.
+local LATE_MIN = { 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240 }
+local LATE_CAP = { 30, 45, 60, 75, 90, 105, 120, 135, 150 }
+
+-- Codes that mean something else here than ERRORS says
+local LATE_ERRORS = {
+  UNKNOWN = "This ESP32 firmware has no late retry: update it.",
+  BUSY = "The ESP32 is busy with a firmware update: try again in a minute.",
+  RANGE = "The ESP32 refused these values.",
+  UNAVAIL = "The ESP32's saved settings can't be read, so the late retry can't be changed. Restart the ESP32 and try again. " ..
+    "Wipe resets it too, but also erases the networks.",
+}
+
+local function late_err(res) return LATE_ERRORS[res.err] or err_text(res) end
+
+local function load_late()
+  local l = { state = "reading" }
+  S.late, S.dirty = l, true
+  send("RETRY", {}, function(res)
+    if S.late ~= l then return end -- the page was left (or is reading again) meanwhile
+    if res.ok == "1" then
+      S.retry, l.saved, l.state = res, res, "ready"
+      l.on, l.min, l.cap = res.on == "1", int(res.min), int(res.cap)
+    else
+      l.state, l.err = "error", late_err(res)
+      if res.err == "UNKNOWN" then S.retry = false end
+    end
+    S.dirty = true
+  end, true)
+end
+
+local function late_changed()
+  local l, r = S.late, S.late.saved
+  return (l.on ~= (r.on == "1") or l.min ~= int(r.min) or l.cap ~= int(r.cap))
+end
+
+local function save_late()
+  local l = S.late
+  local ok = send("RETRYSET", { l.on and "1" or "0", tostring(l.min), tostring(l.cap) }, function(res)
+    l.saving = false
+    if res.ok == "1" then
+      S.retry, l.saved = res, res
+      S.msg = res.on == "1" and string.format("Saved: late retry on, every %s min, %s s at most.", res.min, res.cap) or
+        "Saved: late retry off."
+    else
+      S.msg = late_err(res)
+      -- no usable reply: it may be saved or not, so show what the ESP32 has
+      if res.err == "TIMEOUT" or res.err == "BADREPLY" then
+        S.retry = nil
+        if S.late == l and S.screen == "late" then load_late() end
+      end
+    end
+  end)
+  if ok then S.msg, l.saving = "Saving...", true end
+end
+
+local function late_idle() return S.late ~= nil and not S.late.saving end
+
+-- One value of the page: its text and a Change button that opens the list of choices.
+local function late_choice(pg, key, choices, unit, title, text)
+  rows(pg, {
+    { "label", { w = 440, text = function() return string.format(text, S.late[key] or 0) end } },
+    { "button", { text = "Change", w = 130, active = late_idle, press = function()
+      local l, values, at = S.late, {}, 1
+      for i, v in ipairs(choices) do
+        values[i] = v .. unit
+        if v <= l[key] then at = i end
+      end
+      lvgl.menu({ title = title, values = values, get = function() return at end,
+        set = function(i) if choices[i] then l[key] = choices[i] end end })
+      return 0
+    end } },
+  })
+end
+
+local function build_late()
+  local pg = lvgl.page({
+    title = "TimeSync", subtitle = "Late retry",
+    back = function() go("status") end, flexFlow = lvgl.FLOW_COLUMN,
+  })
+  pg:label({ w = W, text = "If the ESP32 gets no time after power-up, it gives up. With the late retry on, it then " ..
+    "tries once more every few minutes until it has the time." })
+  pg:label({ w = W, color = COLOR_THEME_WARNING, text = "A retry can switch Wi-Fi on in flight; a small telemetry " ..
+    "loss is possible. Off by default." })
+  local l = S.late
+  if l.state == "reading" then
+    pg:label({ w = W, text = "Asking the ESP32..." })
+  elseif l.state == "error" then
+    pg:label({ w = W, color = COLOR_THEME_WARNING, text = l.err })
+  else
+    rows(pg, {
+      { "toggle", { active = late_idle, get = function() return S.late.on and 1 or 0 end,
+        set = function(v) S.late.on = v == 1 end }, TOGGLE_ROOM },
+      { "label", { w = math.min(400, IW - lvgl.PAD_MEDIUM - TOGGLE_ROOM),
+        text = function() return S.late.on and "Late retry: on" or "Late retry: off" end } },
+    })
+    late_choice(pg, "min", LATE_MIN, " min", "Try again every", "Try again every %d minutes")
+    late_choice(pg, "cap", LATE_CAP, " s", "Hard cap", "Hard cap: Wi-Fi off after %d seconds")
+    pg:label({ w = W, color = COLOR_THEME_DISABLED,
+      text = "A Wi-Fi scan still running at the cap can take up to ~10 s more." })
+    pg:label({ w = W, text = function() return late_idle() and late_changed() and "Changed, not saved yet." or "" end })
+  end
+  msg_label(pg)
+  local items = {}
+  if l.state == "ready" then
+    items[1] = { "button", { text = "Save", w = 160, active = late_idle, press = function() save_late() return 0 end } }
+  elseif l.state == "error" then
+    items[1] = { "button", { text = "Try again", w = 160, press = function() S.msg = "" load_late() return 0 end } }
+  end
+  items[#items + 1] = { "button", { text = "Back", w = 160, press = function() go("status") return 0 end } }
+  rows(pg, items)
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -1299,7 +1456,8 @@ end
 -- ---------------------------------------------------------------------------------------------
 
 local BUILD = { status = build_status, nets = build_nets, scan = build_scan, add = build_add, ppw = build_ppw,
-  update = build_update, updating = build_updating, test = build_test, howto = build_howto }
+  update = build_update, updating = build_updating, test = build_test, howto = build_howto,
+  late = build_late }
 
 local function build()
   lvgl.clear()
@@ -1314,6 +1472,7 @@ local function build()
       if load_upd() then ask_uinfo() end
     end
     if S.screen == "test" then start_test() end
+    if S.screen == "late" then load_late() S.dirty = false end
     if S.screen == "howto" then enter_howto() end
   end
   BUILD[S.screen]()

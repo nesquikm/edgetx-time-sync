@@ -103,9 +103,12 @@ priority, the CRSF settings, the portal's SSID and the BOOT-button window), over
 | Option | Default | Meaning |
 |---|---|---|
 | `TSYNC_WIFI_TX_POWER` | `WIFI_POWER_8_5dBm` | Wi-Fi TX power. Lower = less RF near the ELRS module and smaller current peaks |
-| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 30 | Sync attempts per power-up, and the pause between them |
-| `TSYNC_WIFI_WINDOW_S` | 150 | Hard limit: Wi-Fi is forced off this long after start-up (~3 s after power-up) or after a re-sync starts |
+| `TSYNC_MAX_ATTEMPTS` / `TSYNC_RETRY_INTERVAL_S` | 2 / 30 | Sync attempts per power-up, and the pause between them. A late retry (below) comes on top, with one attempt |
+| `TSYNC_WIFI_WINDOW_S` | 150 | Hard limit: Wi-Fi is forced off this long after start-up (~3 s after power-up) or after a re-sync starts. A late retry has its own, `TSYNC_LATE_RETRY_CAP_S` |
 | `TSYNC_RESYNC_HOURS` | 0 (never) | Periodic re-sync while powered. ⚠️ Switches Wi-Fi on at random moments, possibly mid-flight |
+| `TSYNC_LATE_RETRY` | 0 (off) | Late retry: 1 = after the power-up attempts gave up, one more every `TSYNC_LATE_RETRY_MIN` minutes until the first sync. ⚠️ A retry can switch Wi-Fi on in flight; a small telemetry loss is possible. This and the next two are only the defaults: the [setup portal](wifi-setup.md#late-retry) and the Lua link change them without a rebuild |
+| `TSYNC_LATE_RETRY_MIN` | 30 | Minutes from giving up to the next late retry (5..240) |
+| `TSYNC_LATE_RETRY_CAP_S` | 90 | Hard cap: Wi-Fi is forced off this long after a late retry starts (30..150), plus up to ~10 s for a scan still running |
 | `TSYNC_NMEA_PERIOD_MS` | 100 | Sentence pair interval. The line must never be silent for ~200 ms ([why](../README.md#what-the-edgetx-source-taught-us)); a pair takes ~82 ms |
 | `TSYNC_TX_PIN` | 21 | NMEA output pin of the two-connector install (and the CRSF builds' bay pin) |
 | `TSYNC_LED_PIN` | 8 on SuperMini, none on XIAO | Status LED (the XIAO has no user LED) |
@@ -120,15 +123,16 @@ priority, the CRSF settings, the portal's SSID and the BOOT-button window), over
 | `TSYNC_LUA_LINK` | 1 (0 in CRSF builds) | The Lua link (the radio tools and the LUA-only route). 0 compiles it out (such an image is marked `NOLINK`, and the radio won't install it over the link: it would lose the link) |
 | `TSYNC_LINK_AUTO_NMEA` / `TSYNC_LINK_AUTO_HOLD_S` | 1 (0 in CRSF builds) / 90 | One-connector auto mode: the link's TX pin (GPIO6) carries NMEA from power-up until a valid link request, and again after this many seconds without one (66..3600) ([details](lua-link.md#11-auto-mode-nmea-on-the-links-tx-pin-until-a-link-client-talks)) |
 | `TSYNC_LINK_RX_PIN` / `TSYNC_LINK_TX_PIN` | 20 / 6 | Lua link pins (UART0 through the GPIO matrix; [electrical.md §1.9](electrical.md#19-pins-on-the-esp32) explains the choice) |
-| `TSYNC_FW_VERSION` | "0.2.3" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
+| `TSYNC_FW_VERSION` | "0.3.0" | Reported to the radio's tool and stamped into the image descriptor (plus "+<commit>" when built from git, and "-dirty" if the work tree had uncommitted changes). A release tag `vX.Y.Z` must equal it |
 | `TSYNC_UPDATE_TRIAL_S` | 300 | A firmware installed over the Lua link rolls back unless a link request confirms it within this many seconds (60..3600) |
 
 **Status LED (SuperMini):** flicker for 3 s after power-up = "press BOOT now for the portal" (skipped when quick
 power-ups open the portal, and after a software restart: an update's `UAPPLY` or the portal's end); steady while BOOT is held, then a second of fast flashing = portal password and networks
 erased; fast blink = connecting / NTP, or a scan for the radio's tool; slow blink = setup portal; a short blip every 3 s =
-synced; a double blip every 3 s = not synced (no network, gave up, or the 30 s pause before the second attempt).
+synced; a double blip every 3 s = not synced (no network, gave up, waiting for a [late retry](wifi-setup.md#late-retry), or the 30 s pause before the second attempt).
 
-**Power:** Wi-Fi is on only for the few seconds a sync takes, then off. The ESP32 can't deep-sleep afterwards,
+**Power:** Wi-Fi is on only for the few seconds a sync takes, then off (after a failed power-up sync, with the late
+retry on, again for each retry). The ESP32 can't deep-sleep afterwards,
 because the radio needs the steady NMEA stream to keep its GPS port locked and to re-check its clock every minute.
 With the radio off, the ESP32 should be unpowered anyway (🟡 to be confirmed by the "radio off" and "off but
 charging" measurements of [the measuring procedure](electrical.md#2-measure-before-you-plug-in)).

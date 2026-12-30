@@ -3,7 +3,8 @@
 -- It asks the ESP32 for TIME over the LUA port (docs/lua-link.md section 4) and hands the answer to
 -- EdgeTX as a Date telemetry value: with Adjust RTC on, EdgeTX sets its clock. About every 65 s until
 -- the clock is confirmed right, then once an hour; from the start again whenever EdgeTX reloads it.
--- No time on the ESP32 yet: every 20 s while it still tries, hourly once it gave up (TIME's age 1).
+-- No time on the ESP32 yet: every 20 s while it still tries (also while it waits for a late retry),
+-- hourly once it gave up (TIME's age 1).
 -- Each model needs the sensor: id 0x5453, subId 0, instance 1 (type Custom, any name, e.g. "Date").
 -- Kept small on purpose: it also runs on monochrome radios.
 
@@ -77,7 +78,7 @@ local function reply(l, now)
   if u and (#u < 10 or (#u == 10 and u <= "2147483647")) then
     nxt = now + push(tonumber(u), now)
   elseif rest == "OK 0 0" then
-    nxt = now + 2000 -- the ESP32 has no time yet but still tries: ask again in 20 s
+    nxt = now + 2000 -- the ESP32 has no time yet but still tries, or will (late retry): ask again in 20 s
   elseif rest == "OK 0 1" then
     nxt = now + 360000 -- it gave up for this power-up: ask again in an hour
   end -- else ER (portal open, old firmware) or malformed: ask again in 65 s

@@ -237,6 +237,11 @@ end
 -- cmd -> list of alternative layouts; each layout is a list of {key, checker}. Integers are >= 0
 -- (T.uint) except utc, last (negative after 2038-01-19: shown as invalid) and rssi (spec §2).
 local BOARD = enum("XIAO", "SUPERMINI", "OTHER")
+local function range(lo, hi)
+  return function(f) if M.dec_int(f, lo, hi) then return f end end
+end
+-- RETRY and RETRYSET: the late retry's settings (on, every min minutes, hard cap in seconds)
+local LATE = { { { "on", T.flag }, { "min", range(5, 240) }, { "cap", range(30, 150) } } }
 local SCHEMA = {
   HELLO = { { { "proto", T.uint }, { "fw", T.field }, { "board", BOARD }, { "maxnets", T.uint } } },
   STATUS = { {
@@ -271,6 +276,8 @@ local SCHEMA = {
   PPWSET = { {} },
   PPWCLR = { {} },
   WIPE = { {} },
+  RETRY = LATE,
+  RETRYSET = LATE,
   PORTAL = { {} }, -- PORTAL OPEN -> OK; the ESP32 then opens its setup portal
   -- firmware update (spec §7.2)
   UINFO = { {
@@ -283,7 +290,8 @@ local SCHEMA = {
   UAPPLY = { {} },
   UABORT = { {} },
   -- TIME: utc > 0 and age = hours since the sync, 0..9; or utc 0 = no time to use (never set the
-  -- clock from it) and age 0 = the ESP32 still tries, 1 = it gave up for this power-up
+  -- clock from it) and age 0 = the ESP32 still tries (or a late retry is scheduled), 1 = it gave up
+  -- for this power-up
   TIME = { { { "utc", function(f) if M.dec_int(f, 1) then return f end end },
     { "age", function(f) if M.dec_int(f, 0, 9) then return f end end } },
     { { "utc", function(f) if f == "0" then return f end end },

@@ -193,12 +193,14 @@ The firmware keeps the power demand low on purpose:
   modem-sleep); it can be higher during flash access (footnote 3 of the same table quotes 10 mA for SPI 2-line
   flash); allow about 25–45 mA for the whole board (🟡). Measured: 19.8 mA for a whole XIAO, see below.
 - If the first attempt fails (no join within 30 s, or no NTP answer within 30 s), it makes a second attempt 30 s
-  after that failure, then gives up and stays Wi-Fi-off until the next power-up. A hard limit
+  after that failure, then gives up and stays Wi-Fi-off until the next power-up (unless you switch the
+  [late retry](wifi-setup.md#late-retry) on; it is off by default). A hard limit
   (`TSYNC_WIFI_WINDOW_S`, 150 s) forces Wi-Fi off whatever it is doing, and the window opens about 3 s after
   power-up, so with the defaults **all Wi-Fi activity ends within about 3 minutes of the ESP32 powering up**
   (3 s + 150 s, plus up to ~10 s for a blocking scan to return: 6.8–7.8 s measured on the bench, 2026-12-13; the
   Arduino core waits 10 s at most). The setup portal, which only opens on request, is
-  separate.
+  separate. With the late retry on, a failed power-up sync is followed by one more attempt every 30 minutes (5–240),
+  each with its own hard cap of 90 s (30–150, plus the same ~10 s), until one succeeds.
 
 **Measured current** (✅ XIAO ESP32-C3, firmware 0.2.2, at its 5 V input through a POWER-Z KM003C USB meter at 1000
 samples/s, 2026-12-14; powered over USB with the data lines connected to a computer, which the radio doesn't do; the
@@ -218,8 +220,8 @@ radio's stand-in on the serial pins.*
 | Lua link busy (81 `STATUS` requests in 25 s) | 19.8 mA | 30 mA | as long as the tool runs |
 | Setup portal open (access point on) | **88 mA** | 189 mA | only while someone sets it up (10 min at most) |
 
-So the ESP32 costs about **0.1 W** for as long as the radio is on: one sync per power-up (the default
-`TSYNC_RESYNC_HOURS 0`) adds a fraction of a milliamp-hour. Plan the supply for peaks of about **250 mA** (a margin over
+So the ESP32 costs about **0.1 W** for as long as the radio is on: one sync per power-up (the defaults:
+`TSYNC_RESYNC_HOURS 0`, late retry off) adds a fraction of a milliamp-hour. Plan the supply for peaks of about **250 mA** (a margin over
 the 218 mA seen), and 335 mA if you raise the transmit power cap.
 
 The optional capacitor across 5V/GND at the ESP32 board (22–47 µF, last resort) smooths Wi-Fi current steps if the
@@ -277,15 +279,19 @@ of the same connector, not a random screw. With a separate supply, join its GND 
 
 There is no primary source quantifying desense between an ESP32 and an ELRS module inches away. These are
 engineering precautions (🟡), not measured results:
-- Wi-Fi is on only around power-up: a successful sync takes seconds; if the first attempt fails the defaults make
-  one more attempt 30 s after it fails, and a hard 150 s limit forces Wi-Fi off, so all Wi-Fi activity is over
-  within about **3 minutes** of power-up. (Enabling `TSYNC_RESYNC_HOURS` breaks this promise: a re-sync can happen
-  mid-flight.)
+- With the defaults Wi-Fi is on only around power-up: a successful sync takes seconds; if the first attempt fails
+  they make one more attempt 30 s after it fails, and a hard 150 s limit forces Wi-Fi off, so all Wi-Fi activity is over
+  within about **3 minutes** of power-up. Two options, both off by default, break this
+  promise: `TSYNC_RESYNC_HOURS` (a re-sync can happen mid-flight) and the [late retry](wifi-setup.md#late-retry).
+- **Late retry on:** if the power-up sync failed, a retry can switch Wi-Fi on in flight, for up to its hard cap (90 s
+  by default, plus up to ~10 s for a scan); a small telemetry loss is possible (🟡 not measured). It ends with the
+  first successful sync, so a radio that has synced since power-up is as quiet as with the defaults.
 - TX power is capped at 8.5 dBm by default (`TSYNC_WIFI_TX_POWER`).
 - Mount the ESP32 board's **antenna away from** the internal RF module, its coax leads and the radio's antennas.
   Keep the antenna (the PCB antenna end of a SuperMini, or the XIAO's flexible U.FL antenna) **clear of metal gimbal
   frames and of the battery**.
-- To be extra safe, **power the radio on and wait about 3 minutes before you fly**. Or set `TSYNC_MAX_ATTEMPTS`
+- To be extra safe, **power the radio on and wait about 3 minutes before you fly** (with the late retry on that is
+  not enough: check that the ESP32 has synced, or leave it off). Or set `TSYNC_MAX_ATTEMPTS`
   to 1, which limits Wi-Fi to roughly the first minute (≤ ~75 s: the ~3 s start delay, Wi-Fi's start (≤ 1 s), a
   scan of up to ~10 s (6.8–7.8 s measured),
   at most 30 s of joins however many networks are known, and the 30 s NTP timeout).

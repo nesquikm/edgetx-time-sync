@@ -431,6 +431,12 @@ do
   eq(p.lines[1], "Attempt 1 failed: \"home\" refused the login: wrong password? Add it again with the right one (Networks).",
     "phase: retry reason")
   eq(p.lines[2], "Next attempt in about 30 s (2 of 2).", "phase: next attempt")
+  -- a late retry's window (max 1; SYNC joined it: RUNNING), or the last attempt: never "2 of 1"
+  eq(derive(D({ win = "2", att = "1", max = "1", fail = "JOIN", why = "PASS", ssid = "home" }), S("IDLE"), { running = true }),
+    nil, "phase: no attempt left after a late retry's: keep the phase")
+  eq(derive(D({ att = "2", fail = "NONE" }), S("IDLE")), nil, "phase: no attempt left after the last: keep the phase")
+  p = derive(D({ win = "2", res = "FAIL", att = "1", max = "1", fail = "NONE" }), S("GAVEUP"), { running = true })
+  eq(p.final, "fail", "phase: a late retry's FAIL is final")
   p = derive(D({ att = "0" }), S("IDLE"))
   eq(p.key, "due", "phase: IDLE, no attempt yet")
   p = derive(D({ att = "1", fail = "-" }), S("IDLE"))

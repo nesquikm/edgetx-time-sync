@@ -558,8 +558,20 @@ SCREENS = {
     "mono-clock": dict(kind="mono", desc="mono Test clock",
                        steps=[("wait", "TimeSync", 3), ("key", "NEXT"), ("key", "ENTER"), ("sleep", 10)],
                        want=["TimeSync Test clock", "Difference"], never=["No answer", "Garbled", NO_ANSWER["mono"]]),
+    # Both save what they read: RETRYSET runs, and a real ESP32 keeps its settings.
+    "late": dict(kind="color", desc="Late retry: the settings are read, and saved unchanged",
+                 steps=[("wait", "Clock: synced", 15), ("press", "Late retry"), ("wait", "Try again every ", 10),
+                        ("press", "Save"), ("wait", "Saved: late retry o", 10), ("sleep", 1)],
+                 want=["Hard cap: Wi-Fi off after"], never=[NO_ANSWER["color"], "has no late retry"]),
+    "mono-late": dict(kind="mono", desc="mono Late retry: the settings are read, and saved unchanged",
+                      steps=[("wait", "TimeSync", 3)] + [("key", "NEXT")] * 6 +
+                            [("key", "ENTER"), ("wait", "Hard cap: ", 10)] + [("key", "NEXT")] * 3 +
+                            [("key", "ENTER"), ("wait", "Saved.", 10), ("sleep", 1)],
+                      want=["Late retry: O", "Every: "],
+                      never=["No answer", "Garbled", "has no late retry", NO_ANSWER["mono"]]),
 }
-SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "test-one", "mono-status", "mono-sync", "mono-clock"]
+SCREEN_ORDER = ["status", "sync", "nets", "scan", "test", "test-one", "late", "mono-status", "mono-sync", "mono-clock",
+                "mono-late"]
 
 
 def flat(text):
@@ -724,7 +736,8 @@ def run_screens(a, port, out=sys.stdout):
 
 # ------------------------------------------------------------------------------------- the emulator
 EMU_SRC = ["link_handler", "lua_link", "update_session", "image_check", "sha256", "network_manager",
-           "network_priority", "sync_diag", "civil_time", "sync_policy", "wifi_sync", "portal_networks"]
+           "network_priority", "sync_diag", "civil_time", "sync_policy", "wifi_sync", "portal_networks",
+           "late_retry"]
 
 
 def build_emu(out_dir):
@@ -769,6 +782,7 @@ def start_emu(a, log_path):
     cmd += emu_sync_args(a)
     log = open(log_path, "w")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, text=True)
+    log.close()  # the emulator has its own copy
     line = p.stdout.readline()
     if not line.startswith("PTY "):
         p.kill()

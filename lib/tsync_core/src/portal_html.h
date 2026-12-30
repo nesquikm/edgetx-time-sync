@@ -1,5 +1,5 @@
-// The setup portal's own pages (the network list with Up/Down/Forget, and
-// the result of a save), and the parsing of their requests. Everything an
+// The setup portal's own pages (the network list with Up/Down/Forget, the
+// late retry's settings, and the result of a save), and the parsing of their requests. Everything an
 // SSID or any other outside string goes through htmlEscape(): SSIDs may hold
 // < > & " ' and anything else.
 #pragma once
@@ -15,6 +15,7 @@ namespace tsync {
 // Our routes. Never one of portal_guard's blocked routes (static_assert in
 // main.cpp); "/wifisave" replaces WiFiManager's own save handler.
 constexpr const char kRouteNetworks[] = "/tsync/networks";  // GET: list, POST: an action
+constexpr const char kRouteRetry[] = "/tsync/retry";        // GET: the late retry's settings, POST: save them
 constexpr const char kRouteSave[] = "/wifisave";
 
 // & < > " ' become entities; NUL bytes are dropped.
@@ -61,6 +62,23 @@ std::string renderNetworksBody(const NetworkList& list, const NetworkRef* builtI
 // unknown format: listLocked; a full list on the open first-setup access
 // point: firstSetup, where nothing can be forgotten).
 const char* portalResultText(NetResult r, bool listLocked, bool firstSetup = false);
+
+// The late retry page's form fields: on = "1" | "0", min and cap = 1-4 decimal
+// digits and nothing else, within late_retry.h's ranges. Ok fills `out`; the
+// others leave it alone.
+enum class RetryForm : uint8_t { Ok, BadOn, BadMinutes, BadCap };
+RetryForm parseRetryForm(const char* on, size_t onLen, const char* min, size_t minLen, const char* cap,
+                         size_t capLen, LateRetry& out);
+// Why a form was refused, for the page and the log ("" for Ok).
+const char* retryFormText(RetryForm r);
+// The outcome of NetworkManager::setLateRetry().
+const char* retryResultText(NetResult r);
+
+// The body of the late retry page. editable = false (open first-setup access
+// point): the settings without a form.
+std::string renderRetryBody(const LateRetry& r, bool editable);
+// A message (escaped) and a link back to the late retry page.
+std::string renderRetryResultBody(const char* message);
 
 // A message (escaped) and a link back to the network page.
 std::string renderResultBody(const char* message);

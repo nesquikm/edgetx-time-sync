@@ -496,6 +496,87 @@ static void test_index_with_colon_is_invalid() {
   TEST_ASSERT_TRUE(invalid(act("up", "/")));
 }
 
+// --- the late retry page ---
+
+static RetryForm form(const char* on, const char* min, const char* cap, LateRetry& out) {
+  return parseRetryForm(on, on ? strlen(on) : 0, min, min ? strlen(min) : 0, cap, cap ? strlen(cap) : 0, out);
+}
+
+static void test_retry_form_valid() {
+  LateRetry r;
+  TEST_ASSERT_TRUE(form("1", "5", "30", r) == RetryForm::Ok);
+  TEST_ASSERT_TRUE(r == LateRetry(true, 5, 30));
+  TEST_ASSERT_TRUE(form("0", "240", "150", r) == RetryForm::Ok);
+  TEST_ASSERT_TRUE(r == LateRetry(false, 240, 150));
+}
+
+static void test_retry_form_refused() {
+  LateRetry r(true, 77, 88);
+  for (const char* on : {"", "2", "on", "01", "1 ", "-1", static_cast<const char*>(nullptr)}) {
+    TEST_ASSERT_TRUE(form(on, "30", "90", r) == RetryForm::BadOn);
+  }
+  // 261 and 286 would be 5 and 30 in a byte.
+  for (const char* v : {"", "4", "241", "261", "-30", "+30", " 30", "30 ", "3O", "30.0", "1e2", "99999", "4294967326",
+                        static_cast<const char*>(nullptr)}) {
+    TEST_ASSERT_TRUE_MESSAGE(form("1", v, "90", r) == RetryForm::BadMinutes, v ? v : "null");
+  }
+  for (const char* v : {"", "29", "151", "286", "-90", "90s", "0x5A", "99999", static_cast<const char*>(nullptr)}) {
+    TEST_ASSERT_TRUE_MESSAGE(form("0", "30", v, r) == RetryForm::BadCap, v ? v : "null");
+  }
+  TEST_ASSERT_TRUE(parseRetryForm("1\0", 2, "30", 2, "90", 2, r) == RetryForm::BadOn);
+  TEST_ASSERT_TRUE(parseRetryForm("1", 1, "30\0", 3, "90", 2, r) == RetryForm::BadMinutes);
+  TEST_ASSERT_TRUE(r == LateRetry(true, 77, 88));  // untouched
+  // Each refusal says what is wrong, and that nothing changed.
+  TEST_ASSERT_TRUE(has(retryFormText(RetryForm::BadOn), "On or Off"));
+  TEST_ASSERT_TRUE(has(retryFormText(RetryForm::BadMinutes), "5 to 240"));
+  TEST_ASSERT_TRUE(has(retryFormText(RetryForm::BadCap), "30 to 150"));
+  for (RetryForm f : {RetryForm::BadOn, RetryForm::BadMinutes, RetryForm::BadCap}) {
+    TEST_ASSERT_TRUE(has(retryFormText(f), "Nothing changed"));
+  }
+}
+
+static void test_retry_page_editable() {
+  const std::string off = renderRetryBody(LateRetry(), true);
+  TEST_ASSERT_TRUE(has(off, "<form method='POST' action='/tsync/retry'>"));
+  TEST_ASSERT_TRUE(has(off, "<option value='0' selected>Off</option><option value='1'>On</option>"));
+  TEST_ASSERT_TRUE(has(off, "name='min' type='number' min='5' max='240' value='30'"));
+  TEST_ASSERT_TRUE(has(off, "name='cap' type='number' min='30' max='150' value='90'"));
+  TEST_ASSERT_TRUE(has(off, "<form action='/' method='get'><button>Back</button></form>"));
+  const std::string on = renderRetryBody(LateRetry(true, 45, 120), true);
+  TEST_ASSERT_TRUE(has(on, "<option value='0'>Off</option><option value='1' selected>On</option>"));
+  TEST_ASSERT_TRUE(has(on, "value='45'"));
+  TEST_ASSERT_TRUE(has(on, "value='120'"));
+  for (const std::string& p : {off, on}) {
+    TEST_ASSERT_TRUE(has(p, "can switch Wi-Fi on in flight"));
+    TEST_ASSERT_TRUE(has(p, "a small telemetry loss is possible"));
+    TEST_ASSERT_TRUE(has(p, "Off by default"));
+    TEST_ASSERT_EQUAL_UINT(count(p, "<form"), count(p, "</form>"));
+  }
+}
+
+static void test_retry_page_first_setup_is_read_only() {
+  const std::string p = renderRetryBody(LateRetry(true, 45, 120), false);
+  TEST_ASSERT_FALSE(has(p, "POST"));
+  TEST_ASSERT_FALSE(has(p, "<input"));
+  TEST_ASSERT_FALSE(has(p, "<select"));
+  TEST_ASSERT_TRUE(has(p, "Now: on, every 45 minutes, at most 120 seconds"));
+  TEST_ASSERT_TRUE(has(p, "once this access point has a password"));
+  TEST_ASSERT_TRUE(has(p, "can switch Wi-Fi on in flight"));
+  TEST_ASSERT_TRUE(has(p, "<form action='/' method='get'><button>Back</button></form>"));
+}
+
+static void test_retry_result_page() {
+  const std::string p = renderRetryResultBody("<b>&");
+  TEST_ASSERT_TRUE(has(p, "&lt;b&gt;&amp;"));
+  TEST_ASSERT_TRUE(has(p, "<form action='/tsync/retry' method='get'><button>Late retry</button></form>"));
+  TEST_ASSERT_TRUE(has(p, "<form action='/' method='get'><button>Back</button></form>"));
+  TEST_ASSERT_TRUE(has(retryResultText(NetResult::Ok), "Saved"));
+  TEST_ASSERT_TRUE(has(retryResultText(NetResult::Unchanged), "nothing changed"));
+  TEST_ASSERT_FALSE(has(retryResultText(NetResult::Unchanged), "password"));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::StoreFailed), retryResultText(NetResult::StoreFailed));
+  TEST_ASSERT_EQUAL_STRING(describe(NetResult::Unavailable), retryResultText(NetResult::Unavailable));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_hex_encode);
@@ -534,5 +615,10 @@ int main(int, char**) {
   RUN_TEST(test_networks_page_has_back_first_setup);
   RUN_TEST(test_result_page_has_back);
   RUN_TEST(test_joining_page_has_back);
+  RUN_TEST(test_retry_form_valid);
+  RUN_TEST(test_retry_form_refused);
+  RUN_TEST(test_retry_page_editable);
+  RUN_TEST(test_retry_page_first_setup_is_read_only);
+  RUN_TEST(test_retry_result_page);
   return UNITY_END();
 }

@@ -60,7 +60,7 @@ struct DiagReport {
   uint32_t windows;  // windows opened since power-up
   DiagResult res;
   uint8_t att;       // attempts started in the newest window
-  uint8_t max;       // TSYNC_MAX_ATTEMPTS
+  uint8_t max;       // attempts the newest window may make (TSYNC_MAX_ATTEMPTS; 1 for a late retry)
   uint8_t cand;      // 1-based, 0 = none
   uint8_t ncand;
   uint8_t prio;      // 1-based, 0 = none
@@ -86,7 +86,7 @@ class SyncDiag {
   void joining(uint8_t cand, uint8_t prio, int32_t rssi, const char* ssid);
 
   // The report now. windowOpen: the machine's windowOpen(); maxAttempts:
-  // TSYNC_MAX_ATTEMPTS.
+  // the machine's maxAttempts().
   void report(DiagReport& r, uint32_t windows, bool windowOpen, uint8_t maxAttempts);
 
  private:

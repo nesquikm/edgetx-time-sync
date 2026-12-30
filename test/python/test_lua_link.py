@@ -37,12 +37,13 @@ def assert_no_secret(tc, text, secrets):
 class FakeESP:
     """The vectors' fixture as a responder for ll.FakePort (frame-level errors aside)."""
 
-    CHANGING = ("ADD", "FORGET", "UP", "DOWN", "PPWSET", "PPWCLR", "WIPE")
+    CHANGING = ("ADD", "FORGET", "UP", "DOWN", "PPWSET", "PPWCLR", "RETRYSET", "WIPE")
 
     def __init__(self):
         self.secrets = [(b"home", b"homepassword"), (b"hotspot", b"")]
         self.portal = [(b"cafe", b""), (b"home", b"homepassword"), (b"work", b"workpassword")]
         self.ppw = b"portalpass1"
+        self.retry = (0, 30, 90)  # the late retry: on, minutes, hard cap (never set: the defaults)
         self.state, self.wifi = "DONE", "OFF"
         self.scan = None          # None | "RUN" | list of (ssid, rssi, open)
         self.portal_open = False
@@ -202,8 +203,20 @@ class FakeESP:
     def c_WIPE(self, word=None):
         if word != "ERASE":
             return ["ER", "ARGS"]
-        self.portal, self.ppw = [], b""
+        self.portal, self.ppw, self.retry = [], b"", (0, 30, 90)
         return ["OK"]
+
+    def c_RETRY(self):
+        return ["OK"] + [str(v) for v in self.retry]
+
+    def c_RETRYSET(self, on, minutes, cap):
+        on, minutes, cap = [ll.decode_int(v) for v in (on, minutes, cap)]
+        if on not in (0, 1) or minutes < 0 or cap < 0:
+            return ["ER", "ARGS"]
+        if not 5 <= minutes <= 240 or not 30 <= cap <= 150:
+            return ["ER", "RANGE"]
+        self.retry = (on, minutes, cap)
+        return self.c_RETRY()
 
     def c_DIAG(self):
         return ["OK", "2", "RUN", "2", "3", "1", "2", "1", "-61", h(b"home"), "JOIN", "PASS", "15"]
@@ -728,6 +741,111 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.run_cli("wipe", "--yes"), 0)
         self.assertEqual(self.esp.portal, [])
         self.assertEqual(ll.parse_line(self.esp.lines[-1], True)[1], ["WIPE", "ERASE"])
+        self.assertIn("late retry back to the firmware's default", self.out)
+
+    def sent(self):
+        return [ll.parse_line(x, True)[1] for x in self.esp.lines]
+
+    def test_retry(self):
+        self.assertEqual(self.run_cli("retry"), 0)
+        self.assertEqual(self.out, "late retry: off (when on: every 30 min, 90 s at most each)")
+        self.assertEqual(self.sent(), [["RETRY"]])
+        esp = FakeESP()
+        esp.retry = (1, 5, 150)
+        self.assertEqual(self.run_cli("retry", esp=esp), 0)
+        self.assertEqual(self.out, "late retry: on (every 5 min, 150 s at most each)")
+
+    def test_retry_set(self):
+        # Both values given: no RETRY first.
+        self.assertEqual(self.run_cli("retry-set", "on", "--every", "240", "--cap", "30"), 0)
+        self.assertEqual(self.esp.retry, (1, 240, 30))
+        self.assertEqual(self.sent(), [["RETRYSET", "1", "240", "30"]])
+        self.assertIn("late retry: on (every 240 min, 30 s at most each)", self.out)
+        self.assertIn("switch Wi-Fi on in flight; a small telemetry loss is possible", self.out)
+        # What isn't given stays as it is.
+        esp = self.esp
+        esp.lines = []
+        self.assertEqual(self.run_cli("retry-set", "off", esp=esp), 0)
+        self.assertEqual(esp.retry, (0, 240, 30))
+        self.assertEqual(self.sent(), [["RETRY"], ["RETRYSET", "0", "240", "30"]])
+        self.assertNotIn("in flight", self.out)
+        self.assertEqual(self.run_cli("retry-set", "on", "--every", "5", esp=esp), 0)
+        self.assertEqual(esp.retry, (1, 5, 30))
+        self.assertEqual(self.run_cli("retry-set", "on", "--cap", "150", esp=esp), 0)
+        self.assertEqual(esp.retry, (1, 5, 150))
+
+    def test_retry_set_paced(self):
+        self.assertEqual(self.run_cli("--rxwin", "24", "retry-set", "on", paced=True), 0)
+        self.assertEqual(self.esp.retry, (1, 30, 90))
+        self.assertEqual(self.pacer.pluses, [])         # at most 30 bytes: never in pieces
+        self.assertNotIn("pacing", self.log)
+
+    def test_retry_set_out_of_range(self):
+        for argv in (("--every", "4"), ("--every", "241"), ("--cap", "29"), ("--cap", "151"), ("--every", "-1"),
+                     ("--every", "0"), ("--cap", "0")):
+            self.assertEqual(self.run_cli("retry-set", "on", *argv), 2, argv)
+            self.assertIn("%s: %s" % (argv[0], "5..240" if argv[0] == "--every" else "30..150"), self.out)
+            self.assertEqual(self.esp.lines, [], argv)
+        for argv in ((), ("1",), ("on", "--every", "x")):
+            with mock.patch.object(ll.sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_cli("retry-set", *argv)
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_retry_old_firmware(self):
+        for argv in (("retry",), ("retry-set", "on"), ("retry-set", "on", "--every", "30", "--cap", "90")):
+            esp = FakeESP()
+            esp.c_RETRY = lambda: ["ER", "UNKNOWN"]
+            esp.c_RETRYSET = lambda *f: ["ER", "UNKNOWN"]
+            self.assertEqual(self.run_cli(*argv, esp=esp), 1, argv)
+            self.assertEqual(self.out, "this firmware has no late retry: the ESP32 firmware needs an update")
+            self.assertEqual(len(esp.lines), 1)
+
+    def test_retry_set_refused(self):
+        for err, text in (("STORE", "nothing changed"), ("UNAVAIL", "wipe"), ("BUSY", "firmware update runs"),
+                          ("RANGE", "outside its limits")):
+            esp = FakeESP()
+            esp.c_RETRYSET = lambda *f, _err=err: ["ER", _err]
+            self.assertEqual(self.run_cli("retry-set", "on", esp=esp), 1)
+            self.assertIn("ER " + err, self.out)
+            self.assertIn(text, self.out)
+            self.assertNotIn("late retry: on", self.out)
+
+    def test_retry_set_lost_reply_replayed(self):
+        # The OK is lost: the same line again, answered from the replay cache, not executed twice.
+        esp = FakeESP()
+        ran, sent = [], []
+        orig = esp.c_RETRYSET
+        esp.c_RETRYSET = lambda *f: ran.append(f) or orig(*f)
+
+        def lossy(line):
+            r = esp(line)
+            if b" RETRYSET " in line:
+                sent.append(line)
+                if len(sent) == 1:
+                    return None
+            return r
+        port = ll.FakePort(lossy)
+        out = []
+        rc = ll.main(["/dev/fake", "retry-set", "on"], open_port=lambda a: port, clock=port.clock,
+                     sleep=port.clock.sleep, out=out.append)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((len(sent), len(set(sent)), len(ran)), (2, 1, 1))
+
+    def test_raw_retry(self):
+        self.assertEqual(self.run_cli("raw", "RETRYSET", "1", "5", "30"), 0)
+        self.assertIn("on=1;min=5;cap=30", self.out)
+        self.assertEqual(self.run_cli("raw", "RETRYSET", "1", "4", "30"), 1)
+        self.assertIn("ER RANGE", self.out)
+        self.assertEqual(self.run_cli("raw", "RETRYSET", "2", "5", "30"), 1)
+        self.assertIn("ER ARGS", self.out)
+
+    def test_wipe_resets_the_late_retry(self):
+        esp = FakeESP()
+        esp.retry = (1, 5, 30)
+        self.assertEqual(self.run_cli("wipe", "--yes", esp=esp), 0)
+        self.assertEqual(self.run_cli("retry", esp=esp), 0)
+        self.assertIn("late retry: off", self.out)
 
     def test_portal(self):
         with mock.patch.object(ll.sys, "stderr", io.StringIO()):

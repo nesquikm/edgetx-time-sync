@@ -39,6 +39,24 @@ class MemStore : public NetStore {
   bool mig = false;
   int writes = 0;
   bool failWrites = false;
+  bool hasRetry = false;
+  std::vector<uint8_t> retry;
+  bool retryReadError = false;
+  Read loadLateRetry(uint8_t* buf, size_t cap, size_t* len) override {
+    if (retryReadError) return Read::Error;
+    if (!hasRetry) return Read::Absent;
+    if (retry.size() > cap) return Read::Error;
+    memcpy(buf, retry.data(), retry.size());
+    *len = retry.size();
+    return Read::Ok;
+  }
+  bool saveLateRetry(const uint8_t* buf, size_t len) override {
+    if (failWrites) return false;
+    ++writes;
+    retry.assign(buf, buf + len);
+    hasRetry = true;
+    return true;
+  }
   Read loadList(uint8_t* buf, size_t cap, size_t* len) override {
     if (!hasList) return Read::Absent;
     if (blob.size() > cap) return Read::Error;
@@ -85,6 +103,8 @@ class MemStore : public NetStore {
     blob.clear();
     hasPw = false;
     pw.clear();
+    hasRetry = false;
+    retry.clear();
     return true;
   }
 };
@@ -190,6 +210,8 @@ class FakeHost : public LinkHost {
     return PortalOpen::Opening;
   }
   void listChanged() override { ++listChanges; }
+  int retryChanges = 0;
+  void lateRetryChanged() override { ++retryChanges; }
   bool wifiInUse() override { return syncRunning || scanBusy || scan == ScanState::Running; }
   int seen = 0;
   const char* boot = "-";
@@ -565,6 +587,9 @@ static bool replyFits(const std::string& cmd, const std::string& line) {
       // (still trying) or 1 (gave up for this power-up)
       {"TIME", {{"R:1:2147483647", "R:0:9"}, {"R:0:0", "R:0:1"}}},
       {"RXWIN", {{"R:0:0"}, {"R:16:200"}}},
+      // the late retry: on, minutes, hard cap in seconds
+      {"RETRY", {{"f", "R:5:240", "R:30:150"}}},
+      {"RETRYSET", {{"f", "R:5:240", "R:30:150"}}},
   };
   if (line.empty() || line.back() != '\n') return false;
   Frame f;
@@ -2511,7 +2536,8 @@ static void test_fuzz() {
                                          req(4, "UP 1 " + hex("home")), req(5, "SCANR 0"), req(6, "WIPE ERASE"),
                                          req(7, "PPWSET " + hex("abcdefgh")), req(8, "UINFO"),
                                          req(9, "UBEGIN 1000 " + std::string(64, 'A')), req(10, "UDATA 0 AAAA"),
-                                         req(11, "UEND"), req(12, "UAPPLY"), req(13, "UABORT")};
+                                         req(11, "UEND"), req(12, "UAPPLY"), req(13, "UABORT"),
+                                         req(14, "RETRY"), req(15, "RETRYSET 1 30 90")};
   int replies = 0;
   for (int iter = 0; iter < 20000; ++iter) {
     std::string l;
@@ -3088,7 +3114,7 @@ static void test_busy_during_update() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "UBEGIN 1000 " + shaHex(img))), 1, "OK 156 7"));
   const std::vector<std::string> blocked = {"ADD " + hex("lab") + " -", "FORGET 0 " + hex("cafe"),
                                             "UP 2 " + hex("work"), "DOWN 0 " + hex("cafe"), "PPWSET " + hex("abcdefgh"),
-                                            "PPWCLR", "WIPE ERASE", "SYNC", "SCAN", "PORTAL OPEN"};
+                                            "PPWCLR", "WIPE ERASE", "RETRYSET 1 30 90", "SYNC", "SCAN", "PORTAL OPEN"};
   uint16_t id = 10;
   for (const auto& b : blocked) {
     rig.host.now += 1000;
@@ -3108,11 +3134,12 @@ static void test_busy_during_update() {
   TEST_ASSERT_TRUE(replyIs(rig.send(req(33, "SCANR 0")), 33, "ER NOSCAN"));
   TEST_ASSERT_TRUE(replyIs(rig.send(req(34, "UINFO")), 34, "OK 1.0.0 XIAO NMEA 1310720 - RECV"));
   TEST_ASSERT_TRUE(replyIs(rig.send(req(35, "FOO")), 35, "ER UNKNOWN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(37, "RETRY")), 37, "OK 0 30 90"));
   // A refused change was not executed: the same line after the session runs.
   TEST_ASSERT_TRUE(replyIs(rig.send(req(36, "UABORT")), 36, "OK"));
   TEST_ASSERT_TRUE(replyIs(rig.send(req(10, blocked[0])), 10, "OK ADDED 3"));
   rig.host.now += 1000;
-  TEST_ASSERT_TRUE(replyIs(rig.send(req(18, "SCAN")), 18, "OK RUN"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(19, "SCAN")), 19, "OK RUN"));
 }
 
 // The update commands are neither paced nor replayed, and a change just
@@ -3311,6 +3338,185 @@ static void test_diag_rules() {
   }
 }
 
+// ------------------------------------------------------ RETRY, RETRYSET --
+
+static void test_retry_set_and_read() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "RETRY")), 1, "OK 0 30 90"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.flashCalls);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "RETRYSET 1 5 150")), 2, "OK 1 5 150"));
+  TEST_ASSERT_EQUAL_INT(1, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(1, rig.host.retryChanges);
+  TEST_ASSERT_EQUAL_INT(1, rig.host.flashCalls);
+  TEST_ASSERT_EQUAL_UINT32(1, rig.host.tookLog.size());
+  TEST_ASSERT_EQUAL_INT(0, rig.host.listChanges);
+  TEST_ASSERT_TRUE(rig.nets.lateRetry() == LateRetry(true, 5, 150));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "RETRY")), 3, "OK 1 5 150"));
+  // The same again (a new request): OK, no write, the schedule isn't touched.
+  rig.host.now += 6000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "RETRYSET 1 5 150")), 4, "OK 1 5 150"));
+  TEST_ASSERT_EQUAL_INT(1, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(1, rig.host.retryChanges);
+  // It survives a restart.
+  NetworkManager again(rig.store, nullptr);
+  again.load();
+  TEST_ASSERT_TRUE(again.lateRetry() == LateRetry(true, 5, 150));
+  // Never paced: at most 30 bytes.
+  rig.host.now += 1000;
+  rig.send(req(5, "RXWIN 16"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(6, "RETRYSET 1 240 150")), 6, "OK 1 240 150"));
+  TEST_ASSERT_FALSE(rig.h.piecePending());
+}
+
+static void test_retry_set_refused() {
+  Rig rig;
+  const struct {
+    const char* args;
+    const char* reply;
+  } kCases[] = {{"", "ER ARGS"},           {" 1", "ER ARGS"},          {" 1 30", "ER ARGS"},
+                {" 1 30 90 0", "ER ARGS"}, {" 2 30 90", "ER ARGS"},    {" -1 30 90", "ER ARGS"},
+                {" ON 30 90", "ER ARGS"},  {" 01 30 90", "ER ARGS"},   {" 1 030 90", "ER ARGS"},
+                {" 1 30 9O", "ER ARGS"},   {" 1 -30 90", "ER ARGS"},   {" 1 30 -90", "ER ARGS"},
+                {" 1 2147483648 90", "ER ARGS"},
+                {" 1 0 90", "ER RANGE"},   {" 1 4 90", "ER RANGE"},    {" 1 241 90", "ER RANGE"},
+                {" 1 30 29", "ER RANGE"},  {" 1 30 151", "ER RANGE"},  {" 0 4 90", "ER RANGE"},
+                {" 1 261 90", "ER RANGE"}, {" 1 30 346", "ER RANGE"},  // 5 and 90 in a byte
+                {" 1 2147483647 90", "ER RANGE"}};
+  uint16_t id = 1;
+  for (const auto& c : kCases) {
+    rig.host.now += 1000;
+    TEST_ASSERT_TRUE_MESSAGE(replyIs(rig.send(req(id, std::string("RETRYSET") + c.args)), id, c.reply), c.args);
+    ++id;
+  }
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(90, "RETRY 1")), 90, "ER ARGS"));
+  TEST_ASSERT_TRUE(rig.nets.lateRetry() == LateRetry(false, 30, 90));
+  TEST_ASSERT_EQUAL_INT(0, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(0, rig.host.flashCalls);
+  TEST_ASSERT_EQUAL_INT(0, rig.host.retryChanges);
+}
+
+static void test_retry_set_paced_and_repeated() {
+  Rig rig;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "RETRYSET 1 10 60")), 1, "OK 1 10 60"));
+  rig.host.now += 499;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "RETRYSET 0 10 60")), 2, "ER WAIT"));
+  TEST_ASSERT_TRUE(rig.nets.lateRetry().on);
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "RETRY")), 3, "OK 1 10 60"));  // reads aren't paced
+  // A repeat gets its reply again, not executed again.
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "RETRYSET 1 10 60")), 1, "OK 1 10 60"));
+  TEST_ASSERT_EQUAL_INT(1, rig.store.writes);
+  TEST_ASSERT_EQUAL_INT(1, rig.host.flashCalls);
+  rig.host.now += 1;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "RETRYSET 0 10 60")), 2, "OK 0 10 60"));
+  TEST_ASSERT_EQUAL_INT(2, rig.host.retryChanges);
+  // And so does the newer one.
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "RETRYSET 0 10 60")), 2, "OK 0 10 60"));
+  TEST_ASSERT_EQUAL_INT(2, rig.store.writes);
+}
+
+static void test_retry_storage_failures() {
+  Rig rig;
+  rig.store.failWrites = true;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(1, "RETRYSET 1 10 60")), 1, "ER STORE"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "RETRY")), 2, "OK 0 30 90"));
+  TEST_ASSERT_EQUAL_INT(0, rig.host.retryChanges);
+  rig.store.failWrites = false;
+  rig.store.retryReadError = true;
+  rig.nets.load();
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "RETRYSET 1 10 60")), 3, "ER UNAVAIL"));
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(4, "RETRY")), 4, "OK 0 30 90"));
+  TEST_ASSERT_EQUAL_INT(0, rig.store.writes);
+}
+
+static void test_retry_reset_by_wipe() {
+  Rig rig;
+  rig.send(req(1, "RETRYSET 1 10 60"));
+  rig.host.now += 1000;
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(2, "WIPE ERASE")), 2, "OK"));
+  TEST_ASSERT_EQUAL_INT(2, rig.host.retryChanges);  // the schedule hears of it
+  TEST_ASSERT_TRUE(replyIs(rig.send(req(3, "RETRY")), 3, "OK 0 30 90"));
+  TEST_ASSERT_FALSE(rig.store.hasRetry);
+}
+
+// The real schedule behind TIME and STATUS, wired as src/main.cpp does it:
+// between late retries the state is GAVEUP and TIME says "still trying".
+static void test_retry_time_age_with_the_schedule() {
+  class NoNetHal : public SyncHal {
+   public:
+    uint32_t* now = nullptr;
+    int scans = 0;
+    uint32_t nowMs() override { return *now; }
+    bool radioOn() override { return true; }
+    uint8_t scan() override {
+      ++scans;
+      return 0;
+    }
+    void join(uint8_t) override {}
+    bool connected() override { return false; }
+    bool joinFailed() override { return false; }
+    bool startNtp() override { return false; }
+    uint32_t ntpSyncCount() override { return 0; }
+    void radioOff() override {}
+  } hal;
+  class Host : public FakeHost {
+   public:
+    SyncMachine* m = nullptr;
+    NetworkManager* nets = nullptr;
+    void status(Status& s) override {
+      FakeHost::status(s);
+      s.synced = false;
+      s.state = m->state();
+    }
+    void timeNow(TimeNow& t) override { t.gaveUp = !m->stillTrying(); }
+    void lateRetryChanged() override {
+      const LateRetry& r = nets->lateRetry();
+      m->setLateRetry(r.on, r.minutes * 60000u, r.capS * 1000u);
+    }
+  } host;
+  hal.now = &host.now;
+  SyncMachine m(hal, SyncConfig{2, 30000, 30000, 30000, 150000, 0, 10000});
+  MemStore store;
+  NetworkManager nets(store, nullptr);
+  nets.load();
+  host.m = &m;
+  host.nets = &nets;
+  Handler h(host, nets, nullptr, 0, kInfo);
+  uint16_t id = 0;
+  auto ask = [&](const std::string& cmd) {
+    host.now += 1000;
+    std::string out;
+    for (unsigned char c : req(++id, cmd)) {
+      const size_t k = h.feed(c);
+      if (k) out.assign(h.reply(), k);
+    }
+    return out;
+  };
+  auto run = [&](uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 20) {
+      m.step();
+      host.now += 20;
+    }
+  };
+  m.begin(true);
+  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));
+  run(60000);
+  TEST_ASSERT_TRUE(ask("STATUS").find(" GAVEUP ") != std::string::npos);
+  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 1"));
+  TEST_ASSERT_TRUE(replyIs(ask("RETRYSET 1 5 30"), id, "OK 1 5 30"));
+  TEST_ASSERT_TRUE(ask("STATUS").find(" GAVEUP ") != std::string::npos);
+  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));
+  const int before = hal.scans;
+  run(320000);
+  TEST_ASSERT_EQUAL_INT(before + 1, hal.scans);
+  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));  // the next one is scheduled
+  TEST_ASSERT_TRUE(replyIs(ask("RETRYSET 0 5 30"), id, "OK 0 5 30"));
+  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 1"));
+  run(700000);
+  TEST_ASSERT_EQUAL_INT(before + 1, hal.scans);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_vectors_crc);
@@ -3406,5 +3612,11 @@ int main(int, char**) {
   RUN_TEST(test_diag_worst_case_fits);
   RUN_TEST(test_diag_rules);
   RUN_TEST(test_add_64_hex_key_any_case);
+  RUN_TEST(test_retry_set_and_read);
+  RUN_TEST(test_retry_set_refused);
+  RUN_TEST(test_retry_set_paced_and_repeated);
+  RUN_TEST(test_retry_storage_failures);
+  RUN_TEST(test_retry_reset_by_wipe);
+  RUN_TEST(test_retry_time_age_with_the_schedule);
   return UNITY_END();
 }

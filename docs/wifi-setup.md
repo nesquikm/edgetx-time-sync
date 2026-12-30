@@ -33,12 +33,14 @@ one first. Nothing is ever pushed out to make room. During an open first setup t
 already in the list is not changed (and with a full list nothing can be saved there; set the portal password or
 forget a network with the TimeSync tool, or use the BOOT reset).
 
+The menu's last line is the firmware version and the board, the same text the radio tool shows.
+
 **Saved networks page** (menu button *Saved networks*): first, read-only, the networks built in from `secrets.h`
 (tried first); below them the portal's networks in priority order, each with **Up**, **Down** and **Forget**, plus
 *Forget all*. It shows
 names (SSIDs) only, never passwords. On an open first-setup access point it shows only how many there are, and
-changes nothing. Every page you reach from the menu (Configure WiFi, Saved networks, the pages after a save or a
-change) has a **Back** button to the menu; only *Exit* has none, because it closes the portal. The sign-in window
+changes nothing. Every page you reach from the menu (Configure WiFi, Saved networks, Late retry, the pages after a
+save or a change) has a **Back** button to the menu; only *Exit* has none, because it closes the portal. The sign-in window
 that iPhones and iPads open for the portal has no browser Back button.
 
 **Which network is used.** All known networks form one priority list: **the `secrets.h` networks first**, in file
@@ -51,6 +53,34 @@ the first one that connects is used. A name that is in both lists with the **sam
 password you changed in the portal still works when `secrets.h` has the old one). If several access points share a
 name, the strongest is joined. Example: home first, phone hotspot second. At home the ESP32 joins home, even when
 the hotspot is stronger; away from home it falls through to the hotspot.
+
+### Late retry
+
+By default the ESP32 tries to get the time only around power-up: two attempts, over within about 3 minutes. If both
+fail (say, your phone's hotspot was still off), it leaves Wi-Fi off until the next power-up. With the **late retry**
+on, it then tries once more every few minutes, until the first successful sync; after that Wi-Fi stays off.
+
+⚠️ **A retry can switch Wi-Fi on in flight; a small telemetry loss is possible.** The ESP32 can't tell whether you
+are flying. That is why it is **off by default**. 🟡 Unit-tested, not yet tried on hardware.
+
+Change it on the portal's **Late retry** page (menu button *Late retry*) or, with the [Lua link](radio-tools.md)
+wired, from the radio:
+
+| Setting | Range | Default |
+|---|---|---|
+| On or off | | off |
+| Interval: minutes from giving up to the next try | 5–240 | 30 |
+| Hard cap: Wi-Fi is forced off this many seconds after a try started (a scan still running then can take up to ~10 s more) | 30–150 | 90 |
+
+- Each retry is **one** attempt; it ends earlier when it gets the time or fails.
+- A value out of range is refused with a message, and nothing changes. What you save in the portal is used once the
+  portal has closed and the ESP32 has restarted; from the radio it counts at once.
+- On an open first-setup access point the page only shows the settings: save a network first, which sets the
+  portal's password.
+- *Wipe* in the radio tool and the [BOOT reset](#forgot-the-portal-password) set it back to the defaults (off, unless
+  you built the firmware with [other ones](firmware.md#options)); *Forget all* leaves it alone. Settings the ESP32
+  can't read count as off.
+- With no network known there is no retry. The CRSF builds have no Lua link: there only the portal changes it.
 
 > **Who can change the networks, and what remains.** While the portal runs, anyone in Wi-Fi range who knows the
 > portal password (anyone at all, during an open first setup) can reach WiFiManager's web pages and its DNS server.
@@ -67,8 +97,8 @@ the hotspot is stronger; away from home it falls through to the hotspot.
 > portal's list, and the whole portal list comes after the built-in `secrets.h` networks, so it is only tried when
 > none of the networks above it (yours in `secrets.h`, then the portal's) can be joined. If the ESP32 joins it, it takes its time from it, so a fake NTP
 > answer there would set a **wrong radio clock** (at the radio's next once-a-minute check, if it is more than 20 s
-> off). The same visitor can also reorder or forget the portal's networks, and see their names (never their
-> passwords). During an **open first setup** the first person to save a network also chooses the portal password,
+> off). The same visitor can also reorder or forget the portal's networks, see their names (never their
+> passwords), and change the late retry. During an **open first setup** the first person to save a network also chooses the portal password,
 > and you would then need the [reset](#forgot-the-portal-password). So do the first setup right away, keep portal
 > sessions short, and after each one check the USB log: it lists `[portal] saved networks, in order` as the portal
 > closes, and `[wifi] network 1: <SSID> (portal)` etc. at every boot. The web server and Wi-Fi stack underneath are
@@ -105,8 +135,8 @@ before a flight.
 Only physical access resets it (🟡 untested on hardware); there is no remote reset. On the bench: plug in USB, press
 **BOOT within 3 s** and **keep it held for 10 s** from the moment you pressed it. On the SuperMini the LED stays on
 while you hold, then flashes fast for a second: let go. That erases the portal password **and the portal's saved
-networks** (the `secrets.h` ones stay; a compiled-in `TSYNC_PORTAL_PASSWORD` stays too, as it is in the firmware) and
-opens the portal for first setup, open, at once. Let go before 10 s and it's just the normal portal. The power-cycle
+networks** (the `secrets.h` ones stay; a compiled-in `TSYNC_PORTAL_PASSWORD` stays too, as it is in the firmware), sets
+the [late retry](#late-retry) back to its defaults, and opens the portal for first setup, open, at once. Let go before 10 s and it's just the normal portal. The power-cycle
 trigger never erases anything. As above, BOOT only counts *after* the ESP32 has started: held at power-up (or at any
 reset, e.g. a brownout while you hold it) it starts the ROM bootloader instead. Inside the radio this means taking
 the ESP32 out, or reflashing it over USB with `merged-<env>.bin` at 0x0, which erases all the settings

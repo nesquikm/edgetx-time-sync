@@ -10,6 +10,11 @@
 // the radio is switched off no later than `windowMs` after the window opened,
 // plus however long a blocking call into the platform takes to return.
 //
+// Late retry (off unless setLateRetry() switches it on): while the machine
+// has given up (GaveUp) and no sync has ever succeeded, it opens a LATE window
+// every intervalMs: one attempt, limited by the late retry's own cap instead
+// of windowMs, otherwise as above. The first sync ends it for good.
+//
 // The platform (Wi-Fi driver, SNTP, clock) is behind SyncHal, so the schedule
 // runs in native unit tests with a fake clock. All time comparisons are
 // wrap-safe: millis() overflows every ~49.7 days.
@@ -33,7 +38,7 @@ enum class SyncEvent : uint8_t {
   NtpTimeout,       // connected, but no NTP answer in time
   RetryScheduled,   // attempt failed, next one after retryMs
   ResyncFailed,     // a periodic re-sync failed: old time kept, next period
-  GaveUp,           // no more attempts until the next power-up
+  GaveUp,           // no more attempts until the next power-up, or a late retry (lateRetryDue())
 };
 
 enum class SyncRequest : uint8_t {
@@ -102,11 +107,23 @@ class SyncMachine {
   // list the window gave up on is not the list now): a fresh window opens
   // now, as in requestSync(). Any other case: nothing changes.
   void networksChanged(bool haveNetworks);
+  // The late retry, changeable at any time. intervalMs (< 2^31) counts from the
+  // moment the machine gave up, or from this call if it changes anything
+  // while GaveUp. Off: a scheduled one is cancelled. A running attempt goes
+  // on as it started; what follows it uses the new values.
+  void setLateRetry(bool on, uint32_t intervalMs, uint32_t capMs);
 
   SyncState state() const { return state_; }
   uint8_t attempts() const { return attempts_; }
+  // How many attempts the newest window may make: 1 for a late retry.
+  uint8_t maxAttempts() const { return late_ ? 1 : cfg_.maxAttempts; }
+  // The newest window is (or was) a late retry's.
+  bool lateWindow() const { return late_; }
+  // Gave up, but a late retry is scheduled.
+  bool lateRetryDue() const { return state_ == SyncState::GaveUp && lateOn_ && !synced_; }
   // Sync windows opened since construction (begin(), requestSync(), the
-  // first network after NoNetworks, each periodic re-sync); 0 = none yet.
+  // first network after NoNetworks, each periodic re-sync and late retry);
+  // 0 = none yet.
   uint32_t windows() const { return windows_; }
   // The candidate being joined (valid while Connecting) and their count.
   uint8_t candidate() const { return cand_; }
@@ -120,10 +137,13 @@ class SyncMachine {
   bool radioActive() const { return state_ == SyncState::Connecting || state_ == SyncState::WaitNtp; }
   // True while a window is open: an attempt runs or one is due (Idle).
   bool windowOpen() const { return state_ == SyncState::Idle || radioActive(); }
+  // True while the time may still come by itself: a window is open, or a
+  // late retry is scheduled.
+  bool stillTrying() const { return windowOpen() || lateRetryDue(); }
 
  private:
   static bool reached(uint32_t now, uint32_t t) { return static_cast<int32_t>(now - t) >= 0; }
-  void openWindow(uint32_t now);
+  void openWindow(uint32_t now, bool late = false);
   void startAttempt(uint32_t now);
   void startJoin(uint32_t now);
   void finish(bool ok);
@@ -147,6 +167,11 @@ class SyncMachine {
   uint32_t ntpCountAtRequest_ = 0;
   bool resyncScheduled_ = false;
   bool synced_ = false;
+  bool late_ = false;  // the newest window is a late retry's
+  bool lateOn_ = false;
+  uint32_t lateIntervalMs_ = 0;
+  uint32_t lateCapMs_ = 0;
+  uint32_t lateFromMs_ = 0;  // the interval counts from here (valid while GaveUp)
 };
 
 }  // namespace tsync

@@ -39,11 +39,16 @@ const char* describe(NetResult r) {
       return "The settings in flash could not be read: nothing can be changed.";
     case NetResult::Unchanged:
       return "Already saved with this password: nothing changed.";
+    case NetResult::RetryRange:
+      return "The interval must be 5-240 minutes and the hard cap 30-150 seconds.";
   }
   return "?";
 }
 
 static_assert(TSYNC_PORTAL_MAX_NETWORKS == 5, "update the ListFull text in describe()");
+static_assert(kLateRetryMinMinutes == 5 && kLateRetryMaxMinutes == 240 && kLateRetryMinCapS == 30 &&
+                  kLateRetryMaxCapS == 150,
+              "update the RetryRange text in describe()");
 
 namespace {
 
@@ -59,6 +64,11 @@ bool validPortalPassword(const char* s, size_t len) {
   return s != nullptr && len >= kPortalPwMin && len <= kPortalPwMax && printableAscii(s, len);
 }
 
+// Off, with the defaults' numbers: what unreadable settings count as.
+LateRetry lateOff(const LateRetry& def) {
+  return def.valid() ? LateRetry(false, def.minutes, def.capS) : LateRetry();
+}
+
 }  // namespace
 
 NetResult checkPortalPassword(const char* a, size_t alen, const char* b, size_t blen) {
@@ -71,8 +81,15 @@ NetResult checkPortalPassword(const char* a, size_t alen, const char* b, size_t 
   return NetResult::Ok;
 }
 
-NetworkManager::NetworkManager(NetStore& store, const char* compiledPortalPw)
-    : store_(store), compiled_(compiledPortalPw), pw_(Pw::Absent), unavailable_(false), locked_(false) {
+NetworkManager::NetworkManager(NetStore& store, const char* compiledPortalPw, const LateRetry& lateDefault)
+    : store_(store),
+      compiled_(compiledPortalPw),
+      pw_(Pw::Absent),
+      unavailable_(false),
+      locked_(false),
+      lateDefault_(lateDefault.valid() ? lateDefault : LateRetry()),
+      late_(lateOff(lateDefault)),
+      lateUnreadable_(false) {
   stored_[0] = 0;
 }
 
@@ -124,6 +141,23 @@ NetBlobStatus NetworkManager::load(bool* unavailable) {
       break;
   }
   if (pw_ != Pw::Valid) memset(stored_, 0, sizeof stored_);
+  // Off unless the settings say otherwise. Unreadable ones leave the list and
+  // the password usable: only the late retry can't be changed then.
+  late_ = lateOff(lateDefault_);
+  lateUnreadable_ = false;
+  uint8_t retry[kLateRetryBlobLen];
+  len = 0;
+  switch (store_.loadLateRetry(retry, sizeof retry, &len)) {
+    case NetStore::Read::Absent:
+      late_ = lateDefault_;
+      break;
+    case NetStore::Read::Ok:
+      if (len == sizeof retry) deserializeLateRetry(retry, len, late_);
+      break;
+    case NetStore::Read::Error:
+      lateUnreadable_ = true;
+      break;
+  }
   if (unavailable != nullptr) *unavailable = unavailable_;
   return st;
 }
@@ -305,6 +339,17 @@ NetResult NetworkManager::clearPortalPassword() {
   return NetResult::Ok;
 }
 
+NetResult NetworkManager::setLateRetry(const LateRetry& r) {
+  if (!r.valid()) return NetResult::RetryRange;
+  if (unavailable_ || lateUnreadable_) return NetResult::Unavailable;
+  if (r == late_) return NetResult::Unchanged;
+  uint8_t buf[kLateRetryBlobLen];
+  serializeLateRetry(r, buf);
+  if (!store_.saveLateRetry(buf, sizeof buf)) return NetResult::StoreFailed;
+  late_ = r;
+  return NetResult::Ok;
+}
+
 NetResult NetworkManager::wipe() {
   // Marked first: if the wipe then fails half-way, the old driver network
   // still can't come back.
@@ -315,10 +360,13 @@ NetResult NetworkManager::wipe() {
   pw_ = Pw::Absent;
   unavailable_ = false;
   locked_ = false;
+  late_ = lateDefault_;
+  lateUnreadable_ = false;
   if (!marked || !wiped) {
     // Unknown state in flash: fail closed until a wipe succeeds.
     pw_ = Pw::Unreadable;
     unavailable_ = true;
+    late_ = lateOff(lateDefault_);
     return NetResult::StoreFailed;
   }
   return NetResult::Ok;

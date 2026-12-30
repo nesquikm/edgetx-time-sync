@@ -596,6 +596,8 @@ function M.derive(t)
   end
   local att = num(d.att)
   if st == "IDLE" and att >= 1 and d.fail ~= "-" then
+    -- (a late retry's window has max 1) no attempt is left: STATUS is older than this DIAG
+    if att >= num(d.max) then return nil end
     return { key = "retry", lines = {
       format(T.attempt_failed, att, M.reason(d.fail, d.why, d.ssid, d.code)),
       format(T.next_attempt, att + 1, num(d.max)) } }

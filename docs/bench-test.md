@@ -59,6 +59,8 @@ python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 forget "Bench test"
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 sync --wait
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 test --compare-clock   # sync now, narrated; Δ to this computer
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 diag                   # why the last attempt failed
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 retry                  # the late retry's settings
+python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 retry-set on --every 5 --cap 90   # and `retry-set off` afterwards
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 portal --yes           # then join TimeSync-Setup; close it
 python3 tools/lua_link.py /dev/cu.usbmodemflip_XXXX1 update firmware-xiao_esp32c3.bin   # about 3 minutes; see below
 python3 tools/lua_link.py --self-test                                         # no hardware: the shared vectors
@@ -193,7 +195,7 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
 
   ```sh
   LUA=/path/to/lua-5.3-LUA_32BITS python3 tools/lua_bench.py screens /dev/cu.usbserial-XXXX --wire wire.log
-  # one at a time: --screen status (sync, nets, scan, test, mono-status, mono-sync, mono-clock)
+  # one at a time: --screen status (sync, nets, scan, test, test-one, late, mono-status, mono-sync, mono-clock, mono-late)
   python3 tools/lua_bench.py screens --emu --scan-ms 7800 --join-hold-ms 380   # the bench's longest silence
   ```
 
@@ -206,7 +208,8 @@ tool had drained it at start (before that, auto mode's NMEA junk laps it, as on 
   entry `1. …`), `scan` (*Add from scan*: `SCAN` runs, the list comes, *Choose a network* picks the second one into
   *Add a network*, its name filled in as *Network: …*, never the typed-name field; nothing is saved), `test` (the Test page through a whole sync), `mono-status` (Status, waiting
   up to 53 s for *Sync: done*: opened right after the port-open boot it reads `STATUS` through the boot's sync
-  attempt), `mono-sync` (*doesn't answer while it scans*, then *Synced.*) and `mono-clock` (*Test clock*). The mono
+  attempt), `mono-sync` (*doesn't answer while it scans*, then *Synced.*), `mono-clock` (*Test clock*), and `late` and
+  `mono-late` (the *Late retry* page reads the settings and saves them unchanged; they need a firmware with it). The mono
   scenarios also fail on *Garbled reply*. `sync`, `test` and `mono-sync` each start a sync on the ESP32 (Wi-Fi on
   for ~10 s); nothing else changes it. Every scenario's steps and texts hold on any ESP32 with a saved network in
   range; with `--emu` they also check the emulator's own names (`1. home`, the scan's `neighbour-5G`, *Network:
@@ -267,6 +270,11 @@ the radio itself still has to show the same in (d) or on the bench with the radi
 - [ ] (c) `update` with the image of the running version (it asks "reinstall?") ends in `updated` with the USB log
       showing `[ota] the link works: new firmware … confirmed`; then once more with the link wires pulled right
       after the restart: after 5 minutes the log shows the rollback and `hello` reports the previous version.
+- [ ] (c) *(if you want the late retry; 🟡 not run on hardware yet)* With every known network out of reach,
+      `retry-set on --every 5`: the USB log shows `[wifi] late retry: on (every 5 min, 90 s at most)`. Power-cycle:
+      `retry` shows the same settings, and once the power-up attempts have failed the log shows `[wifi] giving up for
+      now, late retry in 5 min`, then about 5 minutes later `[wifi] attempt 1/1 (late retry)`; with a network back in
+      reach the next one syncs and no more follow. End with `retry-set off --every 30`.
 - [ ] (c) With the link wires **unplugged** the NMEA output on GPIO21 in (b) is unchanged (run (b) again).
 - [ ] (d) *(optional)* The TimeSync tool in the simulator shows the same status and list.
 - [ ] (f) *(optional, before trusting a firmware update from the radio)* `lua_bench.py run` ends with every

@@ -2,8 +2,8 @@
 -- 128x64 and 212x64 screens. main.lua loads it where the lvgl module is missing. This file is the
 -- core (the link, the menu, drawing); each page group is its own file, loaded when opened and
 -- dropped when the menu shows: monostat.lua (Status, Sync now), monoclk.lua (Test clock), monochk.lua
--- (Setup check), mononet.lua (Networks, Setup portal). No link.lua: a B&W radio compiles every .lua itself, in a
--- Lua heap of ~60-120 KB, so only what the page shown needs is in memory.
+-- (Setup check), mononet.lua (Networks, Setup portal), monolate.lua (Late retry), monohelp.lua (Help).
+-- No link.lua: a B&W radio compiles every .lua itself, in a Lua heap of ~60-120 KB, so only what the page shown needs is in memory.
 --
 -- EdgeTX 2.12.6 facts (file:line in the v2.12.6 tree):
 --  * B&W drawing: lcd.clear, lcd.drawText(x, y, text, flags), lcd.drawScreenTitle(title, i, n);
@@ -70,7 +70,8 @@ local function frame(id, body)
 end
 
 -- The number of fields of each OK reply (spec §4); the pages check the values they use.
-local SHAPE = { HELLO = 4, STATUS = 12, TIME = 2, NET = 7, SYNC = 1, UP = 1, DOWN = 1, FORGET = 0, PORTAL = 0 }
+local SHAPE = { HELLO = 4, STATUS = 12, TIME = 2, NET = 7, SYNC = 1, UP = 1, DOWN = 1, FORGET = 0, PORTAL = 0,
+  RETRY = 3, RETRYSET = 3 }
 
 local function xmit(now)
   for _ = 1, 10 do -- drain
@@ -236,7 +237,8 @@ local T = { request = request, int = int, wrap = wrap, COLS = COLS,
 -- The menu: title, page name, the file with the page
 local MENU = { { "Status", "status", "monostat" }, { "Test clock", "test", "monoclk" },
   { "Sync now", "sync", "monostat" }, { "Networks", "nets", "mononet" }, { "Setup portal", "portal", "mononet" },
-  { "Setup check", "setup", "monochk" } }
+  { "Setup check", "setup", "monochk" }, { "Late retry", "late", "monolate" },
+  { "Help", "help", "monohelp" } }
 local mod, mod_file, mod_err
 
 -- Opens menu entry i (0: the menu itself). The page file is loaded unless it is already; the
@@ -299,7 +301,8 @@ local function run(event)
   pg.lines(o)
   P.n = #o
   lcd.clear()
-  lcd.drawScreenTitle("TimeSync " .. (P.i > 0 and MENU[P.i][1] or ""), 0, 0)
+  -- the menu is longer than a 64-pixel screen: its title shows "1/8"
+  lcd.drawScreenTitle("TimeSync " .. (P.i > 0 and MENU[P.i][1] or ""), P.i == 0 and P.sel or 0, P.i == 0 and P.n or 0)
   for i = 0, rows - 1 do
     local l = o[P.top + i]
     if not l then break end

@@ -219,14 +219,107 @@ const char* portalResultText(NetResult r, bool listLocked, bool firstSetup) {
   return describe(r);
 }
 
-std::string renderResultBody(const char* message) {
+namespace {
+
+// 1-4 decimal digits, nothing else; -1 if not.
+int32_t formNumber(const char* s, size_t len) {
+  if (s == nullptr || len < 1 || len > 4) return -1;
+  int32_t v = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (s[i] < '0' || s[i] > '9') return -1;
+    v = v * 10 + (s[i] - '0');
+  }
+  return v;
+}
+
+std::string numberField(const char* name, const char* label, int32_t lo, int32_t hi, uint8_t value) {
+  const std::string n = name;
+  return "<label for='" + n + "'>" + label + " (" + number(lo) + "-" + number(hi) + ")</label><input id='" + n +
+         "' name='" + n + "' type='number' min='" + number(lo) + "' max='" + number(hi) + "' value='" +
+         number(value) + "' required><br/>";
+}
+
+std::string resultBody(const char* message, const char* route, const char* button) {
   std::string p = "<p>" + htmlEscape(message) + "</p>";
   p += "<form action='";
-  p += kRouteNetworks;
-  p += "' method='get'><button>Saved networks</button></form>";
+  p += route;
+  p += "' method='get'><button>";
+  p += button;
+  p += "</button></form>";
   p += kBackToMenuHtml;
   return p;
 }
+
+}  // namespace
+
+RetryForm parseRetryForm(const char* on, size_t onLen, const char* min, size_t minLen, const char* cap,
+                         size_t capLen, LateRetry& out) {
+  const bool yes = equals(on, onLen, "1");
+  if (!yes && !equals(on, onLen, "0")) return RetryForm::BadOn;
+  const int32_t m = formNumber(min, minLen);
+  if (!lateRetryMinutesOk(m)) return RetryForm::BadMinutes;
+  const int32_t c = formNumber(cap, capLen);
+  if (!lateRetryCapOk(c)) return RetryForm::BadCap;
+  out = LateRetry(yes, static_cast<uint8_t>(m), static_cast<uint8_t>(c));
+  return RetryForm::Ok;
+}
+
+static_assert(kLateRetryMinMinutes == 5 && kLateRetryMaxMinutes == 240 && kLateRetryMinCapS == 30 &&
+                  kLateRetryMaxCapS == 150,
+              "update retryFormText()");
+
+const char* retryFormText(RetryForm r) {
+  switch (r) {
+    case RetryForm::Ok:
+      return "";
+    case RetryForm::BadOn:
+      return "Choose On or Off. Nothing changed.";
+    case RetryForm::BadMinutes:
+      return "The interval must be a whole number of minutes from 5 to 240. Nothing changed.";
+    case RetryForm::BadCap:
+      return "The hard cap must be a whole number of seconds from 30 to 150. Nothing changed.";
+  }
+  return "";
+}
+
+const char* retryResultText(NetResult r) {
+  switch (r) {
+    case NetResult::Ok:
+      return "Saved. Used once the portal has closed and the ESP32 has restarted.";
+    case NetResult::Unchanged:
+      return "Already set like this: nothing changed.";
+    default:
+      return describe(r);
+  }
+}
+
+std::string renderRetryBody(const LateRetry& r, bool editable) {
+  std::string p = "<h3>Late retry</h3>";
+  p += "<p>If the ESP32 gets no time after power-up, it gives up. With the late retry on, it then tries once more "
+       "every few minutes until it has the time.</p>"
+       "<p><b>A retry can switch Wi-Fi on in flight; a small telemetry loss is possible.</b> Off by default.</p>";
+  if (!editable) {
+    p += std::string("<p>Now: ") + (r.on ? "on" : "off") + ", every " + number(r.minutes) + " minutes, at most " +
+         number(r.capS) + " seconds each. It can be changed once this access point has a password: save a network "
+         "first (Configure WiFi).</p>";
+    p += kBackToMenuHtml;
+    return p;
+  }
+  p += "<form method='POST' action='";
+  p += kRouteRetry;
+  p += "'><label for='on'>Late retry</label><select id='on' name='on'>";
+  p += std::string("<option value='0'") + (r.on ? "" : " selected") + ">Off</option>";
+  p += std::string("<option value='1'") + (r.on ? " selected" : "") + ">On</option></select><br/>";
+  p += numberField("min", "Try again every, minutes", kLateRetryMinMinutes, kLateRetryMaxMinutes, r.minutes);
+  p += numberField("cap", "Hard cap: Wi-Fi off after, seconds", kLateRetryMinCapS, kLateRetryMaxCapS, r.capS);
+  p += "<p>A Wi-Fi scan still running at the cap can take up to ~10 s more.</p><button>Save</button></form>";
+  p += kBackToMenuHtml;
+  return p;
+}
+
+std::string renderRetryResultBody(const char* message) { return resultBody(message, kRouteRetry, "Late retry"); }
+
+std::string renderResultBody(const char* message) { return resultBody(message, kRouteNetworks, "Saved networks"); }
 
 std::string renderJoiningBody(const char* ssid) {
   return "<p>Trying to join <b>" + htmlEscape(ssid) +

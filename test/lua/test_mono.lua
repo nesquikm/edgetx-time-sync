@@ -1,5 +1,5 @@
 -- test/lua/test_mono.lua: the launcher radio/SCRIPTS/TOOLS/TimeSync/main.lua and the monochrome tool
--- (mono.lua + monostat/monoclk/monochk/mononet.lua) in a mocked EdgeTX 2.12.6 B&W radio: lcd.* and
+-- (mono.lua + monostat/monoclk/monochk/mononet/monolate/monohelp.lua) in a mocked EdgeTX 2.12.6 B&W radio: lcd.* and
 -- EVT_VIRTUAL_* only, a 128x64 and a 212x64 screen, the LUA port's 32-byte receive ring (31 usable,
 -- an overflow shows only the last n % 32 bytes), and a fake ESP32 that paces its replies as
 -- docs/lua-link.md §3.1 says (RXWIN, "+<offset>"). Also the Lua heap each page keeps on the host
@@ -9,7 +9,7 @@
 local C = dofile((os.getenv("TSYNC_ROOT") or ".") .. "/test/lua/common.lua")
 local DIR = C.root .. "/radio/SCRIPTS/TOOLS/TimeSync/"
 local SRC = {}
-for _, f in ipairs({ "main", "mono", "monostat", "monoclk", "monochk", "mononet", "color" }) do
+for _, f in ipairs({ "main", "mono", "monostat", "monoclk", "monochk", "mononet", "monolate", "monohelp", "color" }) do
   SRC[f] = C.read_file(f == "main" and C.main_path or f == "mono" and C.mono_path or f == "color" and C.color_path or
     (DIR .. f .. ".lua"))
 end
@@ -42,7 +42,7 @@ do
       check(not string.find(code, "popupInput"), name .. ": no text entry (compiled out on B&W)")
     end
   end
-  for _, f in ipairs({ "monostat", "monoclk", "monochk", "mononet" }) do
+  for _, f in ipairs({ "monostat", "monoclk", "monochk", "mononet", "monolate", "monohelp" }) do
     check(has(SRC.mono, "\"" .. f .. "\""), "mono.lua loads " .. f .. ".lua")
   end
   count("source")
@@ -111,6 +111,7 @@ local function world(o)
     fw = "1.0.0", synced = "1", utc = 1765000000, last = 1764999000, state = "DONE", wifi = "OFF", win = 0,
     secrets = { { ssid = "home" }, { ssid = "hotspot" } }, portal = { { ssid = "cafe" }, { ssid = "work" } },
     log = {}, pending = nil, online = true, rxwin = true, blind_until = 0, plus = 0, portal_open = false,
+    late = { 0, 30, 90 },
   }
   W.esp = E
   W.radio = o.rtc or (1765000000 - 5 * 3600) -- local time: UTC - 5 h (radio.yml timezone: -5)
@@ -202,6 +203,16 @@ local function world(o)
     if cmd == "SYNC" then
       if E.sync_script then E.sync_t0 = W.t end
       return { "OK", "STARTED" }
+    end
+    if cmd == "RETRY" or cmd == "RETRYSET" then
+      if E.noretry then return { "ER", "UNKNOWN" } end
+      if cmd == "RETRYSET" then
+        local on, min, cap = L.dec_int(f[1] or "", 0, 1), L.dec_int(f[2] or "", 0), L.dec_int(f[3] or "", 0)
+        if #f ~= 3 or not on or not min or not cap then return { "ER", "ARGS" } end
+        if min < 5 or min > 240 or cap < 30 or cap > 150 then return { "ER", "RANGE" } end
+        E.late = { on, min, cap }
+      end
+      return { "OK", tostring(E.late[1]), tostring(E.late[2]), tostring(E.late[3]) }
     end
     if cmd == "PORTAL" then E.portal_open = true return { "OK" } end
     return { "ER", "UNKNOWN" }
@@ -310,7 +321,7 @@ local function world(o)
         check(type(t) == "string", "drawText(string)")
         W.screen[#W.screen + 1] = { x = x, y = y, t = t, f = f }
       end,
-      drawScreenTitle = function(t, i, n) W.title = t check(i == 0 and n == 0, "drawScreenTitle(t, 0, 0)") end,
+      drawScreenTitle = function(t, i, n) W.title, W.index = t, n > 0 and i .. "/" .. n or nil end,
     },
     getTime = function() return W.t end,
     getRtcTime = o.no_rtc and nil or function() return W.radio end,
@@ -470,9 +481,13 @@ for _, w in ipairs({ 128, 212 }) do
   eq(#W.loads, 1, w .. ": the menu loads no page file")
   eq(W.title, "TimeSync ", w .. ": title")
   local s = W.text()
-  for _, m in ipairs({ "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check" }) do
+  for _, m in ipairs({ "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check", "Late retry" }) do
     check(has(s, m), w .. ": menu has " .. m)
   end
+  eq(W.index, "1/8", w .. ": the title says the menu goes on")
+  for _ = 1, 7 do W.key(EVT.NEXT) end
+  check(has(W.text(), "Help") and W.index == "8/8", w .. ": the last entry scrolls into view")
+  for _ = 1, 7 do W.key(EVT.PREV) end
   eq(W.screen[1].f, 2, w .. ": the first entry is selected (INVERS)")
   W.key(EVT.NEXT)
   eq(W.screen[2].f, 2, w .. ": NEXT selects the second")
@@ -1119,6 +1134,157 @@ do -- the portal
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- 7a. Help: every other menu entry explained, nothing sent
+
+for _, w in ipairs({ 128, 212 }) do
+  local W = world({ w = w, h = 64, yml = yml() })
+  W.start() W.open(8)
+  eq(W.title, "TimeSync Help", w .. ": help: the page")
+  local seen = ""
+  for _ = 1, 60 do seen = seen .. "\n" .. W.text() W.key(EVT.NEXT) end
+  for _, m in ipairs({ "Status:", "Test clock:", "Sync now:", "Networks:", "Setup portal:", "Setup check:", "Late retry:" }) do
+    check(has(seen, m), w .. ": help: explains " .. m)
+  end
+  eq(#W.writes, 0, w .. ": help: nothing sent")
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- 7b. Late retry
+
+for _, w in ipairs({ 128, 212 }) do
+  local W = world({ w = w, h = 64, yml = yml() })
+  W.start() W.open(7)
+  eq(W.title, "TimeSync Late retry", w .. ": late: the page")
+  check(W.wait("Late retry: OFF"), w .. ": late: read: " .. W.text())
+  local s = W.text()
+  check(has(s, "Every: 30 min") and has(s, "Hard cap: 90 s") and has(s, "Save"), w .. ": late: the values: " .. s)
+  eq(W.loads[#W.loads], "/SCRIPTS/TOOLS/TimeSync/monolate.lua", w .. ": late: its own file")
+  eq(W.E.log[1], "RXWIN 24", w .. ": late: RXWIN first")
+  W.key(EVT.ENTER)
+  check(has(W.text(), "Late retry: ON") and has(W.text(), "Save (changed)"), w .. ": late: ENTER switches it on")
+  W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(has(W.text(), "Every: 45 min"), w .. ": late: ENTER takes the next interval")
+  W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(has(W.text(), "Hard cap: 105 s"), w .. ": late: ENTER takes the next cap")
+  check(not has(table.concat(W.E.log, ","), "RETRYSET"), w .. ": late: nothing saved yet")
+  W.key(EVT.NEXT) W.key(EVT.ENTER)
+  check(W.wait("Saved."), w .. ": late: saved")
+  eq(W.E.log[#W.E.log], "RETRYSET 1 45 105", w .. ": late: RETRYSET")
+  check(not has(W.text(), "(changed)"), w .. ": late: no longer changed")
+  -- the help below the values: the cursor scrolls to it
+  local seen = ""
+  for _ = 1, 20 do W.key(EVT.NEXT) seen = seen .. " " .. W.text() end
+  W.key(EVT.ENTER)
+  check(has(seen, "in flight") and has(seen, "Off by") and has(seen, "telemetry"), w .. ": late: the help: " .. seen)
+  eq(#W.E.log, 3, w .. ": late: ENTER on the help does nothing")
+  eq(W.E.plus, 0, w .. ": late: no reply in pieces")
+  eq(W.lost, 0, w .. ": late: nothing lost")
+  W.key(EVT.EXIT)
+  eq(W.title, "TimeSync ", w .. ": late: EXIT: menu")
+  count("late retry")
+end
+
+do -- the choices go round, every one is accepted; a value between two (set in the portal) is kept
+  local W = world({ yml = yml() })
+  W.E.late = { 1, 31, 149 }
+  W.start() W.open(7)
+  check(W.wait("Every: 31 min") and has(W.text(), "Hard cap: 149 s") and has(W.text(), "Late retry: ON"), "late: 31, 149")
+  local function around(line, pat, first, n)
+    for _ = 1, 4 do W.key(EVT.PREV) end
+    for _ = 1, line - 1 do W.key(EVT.NEXT) end
+    local got = {}
+    for _ = 1, n + 1 do
+      W.key(EVT.ENTER)
+      got[#got + 1] = string.match(W.text(), pat)
+      for _ = 1, 4 - line do W.key(EVT.NEXT) end
+      W.key(EVT.ENTER)
+      check(W.wait("Saved."), "late: saved " .. got[#got])
+      for _ = 1, 4 - line do W.key(EVT.PREV) end
+    end
+    eq(got[1], first, "late: the next choice after a value between two")
+    eq(got[n + 1], got[1], "late: the choices go round")
+  end
+  around(2, "Every: (%d+) min", "45", 11)
+  around(3, "Hard cap: (%d+) s", "150", 9)
+  count("late retry")
+end
+
+do -- errors: refused saves keep the values shown, an unanswered one reads them again
+  local W = world({ yml = yml() })
+  W.start() W.open(7)
+  check(W.wait("Late retry: OFF"), "late errors: read")
+  W.key(EVT.ENTER)
+  for _ = 1, 3 do W.key(EVT.NEXT) end
+  for code, text in pairs({ BUSY = "firmware update", WAIT = "still writing to flash", STORE = "nothing changed",
+    UNAVAIL = "late retry can't be changed", RANGE = "refused these", UNKNOWN = "no late retry: update it", ARGS = "error ARGS",
+    PORTAL = "setup portal is open" }) do
+    W.E.force = { RETRYSET = code }
+    W.key(EVT.ENTER)
+    check(W.wait(text), "late: ER " .. code .. ": " .. W.text())
+    check(has(W.text(), "Late retry: ON") and has(W.text(), "Save (changed)"), "late: ER " .. code .. ": still unsaved")
+    eq(W.E.late[1], 0, "late: ER " .. code .. ": not saved")
+  end
+  W.E.force = nil
+  W.E.online = false
+  W.key(EVT.ENTER)
+  W.key(EVT.ENTER) -- (nothing while it saves)
+  check(W.wait("No reply yet"), "late: a silence is said")
+  check(W.wait("may be saved or not"), "late: no answer to RETRYSET")
+  check(not has(W.text(), "Late retry:") and has(W.text(), "ENTER: ask again"), "late: then no value is shown: " .. W.text())
+  W.E.online = true
+  W.E.late = { 1, 30, 90 } -- it had arrived
+  W.key(EVT.ENTER)
+  check(W.wait("Late retry: ON") and not has(W.text(), "(changed)"), "late: read again")
+  count("late retry")
+end
+
+do -- an older firmware; a reply with impossible values
+  local W = world({ yml = yml() })
+  W.E.noretry = true
+  W.start() W.open(7)
+  check(W.wait("no late retry: update it over USB"), "late: older firmware: " .. W.text())
+  check(not has(W.text(), "Save"), "late: older firmware: nothing to save")
+  W.E.noretry, W.E.late = nil, { 1, 4, 90 }
+  W.key(EVT.ENTER)
+  check(W.wait("Garbled reply"), "late: an impossible value is refused: " .. W.text())
+  W.E.late = { 0, 30, 90 }
+  W.key(EVT.ENTER)
+  check(W.wait("Late retry: OFF"), "late: asked again")
+  count("late retry")
+end
+
+do -- the Status page: gave up, and whether a late retry follows (RETRY asked once)
+  local function status(late, synced, noretry)
+    local W = world({ yml = yml() })
+    W.E.synced, W.E.state, W.E.late, W.E.noretry = synced, "GAVEUP", late, noretry
+    W.start() W.open(1)
+    W.tick(200)
+    check(has(W.text(), "gave up (no sync)"), "status, GAVEUP: said")
+    return has(W.text(), "Late retry every " .. late[2] .. " min"), select(2, string.gsub(table.concat(W.E.log, ","), "RETRY", ""))
+  end
+  local shown, asked = status({ 1, 45, 90 }, "0")
+  check(shown, "status, GAVEUP, late retry on: said") eq(asked, 1, "status, GAVEUP: RETRY once")
+  shown, asked = status({ 0, 45, 90 }, "0")
+  check(not shown, "status, GAVEUP, late retry off") eq(asked, 1, "status, GAVEUP, off: RETRY once")
+  shown, asked = status({ 1, 45, 90 }, "0", true)
+  check(not shown, "status, GAVEUP, older firmware") eq(asked, 1, "status, GAVEUP, older firmware: RETRY once")
+  shown, asked = status({ 1, 45, 90 }, "1")
+  check(not shown, "status, GAVEUP after a sync: no late retry") eq(asked, 0, "status, GAVEUP after a sync: not asked")
+  -- an error isn't "no late retry": asked again, and STATUS goes on meanwhile
+  local W = world({ yml = yml() })
+  W.E.synced, W.E.state, W.E.late, W.E.force = "0", "GAVEUP", { 1, 45, 90 }, { RETRY = "INTERNAL" }
+  W.start() W.open(1)
+  W.tick(1500)
+  local log = table.concat(W.E.log, ",")
+  local r, s = select(2, string.gsub(log, "RETRY", "")), select(2, string.gsub(log, "STATUS", ""))
+  check(r >= 2 and s >= r, "status, GAVEUP: RETRY refused: both go on: " .. r .. " " .. s)
+  W.E.force = nil
+  W.tick(1000)
+  check(has(W.text(), "Late retry every 45 min"), "status, GAVEUP: answered later: said")
+  count("late retry")
+end
+
+-- ---------------------------------------------------------------------------------------------
 -- 8. Setup check, against selftest.lua's link checks (the colour tool's) on the same settings
 
 local SETUPS = {
@@ -1252,9 +1418,9 @@ do
   end
   local menu = kept()
   local worst, worst_name = menu, "menu"
-  local names = { "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check" }
+  local names = { "Status", "Test clock", "Sync now", "Networks", "Setup portal", "Setup check", "Late retry", "Help" }
   local per = { string.format("menu %.1f", menu) }
-  for i = 1, 6 do
+  for i = 1, #names do
     W.open(i)
     W.tick(200)
     local k = kept()

@@ -3,6 +3,45 @@
 What changed between releases. Every release's files and how to install them are on its
 [release page](https://github.com/nesquikm/edgetx-time-sync/releases).
 
+## 0.3.0
+
+Changes since v0.2.3: an optional late retry, for when the sync after power-up failed. It is **off by default**; without
+it the ESP32 behaves as before. 🟡 Tested in software only, not yet on hardware.
+
+### Firmware
+
+- **Late retry.** After the attempts at power-up gave up, the ESP32 can try again by itself every 5 to 240 minutes (30
+  by default) until the first successful sync, one attempt at a time, each with a hard cap of 30 to 150 seconds (90 by
+  default) after which Wi-Fi is forced off (plus up to ~10 s for a scan still running). **A retry can switch Wi-Fi on
+  in flight; a small telemetry loss is possible.** The settings survive a restart; *Wipe* and the BOOT 10 s reset set
+  them back to the defaults.
+- The setup portal has a **Late retry** page for these settings.
+- The setup portal's menu shows the firmware version and the board, as the radio tool does.
+- Lua link: `RETRY` reads them, `RETRYSET` changes them. `TIME` says "still trying" while a late retry is scheduled,
+  so the LUA-only route's script keeps asking every 20 s and needs no change. `DIAG` counts one attempt at most for a
+  late retry.
+- Build options `TSYNC_LATE_RETRY`, `TSYNC_LATE_RETRY_MIN` and `TSYNC_LATE_RETRY_CAP_S` set the defaults.
+
+### Radio scripts
+
+- Both tools have a **Late retry** page and say on *Status* when one is on after the ESP32 gave up. With an older
+  firmware the page says to update it.
+- The colour tool says what each button on its first page does, and which ones switch Wi-Fi on. The buttons are in a
+  new order, with *Wipe* last. The *Networks* page explains the order and the two ways to add a network.
+- The monochrome tool has a **Help** page that explains its menu, and its menu shows the position (`1/8`).
+- **An update of the scripts now takes effect by itself.** The files in the Lua zip carry the release's date. Before,
+  they were all dated 1980, and EdgeTX, which compares dates, could go on running its compiled copies (`*.luac`) of the
+  old scripts. If a tool still looks old after an update, delete the `*.luac` files.
+
+### Tools
+
+- `tools/lua_link.py`: `retry` and `retry-set on|off [--every MIN] [--cap S]`.
+- `tools/lua_bench.py screens`: `late` and `mono-late` run the *Late retry* pages; the emulator keeps the settings.
+
+### Documentation
+
+- What the late retry does and its risk; "Wi-Fi is off after about 3 minutes" now says that it holds with the defaults.
+
 ## 0.2.3
 
 Changes since v0.2.2: the radio tool's Test page no longer shows false errors on the recommended TX16S MK3 install.

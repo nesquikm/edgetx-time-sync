@@ -60,7 +60,9 @@
 #           UBEGIN checks its fields first, then gets ER BUSY while Wi-Fi is in use (here always: the attempt runs)
 #   TIME: the clock STATUS reports (synced, utc 1765000000, whole seconds; last sync 1764999000), so OK 1765000000 0.
 #         With utc 0 the age field says whether the ESP32 still tries (0: a sync window is open) or gave up for this
-#         power-up (1: GAVEUP, NONETS; until SYNC, a list change or a restart); 2..9 never come with utc 0.
+#         power-up (1: GAVEUP, NONETS; until SYNC, a list change or a restart); 2..9 never come with utc 0. While a
+#         late retry is scheduled it is 0 too, although STATUS says GAVEUP.
+#   RETRY: the late retry was never set: off, every 30 min, hard cap 90 s
 
 # ---- CRC-16/CCITT-FALSE
 crc	123456789	29B1
@@ -461,3 +463,60 @@ pace	16	TS1 0106 TIME 1*EE8E\n	TS1 0106 ER ARGS*488A\n
 pace	200	TS1 0107 STATUS*C415\n	TS1 0107 OK 1 1765000000 1764999000 DONE OFF SET S -61 686F6D65 pool.ntp.org 0 0*38F3\n
 pace	31	TS1 0108 HELLO*992D\n	TS1 0108 OK 1 1.0.0 XIAO 5*78B7	\n
 pace	24	TS1 0109 SYNC*2BCF\n	TS1 0109 OK STARTED*4F60\n
+
+# ---- RETRY and RETRYSET (§4), continuing the fixture (its late retry was never set: off, 30 min, 90 s). RETRYSET is a
+# ---- changing command: the repeat with the same id gets the same reply. Minutes 5..240, hard cap 30..150 s.
+x	TS1 0080 RETRY*05C4\n	TS1 0080 OK 0 30 90*9573\n
+x	TS1 0081 RETRYSET 1 5 150*8249\n	TS1 0081 OK 1 5 150*C97B\n
+x	TS1 0081 RETRYSET 1 5 150*8249\n	TS1 0081 OK 1 5 150*C97B\n
+x	TS1 0082 RETRY*6527\n	TS1 0082 OK 1 5 150*CCE4\n
+x	TS1 0083 RETRYSET 0 240 30*EB3C\n	TS1 0083 OK 0 240 30*064A\n
+x	TS1 0084 RETRYSET 0 240 30*D123\n	TS1 0084 OK 0 240 30*CC42\n
+x	TS1 0085 RETRYSET 1 4 90*B32F\n	TS1 0085 ER RANGE*704C\n
+x	TS1 0086 RETRYSET 1 241 90*A390\n	TS1 0086 ER RANGE*C183\n
+x	TS1 0087 RETRYSET 1 30 29*2862\n	TS1 0087 ER RANGE*AEC6\n
+x	TS1 0088 RETRYSET 1 30 151*5704\n	TS1 0088 ER RANGE*F877\n
+x	TS1 0089 RETRYSET 2 30 90*4CB8\n	TS1 0089 ER ARGS*42DC\n
+x	TS1 008A RETRYSET 1 030 90*923C\n	TS1 008A ER ARGS*C0F8\n
+x	TS1 008B RETRYSET 1 -30 90*B4FB\n	TS1 008B ER ARGS*EDBC\n
+x	TS1 008C RETRYSET 1 30*860A\n	TS1 008C ER ARGS*069F\n
+x	TS1 008D RETRYSET 1 30 90 0*2DDD\n	TS1 008D ER ARGS*B734\n
+x	TS1 008E RETRYSET*C347\n	TS1 008E ER ARGS*5C17\n
+x	TS1 008F RETRY 1*B7FA\n	TS1 008F ER ARGS*7153\n
+x	TS1 0090 RETRY*4217\n	TS1 0090 OK 0 240 30*B28E\n
+
+decode	TS1 0090 OK 0 30 90*D010\n	RETRY	ok=1;on=0;min=30;cap=90
+decode	TS1 0090 OK 1 5 30*C781\n	RETRY	ok=1;on=1;min=5;cap=30
+decode	TS1 0090 OK 1 240 150*457C\n	RETRY	ok=1;on=1;min=240;cap=150
+decode	TS1 0090 ER UNKNOWN*3F57\n	RETRY	ok=0;err=UNKNOWN
+decode	TS1 0090 OK 1 30 90*6871\n	RETRYSET	ok=1;on=1;min=30;cap=90
+decode	TS1 0090 ER UNKNOWN*3F57\n	RETRYSET	ok=0;err=UNKNOWN
+decode	TS1 0090 ER RANGE*6A75\n	RETRYSET	ok=0;err=RANGE
+decode	TS1 0090 ER STORE*AC70\n	RETRYSET	ok=0;err=STORE
+decode	TS1 0090 ER UNAVAIL*FCA2\n	RETRYSET	ok=0;err=UNAVAIL
+decode	TS1 0090 ER BUSY*9FF4\n	RETRYSET	ok=0;err=BUSY
+baddecode	TS1 0090 OK*3B4B\n	RETRY
+baddecode	TS1 0090 OK 1 30*2228\n	RETRY
+baddecode	TS1 0090 OK 1 30 90 0*DC80\n	RETRY
+baddecode	TS1 0090 OK 2 30 90*B0F3\n	RETRY
+baddecode	TS1 0090 OK 1 4 90*5EFE\n	RETRY
+baddecode	TS1 0090 OK 1 241 90*6C22\n	RETRY
+baddecode	TS1 0090 OK 1 30 29*25A2\n	RETRY
+baddecode	TS1 0090 OK 1 30 151*EC88\n	RETRY
+baddecode	TS1 0090 OK 1 030 90*F602\n	RETRY
+baddecode	TS1 0090 OK*3B4B\n	RETRYSET
+baddecode	TS1 0090 OK 1 30*2228\n	RETRYSET
+baddecode	TS1 0090 OK 1 30 90 0*DC80\n	RETRYSET
+baddecode	TS1 0090 OK 2 30 90*B0F3\n	RETRYSET
+baddecode	TS1 0090 OK 1 4 90*5EFE\n	RETRYSET
+baddecode	TS1 0090 OK 1 241 90*6C22\n	RETRYSET
+baddecode	TS1 0090 OK 1 30 29*25A2\n	RETRYSET
+baddecode	TS1 0090 OK 1 30 151*EC88\n	RETRYSET
+baddecode	TS1 0090 OK 1 030 90*F602\n	RETRYSET
+
+resend	RETRYSET 1 30 90	-|OK 1 30 90	1	ok=1;on=1;min=30;cap=90
+resend	RETRYSET 1 30 90	ER WAIT|OK 1 30 90	0.5	ok=1;on=1;min=30;cap=90
+resend	RETRYSET 1 30 90	ER BUSY	-	ok=0;err=BUSY
+resend	RETRYSET 1 4 90	ER RANGE	-	ok=0;err=RANGE
+
+pace	16	TS1 010A RETRY*CC3D\n	TS1 010A OK 0 30 90*628D\n

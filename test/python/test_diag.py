@@ -166,6 +166,9 @@ class Diag(Base):
         self.assertEqual(got[0], "window 9: failed, attempt 2 of 2")
         self.assertTrue(got[1].startswith('last tried "work"'), got)
         self.assertIn("the sync window's time ran out", got[2])
+        # a late retry: a window of one attempt, whatever TSYNC_MAX_ATTEMPTS is
+        got = self.lines_for(win=4, res="FAIL", att=1, mx=1, fail="NONE")
+        self.assertEqual(got[0], "window 4: failed, attempt 1 of 1")
         got = self.lines_for(win=1, res="RUN", att=1)
         self.assertEqual(got[1], "no network picked yet (the attempt is due, or its scan runs)")
         got = self.lines_for(win=5, res="FAIL", att=2, fail="NONE")
@@ -400,6 +403,16 @@ class Test(Base):
         self.assertEqual(self.run_cli(esp, "test"), 0, self.out)
         self.assertInOrder(["a sync attempt was already running: following it", "waiting for NTP", "synced via"])
         self.assertEqual(self.esp.c_DIAG()[1], "3")
+
+    def test_running_late_retry_is_followed(self):
+        # SYNC meets a late retry's attempt: one attempt only, so its failure is the result, no next one.
+        script = [seg(2, res="RUN", att=1, mx=1, **HOME),
+                  seg(1, "GAVEUP", res="FAIL", att=1, mx=1, **dict(HOME, **PASS202))]
+        esp = SyncESP(script, sync_reply="RUNNING", before=dict(res="RUN", att=1, mx=1, **HOME))
+        self.assertEqual(self.run_cli(esp, "test"), 1, self.out)
+        self.assertInOrder(["already running: following it", 'attempt 1 of 1: joining "home"',
+                            'failed: "home" refused the login'])
+        self.assertNotIn("next attempt", self.out)
 
     def test_newer_window_followed(self):
         script = [seg(2, res="RUN", att=1, **HOME), seg(2, silent=True), seg(1, "DONE", win=5, res="OK", att=1,

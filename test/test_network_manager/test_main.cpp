@@ -34,12 +34,16 @@ class FakeStore : public NetStore {
   std::string pw;
   bool migratedFlag = false;
   bool marker = false;  // "a password was set"
+  bool hasRetry = false;
+  std::vector<uint8_t> retryBlob;
 
   // Knobs.
   bool listReadError = false;
   bool pwReadError = false;
   bool markerReadError = false;
-  FailKnob saveListFail, savePwFail, clearPwFail, setMigratedFail, wipeFail, setMarkerFail, clearMarkerFail;
+  bool retryReadError = false;
+  FailKnob saveListFail, savePwFail, clearPwFail, setMigratedFail, wipeFail, setMarkerFail, clearMarkerFail,
+      saveRetryFail;
 
   // Every successful write, in order.
   std::vector<std::string> log;
@@ -97,6 +101,20 @@ class FakeStore : public NetStore {
     note("clearMarker");
     return true;
   }
+  Read loadLateRetry(uint8_t* buf, size_t cap, size_t* len) override {
+    if (retryReadError) return Read::Error;
+    if (!hasRetry) return Read::Absent;
+    *len = retryBlob.size();
+    if (retryBlob.size() <= cap) memcpy(buf, retryBlob.data(), retryBlob.size());  // too long: unread, as the firmware
+    return Read::Ok;
+  }
+  bool saveLateRetry(const uint8_t* buf, size_t len) override {
+    if (saveRetryFail.fails()) return false;
+    retryBlob.assign(buf, buf + len);
+    hasRetry = true;
+    note("saveRetry");
+    return true;
+  }
   bool migrated() override { return migratedFlag; }
   bool setMigrated() override {
     if (setMigratedFail.fails()) return false;
@@ -111,6 +129,8 @@ class FakeStore : public NetStore {
     hasPw = false;
     pw.clear();
     marker = false;
+    hasRetry = false;
+    retryBlob.clear();
     note("wipe");
     return true;
   }
@@ -1134,7 +1154,7 @@ static void test_migrate_unavailable_store() {
 // ---------------------------------------------------------------- describe
 
 static void test_describe_every_result() {
-  for (int i = static_cast<int>(NetResult::Ok); i <= static_cast<int>(NetResult::Unchanged); ++i) {
+  for (int i = static_cast<int>(NetResult::Ok); i <= static_cast<int>(NetResult::RetryRange); ++i) {
     const char* s = describe(static_cast<NetResult>(i));
     TEST_ASSERT_NOT_NULL(s);
     TEST_ASSERT_TRUE(strlen(s) > 1);
@@ -1201,6 +1221,169 @@ static void test_index_one_past_the_end() {
   TEST_ASSERT_TRUE(m.moveUp(2, "") == NetResult::NoSuchNetwork);
   TEST_ASSERT_TRUE(m.moveDown(2, "") == NetResult::NoSuchNetwork);
   TEST_ASSERT_EQUAL_UINT32(2, m.list().size());
+}
+
+// -------------------------------------------------------- the late retry --
+
+static bool retryIs(const LateRetry& r, bool on, int minutes, int cap) {
+  return r.on == on && r.minutes == minutes && r.capS == cap;
+}
+
+static void storeRetry(const LateRetry& r) {
+  uint8_t b[kLateRetryBlobLen];
+  serializeLateRetry(r, b);
+  store->retryBlob.assign(b, b + sizeof b);
+  store->hasRetry = true;
+}
+
+// Recomputes the CRC after a test changed a byte.
+static void fixRetryCrc() {
+  std::vector<uint8_t>& b = store->retryBlob;
+  const uint32_t crc = crc32(b.data(), b.size() - 4);
+  for (int i = 0; i < 4; ++i) b[b.size() - 4 + i] = static_cast<uint8_t>(crc >> (8 * i));
+}
+
+static void test_retry_absent_is_the_default() {
+  NetworkManager m(*store, nullptr);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 30, 90));  // before load() too
+  m.load();
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 30, 90));
+  // Compiled in as on: only once the store said "nothing stored".
+  NetworkManager on(*store, nullptr, LateRetry(true, 60, 45));
+  TEST_ASSERT_TRUE(retryIs(on.lateRetry(), false, 60, 45));
+  on.load();
+  TEST_ASSERT_TRUE(retryIs(on.lateRetry(), true, 60, 45));
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+  // An invalid compile-time default (main.cpp refuses to build one): off.
+  NetworkManager bad(*store, nullptr, LateRetry(true, 4, 90));
+  bad.load();
+  TEST_ASSERT_TRUE(retryIs(bad.lateRetry(), false, 30, 90));
+}
+
+static void test_retry_store_and_reload() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  for (const LateRetry& r : {LateRetry(true, 5, 30), LateRetry(true, 240, 150), LateRetry(false, 240, 150)}) {
+    TEST_ASSERT_TRUE(m.setLateRetry(r) == NetResult::Ok);
+    TEST_ASSERT_TRUE(m.lateRetry() == r);
+    NetworkManager again(*store, nullptr, LateRetry(true, 60, 45));
+    again.load();
+    TEST_ASSERT_TRUE(again.lateRetry() == r);  // stored settings beat the defaults
+  }
+  // The same again: no flash write.
+  const int w = store->writes;
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(false, 240, 150)) == NetResult::Unchanged);
+  TEST_ASSERT_EQUAL_INT(w, store->writes);
+  // The format is fixed: a byte-exact blob.
+  const std::vector<uint8_t> head = {'T', 'R', 1, 0, 240, 150};
+  TEST_ASSERT_EQUAL_UINT(kLateRetryBlobLen, store->retryBlob.size());
+  TEST_ASSERT_EQUAL_MEMORY(head.data(), store->retryBlob.data(), head.size());
+}
+
+static void test_retry_range() {
+  NetworkManager m(*store, nullptr);
+  m.load();
+  for (const LateRetry& r : {LateRetry(true, 4, 90), LateRetry(true, 241, 90), LateRetry(true, 0, 90),
+                             LateRetry(true, 30, 29), LateRetry(true, 30, 151), LateRetry(false, 30, 0)}) {
+    TEST_ASSERT_TRUE(m.setLateRetry(r) == NetResult::RetryRange);
+  }
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 30, 90));
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+// Anything stored that isn't exactly right is OFF, even where the
+// compile-time default is on; saving again repairs it.
+static void test_retry_damaged_is_off() {
+  const LateRetry on(true, 10, 60);
+  for (int c = 0; c < 12; ++c) {
+    storeRetry(on);
+    std::vector<uint8_t>& b = store->retryBlob;
+    switch (c) {
+      case 0: b[4] ^= 0x01; break;                             // the CRC doesn't match
+      case 1: b[2] = kLateRetryBlobVersion + 1; fixRetryCrc(); break;  // a newer version
+      case 2: b[2] = 0; fixRetryCrc(); break;
+      case 3: b[3] = 2; fixRetryCrc(); break;                  // on: neither 0 nor 1
+      case 4: b[4] = 4; fixRetryCrc(); break;                  // out of range
+      case 5: b[4] = 241; fixRetryCrc(); break;
+      case 6: b[5] = 29; fixRetryCrc(); break;
+      case 7: b[5] = 151; fixRetryCrc(); break;
+      case 8: b[1] = 'N'; fixRetryCrc(); break;                // another blob
+      case 9: b.pop_back(); break;
+      case 10: b.push_back(0); break;                          // too long: not even read
+      default: b.assign(1, 'T'); break;
+    }
+    NetworkManager m(*store, nullptr, LateRetry(true, 20, 40));
+    bool unavailable = true;
+    TEST_ASSERT_TRUE(m.load(&unavailable) == NetBlobStatus::Ok);
+    TEST_ASSERT_FALSE(unavailable);
+    TEST_ASSERT_TRUE_MESSAGE(retryIs(m.lateRetry(), false, 20, 40), std::to_string(c).c_str());
+    TEST_ASSERT_TRUE(m.setLateRetry(on) == NetResult::Ok);
+    NetworkManager again(*store, nullptr);
+    again.load();
+    TEST_ASSERT_TRUE(again.lateRetry() == on);
+  }
+}
+
+// The settings alone can't be read: off, no change until wipe(), and the
+// networks and the password work as ever.
+static void test_retry_unreadable() {
+  storedWith(2);
+  storeRetry(LateRetry(true, 10, 60));
+  store->retryReadError = true;
+  NetworkManager m(*store, nullptr, LateRetry(true, 20, 40));
+  bool unavailable = true;
+  TEST_ASSERT_TRUE(m.load(&unavailable) == NetBlobStatus::Ok);
+  TEST_ASSERT_FALSE(unavailable);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 20, 40));
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(true, 10, 60)) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(false, 20, 40)) == NetResult::Unavailable);
+  TEST_ASSERT_EQUAL_UINT(2, m.list().size());
+  TEST_ASSERT_TRUE(m.portalAuth() == PortalAuth::Stored);
+  TEST_ASSERT_TRUE(m.addOrUpdate("x", "password1") == NetResult::Added);
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), true, 20, 40));
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(true, 10, 60)) == NetResult::Ok);
+}
+
+static void test_retry_refused_when_storage_is_unavailable() {
+  store->listReadError = true;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(true, 10, 60)) == NetResult::Unavailable);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 30, 90));
+  TEST_ASSERT_EQUAL_INT(0, store->writes);
+}
+
+static void test_retry_write_failure_changes_nothing() {
+  storeRetry(LateRetry(true, 10, 60));
+  const std::vector<uint8_t> blob = store->retryBlob;
+  NetworkManager m(*store, nullptr);
+  m.load();
+  store->saveRetryFail.failOn = 1;
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(false, 10, 60)) == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), true, 10, 60));
+  TEST_ASSERT_TRUE(blob == store->retryBlob);
+  TEST_ASSERT_TRUE(m.setLateRetry(LateRetry(false, 10, 60)) == NetResult::Ok);
+}
+
+static void test_retry_wipe_restores_the_default() {
+  storeRetry(LateRetry(true, 10, 60));
+  NetworkManager m(*store, nullptr);
+  m.load();
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), true, 10, 60));
+  TEST_ASSERT_TRUE(m.forgetAll() == NetResult::Ok);  // only the networks
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), true, 10, 60));
+  TEST_ASSERT_TRUE(m.wipe() == NetResult::Ok);
+  TEST_ASSERT_TRUE(retryIs(m.lateRetry(), false, 30, 90));
+  TEST_ASSERT_FALSE(store->hasRetry);
+  // A failed wipe: unknown state, so off whatever the default is.
+  storeRetry(LateRetry(true, 10, 60));
+  NetworkManager on(*store, nullptr, LateRetry(true, 20, 40));
+  on.load();
+  store->wipeFail.failOn = store->wipeFail.calls + 1;
+  TEST_ASSERT_TRUE(on.wipe() == NetResult::StoreFailed);
+  TEST_ASSERT_TRUE(retryIs(on.lateRetry(), false, 20, 40));
+  TEST_ASSERT_TRUE(on.setLateRetry(LateRetry(true, 10, 60)) == NetResult::Unavailable);
 }
 
 int main() {
@@ -1275,5 +1458,13 @@ int main() {
   RUN_TEST(test_full_list_update_of_the_first_entry);
   RUN_TEST(test_failed_rollback_keeps_the_password_in_force);
   RUN_TEST(test_index_one_past_the_end);
+  RUN_TEST(test_retry_absent_is_the_default);
+  RUN_TEST(test_retry_store_and_reload);
+  RUN_TEST(test_retry_range);
+  RUN_TEST(test_retry_damaged_is_off);
+  RUN_TEST(test_retry_unreadable);
+  RUN_TEST(test_retry_refused_when_storage_is_unavailable);
+  RUN_TEST(test_retry_write_failure_changes_nothing);
+  RUN_TEST(test_retry_wipe_restores_the_default);
   return UNITY_END();
 }

@@ -1161,6 +1161,349 @@ static void test_trial_hold_edges() {
   TEST_ASSERT_FALSE(h.holding(500 + kTrialFollowUpMaxMs));
 }
 
+// ------------------------------------------------------------- late retry --
+
+constexpr uint32_t kMin = 60000;
+
+// The network is seen but never joins; the power-up window gives up.
+static void giveUp(SyncMachine& m, FakeHal& h) {
+  h.joinBlocksMs = 1000;
+  m.begin(true);
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+}
+
+// Runs until the next scan; returns the time from `from` to it (UINT32_MAX: none within `max`).
+static uint32_t untilScan(SyncMachine& m, FakeHal& h, uint32_t from, uint32_t max) {
+  const int before = h.joins;
+  while (h.now - from <= max) {
+    run(m, h, 20);
+    if (h.joins > before) return h.joinTimes.back() - from;
+  }
+  return 0xFFFFFFFFu;
+}
+
+static void test_late_retry_off_by_default() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  giveUp(m, h);
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  TEST_ASSERT_FALSE(m.stillTrying());
+  run(m, h, 6 * 60 * kMin);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL_UINT32(1, m.windows());
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+}
+
+static void test_late_retry_interval_and_one_attempt() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 30 * kMin, 90000);
+  giveUp(m, h);
+  // The power-up window is the usual one.
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_EQUAL_UINT8(2, m.maxAttempts());
+  TEST_ASSERT_FALSE(m.lateWindow());
+  TEST_ASSERT_TRUE(m.lateRetryDue());
+  TEST_ASSERT_TRUE(m.stillTrying());
+  TEST_ASSERT_FALSE(m.windowOpen());
+  TEST_ASSERT_FALSE(m.radioActive());
+  for (int i = 1; i <= 3; ++i) {
+    const uint32_t gaveUp = h.lastRadioOff;
+    const uint32_t gap = untilScan(m, h, gaveUp, 60 * kMin);
+    TEST_ASSERT_TRUE(gap >= 30 * kMin && gap <= 30 * kMin + 40);
+    TEST_ASSERT_TRUE(m.lateWindow());
+    TEST_ASSERT_EQUAL_UINT8(1, m.maxAttempts());
+    TEST_ASSERT_EQUAL_UINT8(1, m.attempts());
+    TEST_ASSERT_TRUE(m.stillTrying());
+    while (m.state() != SyncState::GaveUp) run(m, h, 20);
+    TEST_ASSERT_FALSE(h.radio);
+    TEST_ASSERT_EQUAL(2 + i, h.joins);  // exactly one attempt each
+    TEST_ASSERT_EQUAL_UINT32(1u + i, m.windows());
+    TEST_ASSERT_EQUAL(1 + i, h.count(SyncEvent::GaveUp));
+    TEST_ASSERT_EQUAL_UINT8(1, m.maxAttempts());  // the newest window's, for DIAG
+    TEST_ASSERT_TRUE(m.lateRetryDue());
+  }
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RetryScheduled));  // only inside the power-up window
+}
+
+static void test_late_retry_cap() {
+  // Joined at once, NTP never answers for longer than the cap allows.
+  const SyncConfig cfg = {2, 30000, 30000, 120000, 150000, 0, 10000};
+  FakeHal h;
+  SyncMachine m(h, cfg);
+  m.setLateRetry(true, 5 * kMin, 30000);
+  giveUp(m, h);
+  h.connectAfterMs = 2000;
+  untilScan(m, h, h.lastRadioOff, 10 * kMin);
+  const uint32_t start = h.joinTimes.back();
+  TEST_ASSERT_EQUAL_UINT32(start + 30000, m.windowEndMs());
+  run(m, h, start + 29900 - h.now);
+  TEST_ASSERT_TRUE(h.radio);
+  run(m, h, 200);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_TRUE(h.lastRadioOff - (start + 30000) <= 20);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::WindowOver));
+  // A scan that blocks past the cap joins nothing: off as soon as it returns.
+  const int joined = h.candidateJoins;
+  h.joinBlocksMs = 35000;
+  untilScan(m, h, h.lastRadioOff, 10 * kMin);
+  TEST_ASSERT_EQUAL(joined, h.candidateJoins);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_EQUAL_UINT32(h.joinTimes.back() + 35000, h.lastRadioOff);
+  TEST_ASSERT_TRUE(m.lateRetryDue());
+}
+
+static void test_late_retry_stops_after_success() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 5 * kMin, 90000);
+  giveUp(m, h);
+  h.connectAfterMs = 2000;
+  h.ntpAfterMs = 500;
+  run(m, h, 6 * kMin);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_EQUAL(3, h.joins);
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  run(m, h, 600 * kMin);
+  TEST_ASSERT_EQUAL(3, h.joins);
+  // Even if a later SYNC fails and the machine gives up again: it has the time.
+  h.connectAfterMs = -1;
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  run(m, h, 5 * kMin);
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_EQUAL(5, h.joins);
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  m.setLateRetry(true, 6 * kMin, 90000);
+  run(m, h, 60 * kMin);
+  TEST_ASSERT_EQUAL(5, h.joins);
+}
+
+// A success in a late window starts the periodic re-sync as any other, with
+// its full window.
+static void test_late_retry_then_resync() {
+  const SyncConfig cfg = {2, 30000, 30000, 30000, 150000, 3600000, 10000};
+  FakeHal h;
+  SyncMachine m(h, cfg);
+  m.setLateRetry(true, 5 * kMin, 30000);
+  giveUp(m, h);
+  h.connectAfterMs = 2000;
+  h.ntpAfterMs = 500;
+  run(m, h, 6 * kMin);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  h.connectAfterMs = -1;
+  run(m, h, 66 * kMin);
+  TEST_ASSERT_EQUAL(5, h.joins);  // 2 + 1 late + a re-sync of two attempts
+  TEST_ASSERT_FALSE(m.lateWindow());
+  TEST_ASSERT_EQUAL_UINT8(2, m.maxAttempts());
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::ResyncFailed));
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+}
+
+static void test_late_retry_changed_while_waiting() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 30 * kMin, 90000);
+  giveUp(m, h);
+  run(m, h, 29 * kMin);
+  m.setLateRetry(false, 30 * kMin, 90000);  // off: cancelled
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  TEST_ASSERT_FALSE(m.stillTrying());
+  run(m, h, 100 * kMin);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  // On again: the interval counts from the change, not from giving up.
+  uint32_t t = h.now;
+  m.setLateRetry(true, 30 * kMin, 90000);
+  run(m, h, 10 * kMin);
+  m.setLateRetry(true, 30 * kMin, 90000);  // the same again: no change, no restart of the count
+  uint32_t gap = untilScan(m, h, t, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 30 * kMin && gap <= 30 * kMin + 40);
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  // Another interval: from the change too.
+  run(m, h, 20 * kMin);
+  t = h.now;
+  m.setLateRetry(true, 5 * kMin, 90000);
+  gap = untilScan(m, h, t, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 5 * kMin && gap <= 5 * kMin + 40);
+}
+
+// Switched on before or during the power-up window: it counts from giving up.
+static void test_late_retry_switched_on_during_the_window() {
+  FakeHal h;
+  h.joinBlocksMs = 1000;
+  SyncMachine m(h, kFirmware);
+  m.begin(true);
+  run(m, h, 5000);
+  TEST_ASSERT_TRUE(m.radioActive());
+  const uint32_t end = m.windowEndMs();
+  m.setLateRetry(true, 5 * kMin, 30000);
+  TEST_ASSERT_EQUAL_UINT32(end, m.windowEndMs());
+  TEST_ASSERT_EQUAL_UINT8(2, m.maxAttempts());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  const uint32_t gap = untilScan(m, h, h.lastRadioOff, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 5 * kMin && gap <= 5 * kMin + 40);
+}
+
+static void test_late_retry_change_during_its_attempt() {
+  for (int off = 0; off < 2; ++off) {
+    FakeHal h;
+    SyncMachine m(h, kFirmware);
+    m.setLateRetry(true, 5 * kMin, 90000);
+    giveUp(m, h);
+    untilScan(m, h, h.lastRadioOff, 10 * kMin);
+    TEST_ASSERT_TRUE(m.radioActive());
+    const uint32_t end = m.windowEndMs();
+    m.setLateRetry(off == 0, 10 * kMin, 30000);
+    TEST_ASSERT_TRUE(m.radioActive());
+    TEST_ASSERT_TRUE(h.radio);
+    TEST_ASSERT_EQUAL_UINT32(end, m.windowEndMs());
+    TEST_ASSERT_EQUAL_UINT8(1, m.maxAttempts());
+    while (m.state() != SyncState::GaveUp) run(m, h, 20);
+    TEST_ASSERT_EQUAL(3, h.joins);
+    const uint32_t gap = untilScan(m, h, h.lastRadioOff, 30 * kMin);
+    if (off) {
+      TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFFu, gap);  // switched off: that was the last one
+    } else {
+      TEST_ASSERT_TRUE(gap >= 10 * kMin && gap <= 10 * kMin + 40);
+      TEST_ASSERT_EQUAL_UINT32(h.joinTimes.back() + 30000, m.windowEndMs());
+    }
+  }
+  // Switched off during an attempt that then succeeds: the time is taken.
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 5 * kMin, 90000);
+  giveUp(m, h);
+  h.connectAfterMs = 3000;
+  h.ntpAfterMs = 500;
+  untilScan(m, h, h.lastRadioOff, 10 * kMin);
+  m.setLateRetry(false, 5 * kMin, 90000);
+  run(m, h, 10000);
+  TEST_ASSERT_TRUE(m.state() == SyncState::Done);
+}
+
+static void test_late_retry_and_sync_requests() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 10 * kMin, 30000);
+  giveUp(m, h);
+  run(m, h, 9 * kMin);
+  // SYNC during the wait: a full window at once, the count starts anew after it.
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  TEST_ASSERT_EQUAL_UINT32(h.now + 150000, m.windowEndMs());
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  TEST_ASSERT_FALSE(m.lateWindow());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  TEST_ASSERT_EQUAL(4, h.joins);
+  uint32_t gap = untilScan(m, h, h.lastRadioOff, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 10 * kMin && gap <= 10 * kMin + 40);
+  // SYNC during a late attempt changes nothing.
+  const uint32_t end = m.windowEndMs();
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::AlreadyRunning);
+  TEST_ASSERT_EQUAL_UINT32(end, m.windowEndMs());
+  TEST_ASSERT_EQUAL_UINT8(1, m.maxAttempts());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  TEST_ASSERT_EQUAL(5, h.joins);
+  // SYNC right after a late window: full again.
+  TEST_ASSERT_TRUE(m.requestSync(true) == SyncRequest::Started);
+  TEST_ASSERT_EQUAL_UINT8(2, m.maxAttempts());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  TEST_ASSERT_EQUAL(7, h.joins);
+}
+
+static void test_late_retry_networks_removed_and_changed() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 5 * kMin, 30000);
+  giveUp(m, h);
+  m.networksChanged(false);
+  TEST_ASSERT_TRUE(m.state() == SyncState::NoNetworks);
+  TEST_ASSERT_FALSE(m.lateRetryDue());
+  TEST_ASSERT_FALSE(m.stillTrying());
+  run(m, h, 60 * kMin);
+  m.setLateRetry(true, 6 * kMin, 30000);  // doesn't wake it either
+  run(m, h, 60 * kMin);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  // Networks again: a full window, then late retries.
+  m.networksChanged(true);
+  TEST_ASSERT_EQUAL_UINT32(h.now + 150000, m.windowEndMs());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  TEST_ASSERT_EQUAL(4, h.joins);
+  TEST_ASSERT_TRUE(m.lateRetryDue());
+  // A change while it waits for a late retry: a full window now.
+  run(m, h, kMin);
+  m.networksChanged(true);
+  TEST_ASSERT_EQUAL_UINT8(2, m.maxAttempts());
+  TEST_ASSERT_EQUAL_UINT32(h.now + 150000, m.windowEndMs());
+  // Never any network: never a late retry.
+  FakeHal g;
+  SyncMachine n(g, kFirmware);
+  n.setLateRetry(true, 5 * kMin, 30000);
+  n.begin(false);
+  run(n, g, 60 * kMin);
+  TEST_ASSERT_EQUAL(0, g.joins);
+  TEST_ASSERT_EQUAL(0, g.radioOffs);
+}
+
+static void test_late_retry_across_the_wrap() {
+  // millis() overflows at each point of the cycle: during the wait, and during the attempt.
+  for (uint32_t before : {200000u, 10 * kMin, 32 * kMin, 32 * kMin + 40000u}) {
+    FakeHal h;
+    h.now = 0u - before;
+    SyncMachine m(h, kFirmware);
+    m.setLateRetry(true, 30 * kMin, 30000);
+    giveUp(m, h);
+    for (int i = 0; i < 2; ++i) {
+      const uint32_t gap = untilScan(m, h, h.lastRadioOff, 60 * kMin);
+      TEST_ASSERT_TRUE(gap >= 30 * kMin && gap <= 30 * kMin + 40);
+      while (m.state() != SyncState::GaveUp) run(m, h, 20);
+      TEST_ASSERT_TRUE(h.lastRadioOff - h.joinTimes.back() <= 30020);
+    }
+    TEST_ASSERT_EQUAL(4, h.joins);
+  }
+}
+
+// The firmware doesn't call step() during a link scan, an update session or
+// the portal: one that came due meanwhile runs once, right after.
+static void test_late_retry_waits_while_step_is_held() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 5 * kMin, 30000);
+  giveUp(m, h);
+  h.now += 17 * kMin;  // three intervals without a step()
+  TEST_ASSERT_EQUAL(2, h.joins);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_FALSE(m.windowOpen());  // so a scan, an update or the portal may start
+  TEST_ASSERT_TRUE(m.lateRetryDue());
+  m.step();
+  TEST_ASSERT_EQUAL(3, h.joins);
+  TEST_ASSERT_EQUAL_UINT32(2, m.windows());
+  while (m.state() != SyncState::GaveUp) run(m, h, 20);
+  const uint32_t gap = untilScan(m, h, h.lastRadioOff, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 5 * kMin && gap <= 5 * kMin + 40);
+}
+
+// The attempt can end inside the step() that starts it (the TX power cap
+// failed, nothing in range): the next one is scheduled all the same.
+static void test_late_retry_immediate_failures() {
+  FakeHal h;
+  SyncMachine m(h, kFirmware);
+  m.setLateRetry(true, 5 * kMin, 30000);
+  giveUp(m, h);
+  h.radioOnFailures = 1;
+  run(m, h, 5 * kMin + 100);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::RadioFailed));
+  TEST_ASSERT_TRUE(m.state() == SyncState::GaveUp);
+  TEST_ASSERT_FALSE(h.radio);
+  TEST_ASSERT_EQUAL(2, h.joins);
+  h.candidateCount = 0;
+  const uint32_t gap = untilScan(m, h, h.lastRadioOff, 60 * kMin);
+  TEST_ASSERT_TRUE(gap >= 5 * kMin && gap <= 5 * kMin + 40);
+  TEST_ASSERT_EQUAL(1, h.count(SyncEvent::NoneInRange));
+  TEST_ASSERT_TRUE(m.lateRetryDue());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_happy_path);
@@ -1208,5 +1551,18 @@ int main(int, char**) {
   RUN_TEST(test_watch_keeps_the_failing_reason);
   RUN_TEST(test_trial_hold_confirms_before_the_scan);
   RUN_TEST(test_trial_hold_edges);
+  RUN_TEST(test_late_retry_off_by_default);
+  RUN_TEST(test_late_retry_interval_and_one_attempt);
+  RUN_TEST(test_late_retry_cap);
+  RUN_TEST(test_late_retry_stops_after_success);
+  RUN_TEST(test_late_retry_then_resync);
+  RUN_TEST(test_late_retry_changed_while_waiting);
+  RUN_TEST(test_late_retry_switched_on_during_the_window);
+  RUN_TEST(test_late_retry_change_during_its_attempt);
+  RUN_TEST(test_late_retry_and_sync_requests);
+  RUN_TEST(test_late_retry_networks_removed_and_changed);
+  RUN_TEST(test_late_retry_across_the_wrap);
+  RUN_TEST(test_late_retry_waits_while_step_is_held);
+  RUN_TEST(test_late_retry_immediate_failures);
   return UNITY_END();
 }

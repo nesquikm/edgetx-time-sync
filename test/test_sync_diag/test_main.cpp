@@ -34,7 +34,6 @@ struct Net {
 struct Hal : SyncHal {
   uint32_t now = 5000;
   SyncMachine* m = nullptr;
-  uint8_t maxAttempts = 3;
   SyncDiag diag;
   std::vector<Net> nets;  // what each scan returns
   uint32_t scanMs = 2000;
@@ -106,7 +105,7 @@ struct Hal : SyncHal {
   DiagReport report() {
     DiagReport r;
     memset(&r, 0x5A, sizeof r);  // every field must be written
-    diag.report(r, m->windows(), m->windowOpen(), maxAttempts);
+    diag.report(r, m->windows(), m->windowOpen(), m->maxAttempts());
     return r;
   }
   void run(uint32_t ms) {
@@ -123,7 +122,6 @@ struct Rig {
   SyncMachine m;
   explicit Rig(const SyncConfig& cfg = kCfg) : m(h, cfg) {
     h.m = &m;
-    h.maxAttempts = cfg.maxAttempts;
   }
 };
 
@@ -580,6 +578,33 @@ static void test_attempts_saturate() {
   TEST_ASSERT_EQUAL_UINT8(255, r.att);
 }
 
+// A late retry's window makes one attempt, and DIAG says so (max 1), also
+// after it ended; the next ordinary window says the configured maximum again.
+static void test_late_retry_reports_one_attempt() {
+  Rig r;
+  r.h.nets = {kHome};
+  r.m.setLateRetry(true, 300000, 30000);
+  r.m.begin(true);
+  while (r.m.state() != SyncState::GaveUp) r.h.run(20);
+  TEST_ASSERT_EQUAL_UINT8(3, r.h.report().max);
+  TEST_ASSERT_EQUAL_UINT8(3, r.h.report().att);
+  TEST_ASSERT_TRUE(r.h.report().res == DiagResult::Fail);
+  while (!r.m.radioActive()) r.h.run(20);
+  DiagReport d = r.h.report();
+  TEST_ASSERT_EQUAL_UINT32(2, d.windows);
+  TEST_ASSERT_TRUE(d.res == DiagResult::Run);
+  TEST_ASSERT_EQUAL_UINT8(1, d.att);
+  TEST_ASSERT_EQUAL_UINT8(1, d.max);
+  while (r.m.state() != SyncState::GaveUp) r.h.run(20);
+  d = r.h.report();
+  TEST_ASSERT_TRUE(d.res == DiagResult::Fail);
+  TEST_ASSERT_TRUE(d.fail == DiagFail::Join);
+  TEST_ASSERT_EQUAL_UINT8(1, d.att);
+  TEST_ASSERT_EQUAL_UINT8(1, d.max);
+  TEST_ASSERT_TRUE(r.m.requestSync(true) == SyncRequest::Started);
+  TEST_ASSERT_EQUAL_UINT8(3, r.h.report().max);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_classify_reasons);
@@ -607,5 +632,6 @@ int main(int, char**) {
   RUN_TEST(test_res_precedence);
   RUN_TEST(test_snapshot_copies_the_ssid);
   RUN_TEST(test_attempts_saturate);
+  RUN_TEST(test_late_retry_reports_one_attempt);
   return UNITY_END();
 }

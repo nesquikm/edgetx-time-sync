@@ -8,7 +8,8 @@ build time.
 
 1. On `main`, bump `TSYNC_FW_VERSION` in [src/config.h](src/config.h) to the new `X.Y.Z`, give
    [CHANGELOG.md](CHANGELOG.md) its `## X.Y.Z` section (the release notes link to it; packaging refuses a version
-   without one), and merge it. CI must be green on that commit.
+   without one), update or remove the version's own note under *Changes since the last release* in
+   [.github/release-notes.md](.github/release-notes.md), and merge it. CI must be green on that commit.
 2. Tag that commit of `main` and push the tag:
 
    ```sh

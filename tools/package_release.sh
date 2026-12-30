@@ -181,6 +181,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 
 root, out, version, expected, rev, tag, repo_url, marker, lua_dir, envs, app_envs, src, allow_local = \
@@ -214,7 +215,7 @@ for entry in ls.split(b"\0"):
         lua.append(name)
 # main.lua loads color.lua (colour radios) or mono.lua, which loads its page files.
 for need in ("main.lua", "color.lua", "link.lua", "mono.lua", "monostat.lua", "monoclk.lua", "monochk.lua",
-             "mononet.lua"):
+             "mononet.lua", "monolate.lua", "monohelp.lua"):
     if need not in lua:
         die("%s/%s isn't in the commit" % (lua_dir, need))
 sd = "SCRIPTS/TOOLS/TimeSync/"
@@ -228,10 +229,18 @@ got = subprocess.run(["git", "-C", root, "show", "HEAD:%s" % fn], stdout=subproc
 if got.returncode != 0:
     die("%s isn't in the commit" % fn)
 entries["SCRIPTS/FUNCTIONS/tsync.lua"] = got.stdout
+# Dated by the commit (UTC), not a fixed old date: EdgeTX keeps a compiled .luac beside each .lua, with the
+# .lua's date, and compiles again only when the .lua is newer (lua/interface.cpp, luaLoadScriptFileToState).
+# Up to 0.2.3 every file said 1980-01-01, so a radio went on running the old scripts after an update.
+stamp = int(subprocess.run(["git", "-C", root, "show", "-s", "--format=%ct", "HEAD"], stdout=subprocess.PIPE,
+                           check=True).stdout)
+date_time = time.gmtime(stamp - stamp % 2)[:6]  # zip and FAT dates have 2 s steps
+if date_time[0] < 2026:
+    die("the commit is dated %04d-%02d-%02d: a radio would take these scripts for old ones" % date_time[:3])
 zip_name = "TimeSync-lua-%s.zip" % version
 with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_STORED) as z:
     for name in sorted(entries):
-        info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+        info = zipfile.ZipInfo(name, date_time=date_time)
         info.create_system = 3  # Unix: the modes below are read
         data = entries[name]
         if data is None:

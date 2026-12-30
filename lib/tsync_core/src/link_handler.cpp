@@ -263,7 +263,8 @@ Handler::Cmd Handler::command(const Frame& f) {
                {"DOWN", Cmd::Down},   {"SYNC", Cmd::Sync},     {"DIAG", Cmd::Diag},     {"PPWSET", Cmd::PpwSet}, {"PPWCLR", Cmd::PpwClr},
                {"WIPE", Cmd::Wipe},   {"PORTAL", Cmd::Portal}, {"UINFO", Cmd::UInfo}, {"UBEGIN", Cmd::UBegin},
                {"UDATA", Cmd::UData}, {"UEND", Cmd::UEnd},     {"UAPPLY", Cmd::UApply}, {"UABORT", Cmd::UAbort},
-               {"TIME", Cmd::Time},   {"RXWIN", Cmd::RxWin}};
+               {"TIME", Cmd::Time},   {"RXWIN", Cmd::RxWin},
+               {"RETRY", Cmd::Retry}, {"RETRYSET", Cmd::RetrySet}};
   for (const auto& c : kCmds) {
     if (is(f, c.word)) return c.cmd;
   }
@@ -278,6 +279,7 @@ bool Handler::changes(Cmd c) {
     case Cmd::Down:
     case Cmd::PpwSet:
     case Cmd::PpwClr:
+    case Cmd::RetrySet:
     case Cmd::Wipe:
       return true;
     default:
@@ -293,6 +295,7 @@ bool Handler::blockedByUpdate(Cmd c) {
     case Cmd::Down:
     case Cmd::PpwSet:
     case Cmd::PpwClr:
+    case Cmd::RetrySet:
     case Cmd::Wipe:
     case Cmd::Sync:
     case Cmd::Scan:
@@ -501,6 +504,7 @@ size_t Handler::run(Cmd c, const Frame& f) {
       const NetResult r = nets_.wipe();
       flashEnd();
       host_.listChanged();  // whatever happened, the list in RAM is empty now
+      host_.lateRetryChanged();  // and the late retry is at its defaults, or off
       return netResult(f.id, r);
     }
     case Cmd::Portal:
@@ -534,6 +538,10 @@ size_t Handler::run(Cmd c, const Frame& f) {
       return doTime(f);
     case Cmd::RxWin:
       return doRxWin(f);
+    case Cmd::Retry:
+      return doRetry(f);
+    case Cmd::RetrySet:
+      return doRetrySet(f);
     case Cmd::Unknown:
       break;
   }
@@ -543,8 +551,8 @@ size_t Handler::run(Cmd c, const Frame& f) {
 // TIME: the clock as it is now, rounded to the nearest second, or 0 when the
 // radio must not take it (no NTP sync since power-up, or a year outside what
 // the NMEA stream would call valid). Age: whole hours since the last sync;
-// with utc 0, whether the ESP32 still tries (0) or has given up for this
-// power-up (1).
+// with utc 0, whether the ESP32 still tries (0; also while it waits for a late
+// retry) or has given up for this power-up (1).
 size_t Handler::doTime(const Frame& f) {
   if (f.fields != 0) return error(f.id, "ARGS");
   TimeNow t;
@@ -762,6 +770,9 @@ size_t Handler::netResult(uint16_t id, NetResult r) {
     case NetResult::Unavailable:
       code = "UNAVAIL";
       break;
+    case NetResult::RetryRange:
+      code = "RANGE";
+      break;
   }
   return error(id, code != nullptr ? code : "INTERNAL");
 }
@@ -837,6 +848,39 @@ size_t Handler::doPpwSet(const Frame& f) {
   flashEnd();
   secureZero(pw, sizeof pw);
   return netResult(f.id, r);
+}
+
+// RETRY: the late retry's settings (late_retry.h).
+size_t Handler::doRetry(const Frame& f) {
+  if (f.fields != 0) return error(f.id, "ARGS");
+  const LateRetry& r = nets_.lateRetry();
+  out_.begin(f.id, "OK");
+  out_.integer(r.on ? 1 : 0);
+  out_.integer(r.minutes);
+  out_.integer(r.capS);
+  return finish(f.id);
+}
+
+// RETRYSET <on> <min> <cap>: the reply is RETRY's, with the new settings.
+size_t Handler::doRetrySet(const Frame& f) {
+  int32_t on = 0, minutes = 0, cap = 0;
+  if (f.fields != 3 || !decodeInt(f.field[0], f.fieldLen[0], 0, 1, &on) ||
+      !decodeInt(f.field[1], f.fieldLen[1], 0, INT32_MAX, &minutes) ||
+      !decodeInt(f.field[2], f.fieldLen[2], 0, INT32_MAX, &cap)) {
+    return error(f.id, "ARGS");
+  }
+  // Before the narrowing below.
+  if (!lateRetryMinutesOk(minutes) || !lateRetryCapOk(cap)) return error(f.id, "RANGE");
+  flashBegin();
+  const NetResult r =
+      nets_.setLateRetry(LateRetry(on == 1, static_cast<uint8_t>(minutes), static_cast<uint8_t>(cap)));
+  flashEnd();
+  if (r != NetResult::Ok && r != NetResult::Unchanged) return netResult(f.id, r);
+  if (r == NetResult::Ok) host_.lateRetryChanged();
+  Frame none;
+  memset(&none, 0, sizeof none);
+  none.id = f.id;
+  return doRetry(none);
 }
 
 // ------------------------------------------------------- firmware update --

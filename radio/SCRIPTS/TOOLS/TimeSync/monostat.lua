@@ -34,6 +34,7 @@ function status.lines(o)
   if u > 0 then o[#o + 1] = string.format("UTC %02d:%02d:%02d", u % 86400 // 3600, u % 3600 // 60, u % 60) end
   if last > 0 and u >= last then wrap(o, "Last sync " .. ago(u - last)) end
   wrap(o, "Sync: " .. (STATE[s[4]] or s[4]))
+  if P.late and s[4] == "GAVEUP" and s[1] == "0" then wrap(o, "Late retry every " .. P.late .. " min") end
   if s[9] ~= "-" then
     wrap(o, "Network " .. hex(s[9]) .. " " .. s[8] .. " dBm" .. (s[7] == "S" and " (secrets.h)" or ""))
   end
@@ -42,14 +43,22 @@ function status.lines(o)
   if P.msg then wrap(o, P.msg) end
 end
 
--- HELLO once, then STATUS about every 2 s
+-- HELLO once, then STATUS about every 2 s; once it gave up without a sync: RETRY, until answered (is a late retry on?)
 function status.step(now)
   local P = T.P
   if not T.idle() or now < P.t then return end
   P.t = now + 200
   if not P.hello then
     T.request("HELLO", nil, function(res) if res.ok then P.hello, P.t = res.f, 0 else P.msg = T.err(res) end end)
+  elseif P.st and P.st[4] == "GAVEUP" and P.st[1] == "0" and P.late == nil and not P.later then
+    P.t = 0
+    T.request("RETRY", nil, function(res)
+      if res.ok then P.late = res.f[1] == "1" and res.f[2] or false
+      elseif res.err == "UNKNOWN" then P.late = false -- an older firmware
+      else P.later, P.t = true, getTime() + 200 end -- not answered: STATUS first, then ask again
+    end)
   else
+    P.later = nil
     T.request("STATUS", nil, function(res)
       if res.ok then P.st, P.msg = res.f, nil else P.msg = T.err(res) end
     end)

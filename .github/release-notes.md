@@ -12,6 +12,9 @@ show this firmware as **`{{VERSION}}+{{COMMIT}}`**.
 
 ## Changes since the last release
 
+> 🟡 **What 0.3.0 adds (the late retry, the portal's new page and version line, the tools' new pages and texts) is tested
+> in software only, not yet on an ESP32 or a radio.** The late retry is **off** until you switch it on.
+
 What changed in {{VERSION}}, and in every release before it: [CHANGELOG.md]({{REPO_URL}}/blob/{{TAG}}/CHANGELOG.md).
 
 Coming from **v0.1.0**: that firmware's Wi-Fi setup network is still called **`TX16S-TimeSync`** until you update
@@ -74,6 +77,9 @@ Monochrome radios update over USB only (above).
 ## The radio's Lua scripts
 
 Unzip `TimeSync-lua-{{VERSION}}.zip` onto the **root** of the radio's SD card. Replace the older files when asked.
+If the tool still looks like the old one, delete the `*.luac` files in `SCRIPTS/TOOLS/TimeSync/` and
+`SCRIPTS/FUNCTIONS/tsync.luac` (EdgeTX's compiled copies; it makes new ones by itself). Delete them too when
+you go back to an older version.
 It holds:
 - `SCRIPTS/TOOLS/TimeSync/`: the tool (*SYS → Apps → TimeSync* on colour radios, *SYS → Tools* on monochrome ones).
   `main.lua` picks `color.lua` or the monochrome `mono.lua` (with its `mono*.lua` pages); both use the same port.

@@ -119,7 +119,7 @@ static_assert(TSYNC_LINK_AUTO_HOLD_S >= 66 && TSYNC_LINK_AUTO_HOLD_S <= 3600, "T
 // Reported over the Lua link (HELLO, UINFO) and stamped into the app image's
 // descriptor (docs/lua-link.md §7.1). Bump on a release.
 #ifndef TSYNC_FW_VERSION
-#define TSYNC_FW_VERSION "0.2.3"
+#define TSYNC_FW_VERSION "0.3.0"
 #endif
 // The full version: plus "+<commit>" when the build defines TSYNC_FW_REV
 // (set by tools/fw_version.py from git: the 7-digit short hash, followed by
@@ -277,6 +277,26 @@ static_assert(TSYNC_NTP_TIMEOUT_S >= 10 && TSYNC_NTP_TIMEOUT_S <= 120, "TSYNC_NT
 #define TSYNC_RESYNC_HOURS 0
 #endif
 static_assert(TSYNC_RESYNC_HOURS >= 0 && TSYNC_RESYNC_HOURS <= 500, "TSYNC_RESYNC_HOURS: 0..500");
+// Late retry: after the power-up window gave up, one more attempt every
+// TSYNC_LATE_RETRY_MIN minutes until the first sync, each with Wi-Fi forced
+// off after TSYNC_LATE_RETRY_CAP_S seconds (instead of TSYNC_WIFI_WINDOW_S;
+// the same up to ~10 s more for a blocking scan). These are only the
+// defaults: the setup portal and the Lua link (RETRYSET) change the stored
+// settings, a reset (WIPE, BOOT held) returns to these.
+// WARNING: a retry can switch Wi-Fi on in flight; a small telemetry loss is
+// possible. Off by default.
+#ifndef TSYNC_LATE_RETRY
+#define TSYNC_LATE_RETRY 0
+#endif
+#ifndef TSYNC_LATE_RETRY_MIN
+#define TSYNC_LATE_RETRY_MIN 30
+#endif
+#ifndef TSYNC_LATE_RETRY_CAP_S
+#define TSYNC_LATE_RETRY_CAP_S 90
+#endif
+static_assert(TSYNC_LATE_RETRY == 0 || TSYNC_LATE_RETRY == 1, "TSYNC_LATE_RETRY: 0 or 1");
+static_assert(TSYNC_LATE_RETRY_MIN >= 5 && TSYNC_LATE_RETRY_MIN <= 240, "TSYNC_LATE_RETRY_MIN: 5..240");
+static_assert(TSYNC_LATE_RETRY_CAP_S >= 30 && TSYNC_LATE_RETRY_CAP_S <= 150, "TSYNC_LATE_RETRY_CAP_S: 30..150");
 
 // The NTP servers, in the order they are first asked (1.333 s apart; all
 // three are looked up at once). Anycast services first (one address,

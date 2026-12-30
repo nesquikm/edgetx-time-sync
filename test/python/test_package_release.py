@@ -9,6 +9,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -83,7 +84,8 @@ def git(repo, *args):
 LUA = {"main.lua": b"-- main\nreturn {}\n", "link.lua": b"-- link\nreturn {}\n",
        "update.lua": b"-- update\nreturn {}\n", "color.lua": b"-- color\nreturn {}\n",
        "mono.lua": b"-- mono\nreturn {}\n", "monostat.lua": b"-- stat\n", "monoclk.lua": b"-- clk\n",
-       "monochk.lua": b"-- chk\n", "mononet.lua": b"-- net\n"}
+       "monochk.lua": b"-- chk\n", "mononet.lua": b"-- net\n", "monolate.lua": b"-- late\n",
+       "monohelp.lua": b"-- help\n"}
 TSYNC = b"-- tsync\nreturn {}\n"
 TSYNC_PATH = "radio/SCRIPTS/FUNCTIONS/tsync.lua"
 
@@ -198,10 +200,15 @@ class PackageRelease(unittest.TestCase):
         sd = "SCRIPTS/TOOLS/TimeSync/"
         self.assertEqual(names, ["SCRIPTS/", "SCRIPTS/FUNCTIONS/", "SCRIPTS/FUNCTIONS/tsync.lua", "SCRIPTS/TOOLS/", sd,
                                  sd + "color.lua", sd + "link.lua", sd + "main.lua", sd + "mono.lua",
-                                 sd + "monochk.lua", sd + "monoclk.lua", sd + "mononet.lua", sd + "monostat.lua",
+                                 sd + "monochk.lua", sd + "monoclk.lua", sd + "monohelp.lua", sd + "monolate.lua",
+                                 sd + "mononet.lua", sd + "monostat.lua",
                                  sd + "update.lua", sd + "update/"])
+        # the commit's date: EdgeTX only recompiles a script that is newer than its .luac
+        stamp = int(git(self.repo, "show", "-s", "--format=%ct", "HEAD"))
+        want = time.gmtime(stamp - stamp % 2)[:6]
+        self.assertGreater(want, (2026, 1, 1, 0, 0, 0))
         for info in z.infolist():
-            self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+            self.assertEqual(info.date_time, want)
             self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
             if info.filename.endswith("/"):
                 self.assertEqual(info.file_size, 0)
@@ -560,7 +567,7 @@ class PackageRelease(unittest.TestCase):
             self.refused("isn't X.Y.Z", version=v)
 
     def test_refuses_a_missing_main_or_link_lua(self):
-        for name in ("main.lua", "link.lua", "color.lua", "mono.lua", "monochk.lua"):
+        for name in ("main.lua", "link.lua", "color.lua", "mono.lua", "monochk.lua", "monolate.lua", "monohelp.lua"):
             git(self.repo, "rm", "-q", "radio/SCRIPTS/TOOLS/TimeSync/" + name)
             self.commit()
             write_images(self.images, self.expected)
