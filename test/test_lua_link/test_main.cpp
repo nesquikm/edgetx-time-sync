@@ -3493,6 +3493,11 @@ static void test_retry_time_age_with_the_schedule() {
     }
     return out;
   };
+  // Two statements: ask() changes id, and a call's arguments have no fixed order.
+  auto answers = [&](const char* cmd, const char* want) {
+    const std::string out = ask(cmd);
+    return replyIs(out, id, want);
+  };
   auto run = [&](uint32_t ms) {
     for (uint32_t t = 0; t < ms; t += 20) {
       m.step();
@@ -3500,19 +3505,19 @@ static void test_retry_time_age_with_the_schedule() {
     }
   };
   m.begin(true);
-  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));
+  TEST_ASSERT_TRUE(answers("TIME", "OK 0 0"));
   run(60000);
   TEST_ASSERT_TRUE(ask("STATUS").find(" GAVEUP ") != std::string::npos);
-  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 1"));
-  TEST_ASSERT_TRUE(replyIs(ask("RETRYSET 1 5 30"), id, "OK 1 5 30"));
+  TEST_ASSERT_TRUE(answers("TIME", "OK 0 1"));
+  TEST_ASSERT_TRUE(answers("RETRYSET 1 5 30", "OK 1 5 30"));
   TEST_ASSERT_TRUE(ask("STATUS").find(" GAVEUP ") != std::string::npos);
-  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));
+  TEST_ASSERT_TRUE(answers("TIME", "OK 0 0"));
   const int before = hal.scans;
   run(320000);
   TEST_ASSERT_EQUAL_INT(before + 1, hal.scans);
-  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 0"));  // the next one is scheduled
-  TEST_ASSERT_TRUE(replyIs(ask("RETRYSET 0 5 30"), id, "OK 0 5 30"));
-  TEST_ASSERT_TRUE(replyIs(ask("TIME"), id, "OK 0 1"));
+  TEST_ASSERT_TRUE(answers("TIME", "OK 0 0"));  // the next one is scheduled
+  TEST_ASSERT_TRUE(answers("RETRYSET 0 5 30", "OK 0 5 30"));
+  TEST_ASSERT_TRUE(answers("TIME", "OK 0 1"));
   run(700000);
   TEST_ASSERT_EQUAL_INT(before + 1, hal.scans);
 }
